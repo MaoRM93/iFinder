@@ -735,15 +735,15 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
     let waiting = crate::keymap_editor::capturing(cx).as_deref() == Some(capture);
     let shown: SharedString = if waiting { t!("Tuşlara basın…").into() } else { crate::keymap_editor::pretty_hotkey(&s.quick_search_keys).into() };
     let keys_desc = match crate::quick_search::problem() {
-        Some(rf_mac::hotkey::HotkeyError::Taken) if s.quick_search => t!("Bu kısayolu başka bir uygulama kullanıyor (ChatGPT, Gemini, PowerToys…): başka bir kısayol seçin"),
-        Some(rf_mac::hotkey::HotkeyError::Invalid) if s.quick_search => {
+        Some(rf_mac::hotkey::HotkeyError::Taken) if s.quick_search => Some(t!("Bu kısayolu başka bir uygulama kullanıyor (ChatGPT, Gemini, PowerToys…): başka bir kısayol seçin")),
+        Some(rf_mac::hotkey::HotkeyError::Invalid) if s.quick_search => Some(
             if cfg!(target_os = "macos") {
                 t!("Bu kısayol kullanılamıyor: Ctrl, Alt, Shift ya da Cmd ile bir tuş seçin")
             } else {
                 t!("Bu kısayol kullanılamıyor: Ctrl, Alt, Shift ya da Win ile bir tuş seçin")
             }
-        }
-        _ => t!("Değiştirmek için tıklayıp yeni tuşlara basın"),
+        ),
+        _ => None,
     };
     let warn = s.quick_search && crate::quick_search::problem().is_some();
     let pill = div()
@@ -764,15 +764,10 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
             window.refresh();
         })
         .into_any_element();
-    let qs_desc = if s.run_in_background {
-        t!("Her yerden kısayolla: uygulamalar, dosyalar, klasörler, yer imleri ve web")
-    } else {
-        t!("Her yerden kısayolla: uygulamalar, dosyalar, klasörler, yer imleri ve web. Pencere kapalıyken de çalışması için Gelişmiş'te arka planda çalışmayı açın")
-    };
     vec![
         section(p, "HyperSearch"),
-        card(p, L::Search, "HyperSearch", Some(qs_desc), sw("quick-search", p, s.quick_search, |s, v| s.quick_search = v)),
-        card(p, L::Keyboard, t!("Kısayol"), Some(keys_desc), pill),
+        card(p, L::Search, "HyperSearch", None, sw("quick-search", p, s.quick_search, |s, v| s.quick_search = v)),
+        card(p, L::Keyboard, t!("Kısayol"), keys_desc, pill),
         card(
             p,
             L::Globe,
@@ -795,29 +790,29 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
             p,
             L::Bookmark,
             t!("Chrome ve Edge yer imlerini de ara"),
-            Some(t!("Yer imleri bu bilgisayarda okunur, hiçbir yere gönderilmez")),
+            None,
             sw("qs-bookmarks", p, s.quick_search_bookmarks, |s, v| s.quick_search_bookmarks = v),
         ),
         card(
             p,
             L::Clock,
             t!("Boşken son kullanılanları göster"),
-            Some(t!("Kapalıyken HyperSearch bir şey yazılana kadar boş açılır")),
+            None,
             sw("qs-recent", p, s.quick_search_recent, |s, v| s.quick_search_recent = v),
         ),
         section(p, "MacEverything 设置"),
         card(
             p,
             L::Search,
-            "启用 MacEverything 本地搜索引擎",
-            Some("优先通过 MacEverything (127.0.0.1:19860) 执行本地文件检索；未运行时自动回退到内置索引"),
+            "启用 MacEverything 集成",
+            None,
             sw("me-enabled", p, s.mac_everything_enabled, |s, v| s.mac_everything_enabled = v),
         ),
         card(
             p,
             L::Zap,
             "Trigram 三元组索引加速",
-            Some("启用 MacEverything 三元组倒排索引以加速子串与多词查询"),
+            None,
             sw("me-trigram", p, s.mac_everything_trigram, |s, v| s.mac_everything_trigram = v),
         ),
         card(
@@ -1068,7 +1063,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::SquareMenu,
         t!("Bağlam menüsü seçenekleri"),
-        Some(t!("Menüde hangi komutların görüneceği")),
+        None,
         None,
         move || {
             type Set = fn(&mut Settings, bool);
@@ -1170,7 +1165,7 @@ fn macos_cards(p: &Palette, s: &Settings) -> Vec<AnyElement> {
             })));
     }
     cards.push(card(p, L::PanelTop, tx("Menü çubuğu simgesini göster", "Show menu-bar icon"),
-        Some(tx("Brysk çalışırken pencerelere ve Ayarlar'a hızlı erişim.", "Quick access to windows and Settings while Brysk is running.")),
+        None,
         sw("menu-bar-icon", p, s.show_menu_bar_icon, |s, v| s.show_menu_bar_icon = v)));
     cards
 }
@@ -1325,11 +1320,7 @@ fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
         p,
         L::Palette,
         t!("Vurgu rengi"),
-        Some(if cfg!(target_os = "macos") {
-            t!("Düğmelerin, seçimin ve vurguların rengi: sistem rengi, hazır renklerden biri ya da kendi yazdığınız renk.")
-        } else {
-            t!("Düğmelerin, seçimin ve vurguların rengi: Windows'unki, hazır renklerden biri ya da kendi yazdığınız renk.")
-        }),
+        None,
         row.into_any_element(),
     )
 }
@@ -1721,7 +1712,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::Activity,
             t!("Animasyonlar"),
-            Some(t!("Sekme açılırken ve kapanırken kısa geçişler. Hiçbir işi geciktirmez.")),
+            None,
             dropdown(
                 "animations",
                 p,
@@ -3044,7 +3035,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
     let mut out = vec![
         link_row(p, "export", L::Upload, t!("Ayarları dışa aktar"), None, |window, cx| pick_into(window, cx, t!("Ayarları dışa aktar"), PickTarget::Export)),
         link_row(p, "import", L::Download, t!("Ayarları içe aktar"), None, |window, cx| pick_into(window, cx, t!("Ayarları içe aktar"), PickTarget::Import)),
-        link_row(p, "edit-file", L::FilePen, t!("Ayar dosyasını düzenle"), Some(t!("settings.toml metin düzenleyicide açılır")), |_, _| {
+        link_row(p, "edit-file", L::FilePen, t!("Ayar dosyasını düzenle"), None, |_, _| {
             if let Some(path) = settings::path() {
                 std::thread::spawn(move || {
                     // TextEdit (or the default app) on macOS; Notepad on Windows, as it always was
@@ -3097,7 +3088,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::ListChecks,
             t!("Aktarım ilerlemesi"),
-            Some(t!("Kopyalama, taşıma ve silme çalışırken ilerlemenin nerede görüneceği. Durum Merkezi düğmesindeki halka her durumda çalışır.")),
+            None,
             dropdown(
                 "transfer-progress",
                 p,
@@ -3123,7 +3114,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::ShieldCheck,
             t!("Kopyaları doğrula"),
-            Some(t!("Kopyalama bitince her dosya kaynağıyla karşılaştırılır. Tam doğrulama kopyayı diskten okur; daha uzun sürer.")),
+            None,
             dropdown(
                 "copy-verify",
                 p,
@@ -3140,7 +3131,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::Gauge,
             t!("Kopyalama hız sınırı"),
-            Some(t!("Ağa veya USB belleğe kopyalarken bağlantıyı tıkamamak için.")),
+            None,
             dropdown(
                 "copy-limit",
                 p,
@@ -3236,18 +3227,14 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::FolderTree,
             t!("Düzleştirme seçeneğini göster"),
-            Some(if cfg!(target_os = "macos") {
-                t!("Klasördeki tüm alt klasörlerin dosyalarını tek seviyeye taşır. Cmd+Z ile geri alınır.")
-            } else {
-                t!("Klasördeki tüm alt klasörlerin dosyalarını tek seviyeye taşır. Ctrl+Z ile geri alınır.")
-            }),
+            None,
             sw("flatten", p, s.show_flatten, |s, v| s.show_flatten = v),
         ),
         card(
             p,
             L::ScrollText,
             t!("Günlük dosyası"),
-            Some(t!("Uyarılar ve hatalar brysk.log dosyasına yazılır (en çok 1 MB; dolunca eskisi .old olur). Bir sorunu bildirirken eklenebilir.")),
+            None,
             button("log-open", p, t!("Klasörde göster"), |_, cx| {
                 if let Some(path) = crate::logfile::path() {
                     crate::workspace::route_ipc(format!("{}{}", crate::workspace::SELECT_PREFIX, path.display()), cx);
@@ -3302,13 +3289,13 @@ fn update_card(p: &Palette, _s: &Settings) -> AnyElement {
     use crate::installer::State;
     let state = crate::installer::state();
     let text = match &state {
-        State::NotInstalled => crate::i18n::tx("Bu geliştirme kopyası uygulama paketi olmadan güncellenemez.", "This development copy needs its app bundle to update.").to_string(),
-        State::Checking => t!("Denetleniyor…").to_string(),
-        State::UpToDate => crate::i18n::tx("Uyumlu yeni bir güncelleme yok.", "No compatible updates are available.").to_string(),
-        State::Available(version) => format!("Brysk {version} — {}", crate::i18n::tx("güncelleme var", "update available")),
-        State::Installing => crate::i18n::tx("Güncellemeden önce etkin dosya işlemlerinin bitmesi bekleniyor.", "Waiting for active file operations before updating.").to_string(),
-        State::Failed(error) => format!("{} {error}", t!("Denetlenemedi:")),
-        _ => crate::i18n::tx("Güncellemeler güvenle indirilir ve uygulama içinde kurulur.", "Updates download securely and install within the app.").to_string(),
+        State::NotInstalled => Some(crate::i18n::tx("Bu geliştirme kopyası uygulama paketi olmadan güncellenemez.", "This development copy needs its app bundle to update.").to_string()),
+        State::Checking => Some(t!("Denetleniyor…").to_string()),
+        State::UpToDate => Some(crate::i18n::tx("Uyumlu yeni bir güncelleme yok.", "No compatible updates are available.").to_string()),
+        State::Available(version) => Some(format!("Brysk {version} — {}", crate::i18n::tx("güncelleme var", "update available"))),
+        State::Installing => Some(crate::i18n::tx("Güncellemeden önce etkin dosya işlemlerinin bitmesi bekleniyor.", "Waiting for active file operations before updating.").to_string()),
+        State::Failed(error) => Some(format!("{} {error}", t!("Denetlenemedi:"))),
+        _ => None,
     };
     let available = matches!(state, State::Available(_));
     let control = if matches!(state, State::NotInstalled | State::Installing) {
@@ -3325,7 +3312,7 @@ fn update_card(p: &Palette, _s: &Settings) -> AnyElement {
             p,
             L::RefreshCw,
             t!("Güncellemeler").into(),
-            Some(text.into()),
+            text.map(Into::into),
             Some(control),
         ))
         .into_any_element()
@@ -3455,7 +3442,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::RefreshCw,
             crate::i18n::tx("Güncellemeleri kendiliğinden denetle", "Check for updates automatically"),
-            Some(crate::i18n::tx("Güncelleme varsa başlık çubuğunda bir düğme gösterilir. Kurulumu siz başlatırsınız.", "Shows a title-bar button when an update is available. You choose when to install.")),
+            None,
             sw("auto-check-upd", p, rf_mac::updater::automatic_checks(), |_, on| rf_mac::updater::set_automatic_checks(on)),
         ),
         section(p, "GitHub"),

@@ -396,19 +396,10 @@ impl FolderView {
                 return;
             }
             let _ = cx.update(|cx| {
-                let here = dir.clone();
-                let select = move |arrived: Vec<PathBuf>, cx: &mut App| {
-                    // select what arrived, if this view still shows that folder
-                    let names: Vec<String> = arrived.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
-                    let _ = this.update(cx, |v, cx| {
-                        if v.current_dir().as_deref() == Some(here.as_path()) {
-                            v.select_when_listed(names, cx);
-                        }
-                    });
-                };
+                let _ = &this;
                 match clip {
-                    Some((paths, kind)) => crate::status_center::transfer_then(cx, force.unwrap_or(kind), paths, dir, select),
-                    None => crate::status_center::paste_virtual(cx, dir, select),
+                    Some((paths, kind)) => crate::status_center::transfer(cx, force.unwrap_or(kind), paths, dir),
+                    None => crate::status_center::paste_virtual(cx, dir, |_, _| {}),
                 }
             });
         })

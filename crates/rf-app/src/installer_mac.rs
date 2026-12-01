@@ -45,7 +45,10 @@ pub fn is_beta(_version: &str) -> bool {
 }
 
 pub fn version_full() -> String {
-    format!("{} (macOS)", env!("CARGO_PKG_VERSION"))
+    option_env!("IFINDER_FULL_VERSION")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_string()
 }
 
 /// Main thread: Sparkle supplies the check/download/relaunch windows.

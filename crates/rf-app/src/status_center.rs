@@ -782,8 +782,9 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
     }
     let title = format!("{}: {}", t!("Yapıştırılıyor"), short(&dest));
     let unread = t!("Kaynaktan okunamadı").to_string();
-    let arrived = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let arrived = Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
     let out = arrived.clone();
+    let arrived_dest = dest.clone();
     start_with(
         cx,
         title,
@@ -809,6 +810,8 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
         },
         Some(Box::new(move |_, cx| {
             let list = std::mem::take(&mut *arrived.lock().unwrap());
+            let names: Vec<String> = list.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+            crate::workspace::select_in_open_views(&arrived_dest, &names, cx);
             after(list, cx)
         })),
     );
@@ -843,7 +846,15 @@ fn transfer_inner(
     let arrived = Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
     let landed = arrived.clone();
     let top = dest.clone();
-    let on_done: Option<OnDone> = after.map(|f| -> OnDone { Box::new(move |_, cx: &mut App| f(std::mem::take(&mut *arrived.lock().unwrap()), cx)) });
+    let arrived_dest = dest.clone();
+    let on_done: Option<OnDone> = Some(Box::new(move |_, cx: &mut App| {
+        let list = std::mem::take(&mut *arrived.lock().unwrap());
+        let names: Vec<String> = list.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+        crate::workspace::select_in_open_views(&arrived_dest, &names, cx);
+        if let Some(f) = after {
+            f(list, cx);
+        }
+    }));
     // the strip's sentence, what the finished card opens, and the mark that tells its "Geri al" which undo record is its own
     let words = match kind {
         Transfer::Copy => t!("{items} kopyalanıyor: {dest}"),

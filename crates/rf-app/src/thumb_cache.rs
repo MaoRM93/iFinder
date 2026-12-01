@@ -99,15 +99,8 @@ pub fn clear_all(cx: &mut App) -> Cleared {
 /// The settings cards: the limit, and the size now with the clear button.
 pub fn cards(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
     let current = thumbcache::limit_mb(s.thumb_cache_mb);
-    let (bytes, images, caches) = totals(cx);
-    let mut now = format!("{} {} · {}", images, t!("görsel"), rf_core::format::size(bytes as u64));
-    if caches > 1 {
-        // (each window has its own cache with its own share of the limit: the sum can pass it)
-        now = format!("{now} · {caches} {}", t!("önbellek toplamı"));
-    }
-    if let Some(c) = cx.try_global::<Registry>().and_then(|r| r.last_clear) {
-        now = format!("{now}. {}: {} {} · {}", t!("Son temizlik"), c.images, t!("görsel"), rf_core::format::size(c.bytes as u64));
-    }
+    let (bytes, _, _) = totals(cx);
+    let now = rf_core::format::size(bytes as u64);
     let mut choices: Vec<u32> = thumbcache::CHOICES_MB.to_vec();
     if !choices.contains(&current) {
         // (a value written into the settings file by hand stays visible in the menu)
@@ -119,11 +112,7 @@ pub fn cards(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::Image,
             t!("Küçük resim önbelleği"),
-            Some(if cfg!(target_os = "macos") {
-                t!("Küçük resimler ve simgeler yalnızca bellekte tutulur; sınır her pencerenin kendi önbelleği içindir ve aşılınca en eskiden kullanılanlar atılır. Sistemin kendi küçük resim önbelleğine dokunulmaz.")
-            } else {
-                t!("Küçük resimler ve simgeler yalnızca bellekte tutulur; sınır her pencerenin kendi önbelleği içindir ve aşılınca en eskiden kullanılanlar atılır. Windows'un kendi küçük resim önbelleğine dokunulmaz.")
-            }),
+            None,
             select_box("thumb-limit", p, format!("{current} MB"), move |_| {
                 choices
                     .iter()

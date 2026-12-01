@@ -353,6 +353,35 @@ pub fn any_main_window(cx: &App) -> bool {
         .is_some_and(|g| g.0.iter().any(|(h, ws)| ws.upgrade().is_some() && open.iter().any(|w| w.window_id() == h.window_id())))
 }
 
+/// Tells every open tab/pane currently showing `dir` to select and scroll to `names` once listed.
+pub fn select_in_open_views(dir: &Path, names: &[String], cx: &mut App) {
+    if names.is_empty() {
+        return;
+    }
+    let Some(list) = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()) else { return };
+    for (_, ws) in list {
+        let Some(ws) = ws.upgrade() else { continue };
+        let views: Vec<Entity<FolderView>> = {
+            let w = ws.read(cx);
+            let mut v = Vec::with_capacity(w.tabs.len() * 2);
+            for t in &w.tabs {
+                v.push(t.left.clone());
+                if let Some(r) = &t.right {
+                    v.push(r.clone());
+                }
+            }
+            v
+        };
+        for view in views {
+            view.update(cx, |fv, cx| {
+                if fv.current_dir().as_deref() == Some(dir) {
+                    fv.select_when_listed(names.to_vec(), cx);
+                }
+            });
+        }
+    }
+}
+
 /// A second launch's message that asks for a file to be shown selected in its folder
 /// (`Brysk /select,<file>`, like Explorer).
 pub const SELECT_PREFIX: &str = "\u{1}select:";
@@ -3232,9 +3261,6 @@ impl Workspace {
         let lens_key = (active && self.sidebar_lens && !self.sidebar_lens_claimed.replace(true)).then(|| crate::glass::key_of(&target));
         let fluent = active && lens_key.is_none();
         self.sb_pill_cur_order.borrow_mut().push(target3.clone());
-        let sb_anim = crate::settings::animations() && self.sb_pill_delta.abs() >= 0.5;
-        let sb_delta = self.sb_pill_delta;
-        let sb_serial = self.sb_pill_serial;
         // drives look alike as bare icons: on the rail their letter sits in the icon's corner
         let letter = target3.path().filter(|_| rail).and_then(|p| {
             let s = p.to_str()?;
@@ -3252,14 +3278,7 @@ impl Workspace {
             .rounded(theme::RADIUS_SM)
             .text_sm()
             .relative()
-            .when(fluent, |d| {
-                let pill = if sb_anim {
-                    theme::selection_pill_fluent(p, ("sb-pill", sb_serial), sb_delta)
-                } else {
-                    theme::selection_pill(p).into_any_element()
-                };
-                d.bg(p.selection).child(pill)
-            })
+            .when(fluent, |d| d.bg(p.selection))
             // while the row moves (the sidebar scrolls) the scene paints the pill itself: the engine's lens would trail the row
             .when(lens_key.is_some() && crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_SIDEBAR) != crate::glass::LensPhase::Rest, |d| {
                 d.child(crate::glass::lens_stand_in(p.dark, 32.))

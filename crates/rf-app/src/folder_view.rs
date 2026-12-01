@@ -1745,7 +1745,9 @@ impl FolderView {
                 }
                 self.cursor = found.first().copied();
                 self.anchor = found.first().copied();
-                self.scroll.scroll_to_item(self.scroll_row(found[0]), ScrollStrategy::Nearest);
+                let row = self.scroll_row(found[0]);
+                let strategy = if self.row_is_visible(row) { ScrollStrategy::Nearest } else { ScrollStrategy::Center };
+                self.scroll.scroll_to_item(row, strategy);
                 cx.notify();
             }
             // keep waiting for the rest while the watcher catches up
@@ -1762,7 +1764,9 @@ impl FolderView {
         if let Some(name) = self.reselect.take() {
             if let Some(vi) = self.visible.iter().position(|&i| &*self.entries[i as usize].name == name) {
                 self.select_only(vi);
-                self.scroll.scroll_to_item(self.scroll_row(vi), ScrollStrategy::Nearest);
+                let row = self.scroll_row(vi);
+                let strategy = if self.row_is_visible(row) { ScrollStrategy::Nearest } else { ScrollStrategy::Center };
+                self.scroll.scroll_to_item(row, strategy);
                 if std::mem::take(&mut self.rename_after_load) {
                     self.pending_rename = true;
                 }
@@ -3258,6 +3262,9 @@ impl FolderView {
             return;
         }
         self.reselect_many = Some((names, Instant::now() + std::time::Duration::from_secs(6)));
+        if !self.loading {
+            self.apply_reselect(cx);
+        }
         self.soft_reload(cx);
     }
 
@@ -4391,7 +4398,7 @@ impl FolderView {
             let store = &cx.global::<crate::tags::Tags>().0;
             store.defs.iter().map(|d| (d.id, d.name.clone(), d.color, store.paths_with(d.id).len())).collect()
         };
-        let card = |id: ElementId| {
+        let tile = |id: ElementId| {
             v_flex()
                 .id(id)
                 .p_3()
@@ -4399,11 +4406,10 @@ impl FolderView {
                 .min_w_0()
                 .rounded(theme::RADIUS)
                 .bg(p.tile_bg)
-                .border_1()
-                .border_color(p.border)
                 .cursor_pointer()
                 .hover(|s| s.bg(p.tile_hover))
         };
+        let card = |id: ElementId| tile(id).border_1().border_color(p.border);
         let section = |title: &'static str| div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title);
 
         // equal-width columns: a card alone on the last row is as wide as the others
@@ -4484,7 +4490,7 @@ impl FolderView {
                 None => Icon::new(f.icon).size(px(28.)).text_color(p.accent).into_any_element(),
             };
             pinned_grid = pinned_grid.child(
-                card(("pin", i).into())
+                tile(("pin", i).into())
                     .group("pin-card")
                     .child(
                         h_flex()
@@ -4713,18 +4719,21 @@ impl FolderView {
                     }))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         this.home_press = None;
-                        if is_dir {
-                            this.navigate(Location::Path(target.clone()), cx);
-                        } else if this.picking {
-                            // In the Open dialog, a single click reveals the selection; a double click picks it.
-                            if ev.click_count() >= 2 {
+                        if this.picking {
+                            if is_dir {
+                                this.navigate(Location::Path(target.clone()), cx);
+                            } else if ev.click_count() >= 2 {
                                 cx.emit(FolderEvent::Picked(vec![target.clone()]));
                             } else if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
                                 this.set_reselect(name.to_string_lossy().into_owned());
                                 this.navigate(Location::Path(dir.to_path_buf()), cx);
                             }
-                        } else {
-                            open_in_background(target.clone(), cx);
+                        } else if ev.click_count() >= 2 {
+                            if is_dir {
+                                this.navigate(Location::Path(target.clone()), cx);
+                            } else {
+                                open_recent_in_background(target.clone(), cx);
+                            }
                         }
                     })),
             );
@@ -5194,6 +5203,15 @@ mod gutter_tests {
 
 pub(crate) fn open_in_background(path: PathBuf, cx: &mut App) {
     crate::places::record_access(&path, false, cx);
+    open_file_in_background(path, cx);
+}
+
+fn open_recent_in_background(path: PathBuf, cx: &mut App) {
+    open_file_in_background(path.clone(), cx);
+    crate::places::record_access_delayed(path, std::time::Duration::from_secs(3), cx);
+}
+
+fn open_file_in_background(path: PathBuf, cx: &mut App) {
     // (the name test first: it costs nothing, and `exists` on a place that has to wake up holds the UI thread)
     if !rf_mac::ftp::is_ftp(&path) && crate::nav_touch::may_hold_archive(&path) && !path.exists() && crate::archive_view::split(&path).is_some() {
         // an item inside an archive: extract just it (Status Center), open the real file

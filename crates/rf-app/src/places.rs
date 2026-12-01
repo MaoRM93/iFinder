@@ -432,9 +432,26 @@ pub fn record_access(path: &std::path::Path, is_dir: bool, cx: &mut App) {
     if is_dir || !path.is_absolute() { return; }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64).unwrap_or(0);
+    record_access_at(path, now, cx);
+}
+
+/// Delay recording an explicit file-open action so a double-click on a recent row does not reorder
+/// the list underneath the pointer.
+pub fn record_access_delayed(path: PathBuf, delay: std::time::Duration, cx: &mut App) {
+    if !path.is_absolute() { return; }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64).unwrap_or(0);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(delay).await;
+        let _ = cx.update(|cx| record_access_at(&path, now, cx));
+    })
+    .detach();
+}
+
+fn record_access_at(path: &std::path::Path, used_ms: i64, cx: &mut App) {
     crate::settings::update(cx, |s| {
         s.recent_access.retain(|(p, _, dir)| !*dir && p != path);
-        s.recent_access.insert(0, (path.to_path_buf(), now, false));
+        s.recent_access.insert(0, (path.to_path_buf(), used_ms, false));
         s.recent_access.truncate(100);
     });
 }

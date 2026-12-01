@@ -25,6 +25,16 @@ fn build_info() {
     println!("cargo:rustc-env=RUSTYFILES_COMMIT={hash}{}", if dirty { "+" } else { "" });
     println!("cargo:rustc-env=RUSTYFILES_BUILT={secs}");
     println!("cargo:rerun-if-env-changed=RUSTYFILES_STAMP_BUILD");
+    let ver_file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/macos/VERSION");
+    if ver_file.exists() {
+        println!("cargo:rerun-if-changed={}", ver_file.display());
+        if let Ok(v) = std::fs::read_to_string(&ver_file) {
+            let v = v.trim();
+            if !v.is_empty() {
+                println!("cargo:rustc-env=IFINDER_FULL_VERSION={v}");
+            }
+        }
+    }
     // a new commit or a checkout rebuilds the stamp: HEAD, the branch it points at, packed refs
     // (refs live in the common dir when this is a worktree)
     if let Some(dir) = git(&["rev-parse", "--git-dir"]) {

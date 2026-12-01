@@ -724,7 +724,7 @@ impl SidebarTree {
             .text_sm()
             .relative()
             .when(cut < 0., |d| d.overflow_hidden())
-            .when(selected && lens.is_none(), |d| d.bg(p.selection).child(theme::selection_pill(p)))
+            .when(selected && lens.is_none(), |d| d.bg(p.selection))
             .when_some(lens, |d, (key, hwnd)| {
                 // (while the row moves with a scroll the scene paints the pill itself: the engine's lens would trail the row)
                 let moving = crate::glass::lens_phase(hwnd, crate::glass::SLOT_SIDEBAR) != crate::glass::LensPhase::Rest;
