@@ -1,137 +1,126 @@
 <p align="center">
-  <img src="docs/readme/ifinder-banner.png" alt="Brysk — a macOS file manager that stays responsive. Built with Rust." width="100%">
+  <img src="docs/readme/ifinder-banner.png" alt="iFinder — 一款专为 macOS 打造的高性能 Rust 文件管理器" width="100%">
+</p>
+
+<h1 align="center">iFinder</h1>
+
+<p align="center">
+  一款专为 macOS 打造的高性能原生文件管理器，基于 Rust 与 GPUI 构建。<br>
+  兼具双栏标签体验、高速实时索引、DirectLook 即时预览与独立文件传输引擎。
 </p>
 
 <p align="center">
-  <a href="https://ko-fi.com/J3J3WWZKO" target="_blank" rel="noopener noreferrer">
-    <img height="36" src="https://storage.ko-fi.com/cdn/kofi6.png?v=6" border="0" alt="Support Brysk on Ko-fi">
-  </a>
+  <img src="https://img.shields.io/badge/Platform-macOS%2013.0%2B-black?logo=apple" alt="macOS 13.0+">
+  <img src="https://img.shields.io/badge/Written%20in-Rust%202024-orange?logo=rust" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/Version-101.0.0.105-blue" alt="Version 101.0.0.105">
+  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
 </p>
 
-# iFinder
+---
 
-iFinder is a **macOS-only file manager**, written in Rust, with an Explorer-inspired interface
-and a native macOS core. Based on [rustyfiles](https://github.com/gelenmedya/rustyfiles) by
-Özer Güzel, it has been **extensively reworked and extended for macOS**: a native filesystem
-and file-operation layer, macOS system integration, a rebuilt preview pipeline, and substantial
-performance and interface changes.
+## 项目简介
 
-> **Version: 0.1.1.** Requires macOS 13 or later. Releases are universal (Apple silicon + Intel)
-> Developer ID builds, notarised and stapled as DMGs.
+**iFinder** 是一款面向 macOS（支持 Apple Silicon 与 Intel，要求 macOS 13.0 及以上）的现代文件管理器。项目基于 [Brysk](https://github.com/rexmont/brysk) 与 [rustyfiles](https://github.com/gelenmedya/rustyfiles) 深度重构与定制，移除了非 macOS 冗余组件，围绕 macOS 原生文件系统、快捷键习惯与桌面工作流进行了持续优化。
 
-## Why Brysk
+## 核心特性
 
-- Tabs and **split panes**, details / grid / column views, grouping, a shelf and a preview pane.
-- A fast **name index** with live FSEvents updates, application search and Chrome/Edge bookmarks.
-- **DirectLook** previews with Space: images, video with sound, PDF, text/code, archives and more.
-- A macOS-native **copy/move engine**: progress, pause/resume, verification, speed limit,
-  Finder-style `name copy` names and non-destructive keep-both clashes.
-- Finder tags, Trash with its own journal and undo, archives opened like folders, Git status,
-  folder sizes and disk usage.
-- Native menu bar, Dock/background reopen, native panels and Share sheet, Cmd shortcuts alongside
-  the Explorer keys, and 49 interface languages.
+### 1. 高效浏览与工作区管理
+- **多标签与双栏模式（Dual Pane）**：支持标签页管理、已保存会话（Session）的保存与恢复，以及单窗口左右双栏并行操作与跨面板复制/移动。
+- **多样视图与分组**：支持**详情、列表、卡片、网格、分栏**五种布局模式；支持按名称、类型、修改/创建日期、年/月/日、大小、标签及所在文件夹等多种维度分组。
+- **可调列宽与持久化**：详情列表与主页「最近访问」列表均支持拖拽表头分隔线实时调整列宽，并自动持久化保存。
+- **主页快速访问与别名跳转**：支持将常用目录固定至侧边栏或主页快速访问，支持为文件夹设置 `@别名` 并在地址栏快速直达。
 
-## Finder vs Brysk
+### 2. 高速检索与即时预览
+- **实时文件名索引**：内置本地名称索引并结合 macOS `FSEvents` 实时增量更新，支持从搜索索引中排除指定目录，同时支持应用检索与浏览器书签检索。
+- **DirectLook 快速预览**：按下 `Space` 即可毫秒级预览图片、音视频、PDF、文本/代码、压缩包、邮件等常见格式，无需启动外部应用。
+- **磁盘空间占用分析**：支持以可视化矩形树图（Treemap）分析任意目录的体积分布，快速定位大文件。
 
-**Everyday browsing**
+### 3. 独立文件引擎与生产力工具
+- **可控的传输队列**：独立的复制/移动引擎，支持任务进度查看、暂停/继续、校验、限速与队列管理；冲突时默认保留双方文件，避免误覆盖。
+- **中转架（Shelf）与批量处理**：支持将多个目录的文件先收集至中转架再统一复制/移动；内置支持正则表达式与模式替换的**批量重命名**，以及文件夹展平功能。
+- **压缩包直读与打包**：可将 `ZIP`、`7z`、`tar`（含 `zst`/`gz`）等归档直接当作普通文件夹浏览，并支持右键快速压缩与多种解压策略。
+- **废纸篓与撤销/重做**：维护独立的操作日志与撤销栈，支持快捷撤销/重做最近文件操作与废纸篓管理。
 
-| | Finder | Brysk |
-|---|---|---|
-| Tabs | Yes | Yes |
-| Side-by-side panes | No | Yes — split the tab |
-| Views | Icons, list, columns, gallery | Details, grid, columns |
-| Quick preview | Quick Look | DirectLook (Space) |
-| Search | Spotlight, including file contents | Fast name index + live updates; apps and browser bookmarks; no content index |
-| Batch rename | Yes | Yes — patterns, find/replace, regex |
-| Network shares | SMB/AFP discovery | Mounted volumes only |
+### 4. macOS 原生集成与开发者友好
+- **原生生态联动**：支持 Finder 颜色标签同步、AirDrop 隔空投送、系统共享菜单、快捷图片格式转换（PNG/JPEG）、显示软件包内容、在访达中显示以及目录树侧边栏。
+- **结构化右键菜单**：按**基础编辑、打开与定位、文件处理、分类与组织、共享与传输、信息与高级操作**六大逻辑分组组织，自动清理空组与多余分隔线。
+- **Git 与终端联动**：支持在文件列表展示 Git 状态列，右键可直接初始化仓库、克隆仓库或一键在终端中打开当前路径。
+- **可选接管访达 Dock 点击**：内置轻量后台辅助进程 `ifinder-finder-agent`（需在系统设置中授予辅助功能权限），支持点击 Dock 访达图标时自动唤起 iFinder，关闭选项即可恢复原生行为。
 
-**Files and power features**
+---
 
-| | Finder | Brysk |
-|---|---|---|
-| Copy / move | System engine, conflict prompt | Own engine: queue, pause, verify, speed limit; name clashes keep both |
-| Trash | All apps, Put Back | Own journal + undo; other apps' Trash items need Full Disk Access and are not listed |
-| Archives | Creates and extracts ZIP | Opens ZIP/7z/tar like folders and extracts them |
-| Finder tags | Yes | Read and written back to Finder |
-| Git | — | Status column, branch/sync, init/clone |
-| Folder size / disk usage | Get Info | On-demand size column and disk-usage view |
-| Open in Terminal / editor | Services | Context menu + status bar; editor auto-detected |
-| Shortcuts | macOS | macOS Cmd **and** Explorer Ctrl keys |
+## 仓库结构
 
-Current builds include Sparkle for in-app updates: check in Settings → About,
-or use the title-bar **Update available** button when a newer build is found.
-See [macOS updates](docs/macos-updates.md).
-
-## Performance
-
-Latest recorded measurements on macOS 26 arm64. Application memory was measured in a release build
-with the search index enabled; the other measurements used debug builds.
-
-- **Folder opening:** longest measured UI-thread stall of **34–39 ms**.
-- **Search index:** **480k names** use **39 MB** of memory and a **22 MB** disk cache.
-- **Application memory:** approximately **208 MB RSS / 111 MB physical footprint**, with the index enabled.
-- **Thumbnails:** **40 MB** physical footprint for a 96-image grid; approximately **198 MB** after a 300-preview walk.
-- **Git:** **47 ms** for `git status` in a large repository.
-- **Undo/redo:** approximately **4 MB** additional memory for a 50-operation history.
-- **Idle CPU:** effectively zero.
-
-## Install
-
-Download the latest DMG from [Releases](https://github.com/rexmont/brysk/releases), open it and
-drag **Brysk** to Applications. The build is signed and notarised; no Gatekeeper bypass is needed.
-
-Onboarding offers Finder Dock-click replacement with its checkbox selected by default. Continue
-applies the choice; it can also be changed in Settings → General. A small
-macOS-managed background helper opens Brysk even after **Quit (⌘Q)**. It needs Accessibility
-access and intercepts plain left-clicks only; right-clicks and modified clicks keep their usual
-Finder behavior. Turning the option off unregisters the helper. Native filesystem notifications
-restore Finder clicks if Brysk is moved or removed. There is no polling, system patch or SIP
-change. After granting Accessibility access, return to Brysk to activate the integration.
-
-The optional menu-bar icon is off by default and can be enabled in Settings → General.
-Settings → Advanced controls whether Brysk keeps running after its windows close; this is
-independent of the icon and Finder helper. **Quit (⌘Q)** exits Brysk.
-
-## Build from source
-
-```sh
-git clone https://github.com/rexmont/brysk.git
-cd brysk
-./scripts/build-macos.sh          # → target/Brysk Debug.app
-open "target/Brysk Debug.app"
+```text
+.
+├── crates/
+│   ├── rf-app         # 主程序 UI（ifinder）、预览助手（directlook）与交互逻辑
+│   ├── rf-mac         # macOS 原生文件操作、索引、缩略图、Finder 代理与系统集成
+│   ├── rf-core        # 跨模块核心数据结构、排序/分组与属性列计算
+│   ├── rf-archive     # 压缩包浏览、打包与解压支持（ZIP / 7z / tar 等）
+│   ├── rf-player      # 音视频播放支持
+│   └── rustdecoder    # 媒体解码管线
+├── docs/              # 设计文档、更新记录与说明资源
+├── packaging/macos/   # Info.plist、Entitlements、应用图标与版本号配置
+└── scripts/           # macOS 编译、签名与 DMG 打包脚本
 ```
 
-Debug builds use a separate app identity, settings folder and DirectLook instance. They leave
-Finder Dock integration, the global HyperSearch shortcut and release updates to the release app.
+---
 
-For a release DMG (universal, Developer ID, notarised):
+## 从源码编译与打包
+
+### 环境要求
+- macOS 13.0 或更高版本
+- Rust 工具链（Edition 2024，推荐使用 `rustup` 安装最新 `stable`）
+- Xcode Command Line Tools
+
+### 编译调试版
 
 ```sh
-UNIVERSAL=1 \
-BRYSK_DEVELOPER_ID='Developer ID Application: …' \
-BRYSK_NOTARY_PROFILE='<notarytool keychain profile>' \
-./scripts/package-macos.sh        # → dist/Brysk-<version>.dmg
+git clone https://github.com/MaoRM93/iFinder.git
+cd iFinder
+./scripts/build-macos.sh
+open "target/iFinder Debug.app"
 ```
 
-Port notes: [`docs/port-macos.md`](docs/port-macos.md). Upstream sync:
-[`docs/upstream.md`](docs/upstream.md).
+### 编译发布版
 
-## Known limits
+```sh
+PROFILE=release ./scripts/build-macos.sh
+# 输出路径：target/release/iFinder.app
+```
 
-- Trash lists items Brysk deleted; Finder/other-app items require Full Disk Access and are not
-  enumerated. The empty state explains this.
-- Name clashes keep both instead of asking replace/skip; nothing is overwritten.
-- Get Info is read-only (no permission or tag editing yet).
-- Finder Services/system-wide default-file-manager registration are not implemented; network locations must be mounted first.
+### 打包通用二进制 DMG（需 Developer ID 与公证配置）
 
-## Credits
+```sh
+IFINDER_DEVELOPER_ID='Developer ID Application: Your Name (TEAMID)' \
+IFINDER_NOTARY_PROFILE='your-notarytool-profile' \
+./scripts/package-macos.sh
+# 输出路径：dist/iFinder-<version>.dmg
+```
 
-Brysk is based on [rustyfiles](https://github.com/gelenmedya/rustyfiles) by
-[Özer Güzel](https://github.com/gelenmedya). Brysk retains the original MIT licence and copyright notices.
+> 注：脚本会自动递增 `packaging/macos/VERSION` 的第 4 段构建号并同步写入 `Info.plist`。若仅在本地制作非公证安装包，可参考 `scripts/build-macos.sh` 产物后使用 `hdiutil` 封装 DMG。
 
-The Finder Dock-click integration is a Rust port of
-[finder-replace](https://github.com/mishamyrt/finder-replace) by Mikhail Khrustik, also MIT
-licensed. Its copyright and full permission notice are reproduced in [NOTICE](NOTICE).
+---
 
-The full MIT licence, including the upstream copyright notice, is in [LICENSE](LICENSE).
-Project and third-party attribution is in [NOTICE](NOTICE); both files ship inside `Brysk.app`.
+## 运行单元测试
+
+```sh
+cargo test --workspace
+```
+
+---
+
+## 已知限制
+
+- 废纸篓视图主要展示由 iFinder 删除的文件及日志；读取系统或其它应用移入废纸篓的项目需要授予「完全磁盘访问权限」。
+- 「显示简介 / 属性」面板当前以信息查看为主，暂不支持直接修改底层权限位。
+- 网络共享目录需先在系统中挂载至本地卷后，再通过 iFinder 进行浏览与操作。
+
+---
+
+## 致谢与开源协议
+
+- 本项目基于 [Brysk](https://github.com/rexmont/brysk) 与 [rustyfiles](https://github.com/gelenmedya/rustyfiles)（作者：[Özer Güzel](https://github.com/gelenmedya)）构建并演进。
+- Finder Dock 点击集成逻辑参考自 [finder-replace](https://github.com/mishamyrt/finder-replace)（作者：Mikhail Khrustik）。
+- 本项目遵循 **MIT License**，完整授权与第三方声明见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
