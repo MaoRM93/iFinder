@@ -1,5 +1,5 @@
 <p align="center">
-<img width="256" height="256" alt="000000" src="https://github.com/user-attachments/assets/9c34ed4d-a386-4777-864e-f8feb3f4e107" />
+<img width="128" height="128" alt="000000" src="https://github.com/user-attachments/assets/9c34ed4d-a386-4777-864e-f8feb3f4e107" />
 </p>
 
 <h1 align="center">iFinder</h1>
