@@ -20,7 +20,7 @@
 
 ## 项目简介
 
-**iFinder** 是一款面向 macOS（支持 Apple Silicon 与 Intel，要求 macOS 13.0 及以上）的现代文件管理器。项目基于 [Brysk](https://github.com/rexmont/brysk) 与 [rustyfiles](https://github.com/gelenmedya/rustyfiles) 深度重构与定制，移除了非 macOS 冗余组件，围绕 macOS 原生文件系统、快捷键习惯与桌面工作流进行了持续优化。
+**iFinder** 是一款面向 macOS（支持 Apple Silicon 与 Intel，要求 macOS 13.0 及以上）的现代文件管理器。项目基于 [Brysk](https://github.com/rexmont/brysk) 与 [rustyfiles](https://github.com/gelenmedya/rustyfiles) 深度重构与定制，移除了非 macOS 冗余组件，围绕 macOS 原生文件系统、快捷键习惯与桌面工作流进行了持续优化，并可以与开发者旗下的 MacEverything 等工具实现联动。
 
 ## 核心特性
 
