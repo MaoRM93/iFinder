@@ -862,6 +862,7 @@ pub fn start(roots: Vec<PathBuf>, _dir: PathBuf) {
         {
             let slot = slot.clone();
             let _ = std::thread::Builder::new().name("rf-index".into()).spawn(move || {
+                background_index_priority();
                 if let Some(old) = Index::load(&slot.cache) {
                     let n = u64::from(old.live);
                     let mem = old.heap_bytes() as u64;
@@ -912,6 +913,7 @@ pub fn start(roots: Vec<PathBuf>, _dir: PathBuf) {
         *slot.watcher.lock().unwrap() = Some(watcher);
         let slot = slot.clone();
         let _ = std::thread::Builder::new().name("rf-index-watch".into()).spawn(move || {
+            background_index_priority();
             let mut last_save = Instant::now();
             while let Ok(first) = rx.recv() {
                 let mut rescan = first.need_rescan() || overflow.swap(false, Ordering::Relaxed);
@@ -1213,4 +1215,13 @@ mod tests {
         assert_eq!(fold("İŞLEM"), "islem");
         assert_eq!(fold("ılık"), "ilik");
     }
+}
+
+/// Bulk indexing yields CPU and I/O scheduling priority to interactive UI work.
+fn background_index_priority() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+    }
+    // QOS_CLASS_BACKGROUND, applied to these worker threads only.
+    unsafe { let _ = pthread_set_qos_class_self_np(0x09, 0); }
 }

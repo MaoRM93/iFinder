@@ -142,7 +142,7 @@ pub struct Workspace {
     glass_shown: bool,
     /// How the engine last said it keeps the windows out of the capture: the settings page's note depends on it, and the engine can
     /// change it later (a session that fails makes it fall back).
-    glass_capture: rf_win::glass::CaptureMode,
+    glass_capture: rf_mac::glass::CaptureMode,
     /// Counts the attach attempts; a watcher of an older attempt stops.
     glass_gen: u32,
     /// Set by `render` around the call that builds the sidebar: the selected row of that sidebar is a glass lens (the engine draws the
@@ -157,6 +157,12 @@ pub struct Workspace {
     /// This frame's strip gave the selected tab its lens / the "+" button its lens. A frame that ends without a claim takes the lens out.
     tab_lens_claimed: bool,
     plus_lens_claimed: bool,
+    /// Sidebar Fluent selection pill animation state.
+    sb_pill_last_loc: Option<Location>,
+    sb_pill_prev_order: Vec<Location>,
+    sb_pill_cur_order: std::cell::RefCell<Vec<Location>>,
+    sb_pill_delta: f32,
+    sb_pill_serial: u64,
     /// Address-bar folder completions for the typed text, and the highlighted one.
     addr_suggest: Vec<PathBuf>,
     addr_sel: Option<usize>,
@@ -240,7 +246,7 @@ fn update_jump_list(places: &crate::places::Places) {
         .iter()
         .filter(|r| r.is_dir && !pins.iter().any(|(_, p)| *p == r.target))
         .take(6)
-        .map(|r| (rf_win::localized::label_if_known(&r.target).map_or_else(|| r.name.clone(), |l| l.to_string()), r.target.clone()))
+        .map(|r| (rf_mac::localized::label_if_known(&r.target).map_or_else(|| r.name.clone(), |l| l.to_string()), r.target.clone()))
         .collect();
     let labels = [t!("Yeni pencere"), t!("Yeni sekme"), t!("Sabitlenenler"), t!("Son klasörler")];
     {
@@ -253,7 +259,7 @@ fn update_jump_list(places: &crate::places::Places) {
     let Ok(exe) = std::env::current_exe() else { return };
     // A run of changes is ONE write: of the last of them, a moment after it (`TURN` says which change is the last). WHY: the recent
     // folders can change several times within a second (nine times in five seconds in a user's log), every change started a write
-    // on a thread of its own, and the writes collided ("unable to remove the file to be replaced", see `rf_win::jumplist::set`).
+    // on a thread of its own, and the writes collided ("unable to remove the file to be replaced", see `rf_mac::jumplist::set`).
     use std::sync::atomic::Ordering::Relaxed;
     static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -263,9 +269,9 @@ fn update_jump_list(places: &crate::places::Places) {
         if TURN.load(Relaxed) != turn {
             return;
         }
-        let tasks = [(labels[0], rf_win::jumplist::NEW_WINDOW_ARG), (labels[1], "")];
+        let tasks = [(labels[0], rf_mac::jumplist::NEW_WINDOW_ARG), (labels[1], "")];
         let cats = [(labels[2].to_string(), pins), (labels[3].to_string(), recent)];
-        if let Err(e) = rf_win::jumplist::set(&exe, &tasks, &cats) {
+        if let Err(e) = rf_mac::jumplist::set(&exe, &tasks, &cats) {
             // (not written: the next look at the places writes it, even when nothing has changed by then)
             if TURN.load(Relaxed) == turn {
                 *LAST.lock().unwrap() = None;
@@ -352,7 +358,7 @@ pub fn any_main_window(cx: &App) -> bool {
 pub const SELECT_PREFIX: &str = "\u{1}select:";
 
 /// A file to select in the window that just opened its folder ("Show in folder" from another app,
-/// see rf_win::shell_window): selected in place, or its folder opened when no window shows it.
+/// see rf_mac::shell_window): selected in place, or its folder opened when no window shows it.
 pub const SELECT_HERE_PREFIX: &str = "\u{1}select-here:";
 
 /// A second launch on a shell folder (a phone, Network…) reaches the running window as this
@@ -525,7 +531,7 @@ pub fn route_ipc(msg: String, cx: &mut App) {
 }
 
 /// [`route_ipc`], saying whether the request is taken care of: false only when it needed a window and none could be made. The
-/// launch of a second process waits for this answer (see `rf_win::handover`) and shows the folder itself on false.
+/// launch of a second process waits for this answer (see `rf_mac::handover`) and shows the folder itself on false.
 pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     // the dock's file search asks this app over the pipe (the dock does not hold the name index), and a window-less start greets it
     if crate::search_pipe::handle_private(&msg, cx.global::<crate::settings::Settings>().name_index) {
@@ -560,7 +566,7 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         }
         return true;
     }
-    if msg.trim() == rf_win::jumplist::NEW_WINDOW_ARG {
+    if msg.trim() == rf_mac::jumplist::NEW_WINDOW_ARG {
         return crate::open_main_window_made(Some(Location::Home), None, None, cx);
     }
     if msg.trim() == crate::quick_search::LAUNCH_ARG {
@@ -665,7 +671,7 @@ impl Workspace {
         let mut subs = Vec::new();
         #[cfg(target_os = "macos")]
         subs.push(cx.observe_window_activation(window, |_, window, _| {
-            if window.is_window_active() { rf_win::finder_replace::retry(); }
+            if window.is_window_active() { rf_mac::finder_replace::retry(); }
         }));
         subs.push(cx.subscribe_in(&address, window, |this, input, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => {
@@ -679,7 +685,7 @@ impl Workspace {
                 if text.trim().to_lowercase().starts_with("shell:") {
                     // resolve in the background (shell namespace), then navigate
                     let t = text.trim().to_string();
-                    let work = cx.background_spawn(async move { rf_win::shell::resolve_shell_path(&t) });
+                    let work = cx.background_spawn(async move { rf_mac::shell::resolve_shell_path(&t) });
                     cx.spawn_in(window, async move |this, cx| {
                         if let Some(p) = work.await {
                             let _ = this.update_in(cx, |ws, window, cx| ws.navigate(Location::Path(p), window, cx));
@@ -725,6 +731,15 @@ impl Workspace {
                 this.run_search(q, window, cx);
                 return;
             }
+            if let InputEvent::Focus = ev {
+                if !this.search_mode {
+                    this.search_mode = true;
+                    this.editing_address = false;
+                    this.clear_suggestions();
+                    cx.notify();
+                }
+                return;
+            }
             if let InputEvent::Change = ev {
                 let q = input.read(cx).value().to_string();
                 #[cfg(target_os = "macos")]
@@ -733,7 +748,16 @@ impl Workspace {
                     return;
                 }
                 if let Some(tab) = this.tabs.get(this.active).map(|t| t.view().clone()) {
-                    tab.update(cx, |v, cx| v.set_query(q, cx));
+                    tab.update(cx, |v, cx| {
+                        if q.trim().is_empty() {
+                            v.set_query(String::new(), cx);
+                            if let Location::Search { root, .. } = v.location().clone() {
+                                v.navigate(Location::Path(root), cx);
+                            }
+                        } else {
+                            v.set_query(q, cx);
+                        }
+                    });
                 }
             }
             // clicking elsewhere: the Omnibar shows the path again (the query stays as a chip)
@@ -747,10 +771,10 @@ impl Workspace {
 
         // Repaint the status-bar renderer badge when the hybrid renderer switches devices.
         cx.spawn(async move |this, cx| {
-            let mut last = (gpui_windows::hybrid::switch_count(), gpui_windows::hybrid::mode());
+            let mut last = (crate::gpui_windows::hybrid::switch_count(), crate::gpui_windows::hybrid::mode());
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
-                let now = (gpui_windows::hybrid::switch_count(), gpui_windows::hybrid::mode());
+                let now = (crate::gpui_windows::hybrid::switch_count(), crate::gpui_windows::hybrid::mode());
                 if now != last {
                     last = now;
                     if this.update(cx, |_, cx| cx.notify()).is_err() {
@@ -829,13 +853,18 @@ impl Workspace {
             glass_dark: None,
             glass_failed: false,
             glass_shown: false,
-            glass_capture: rf_win::glass::CaptureMode::Off,
+            glass_capture: rf_mac::glass::CaptureMode::Off,
             glass_gen: 0,
             sidebar_lens: false,
             sidebar_lens_claimed: std::cell::Cell::new(false),
             tab_lens: false,
             tab_lens_claimed: false,
             plus_lens_claimed: false,
+            sb_pill_last_loc: None,
+            sb_pill_prev_order: Vec::new(),
+            sb_pill_cur_order: std::cell::RefCell::new(Vec::new()),
+            sb_pill_delta: 0.0,
+            sb_pill_serial: 0,
             addr_suggest: Vec::new(),
             addr_sel: None,
             _addr_task: None,
@@ -1112,7 +1141,7 @@ impl Workspace {
             FolderEvent::ToOtherPane(kind, paths) => {
                 if let Some(other) = this.other_pane(emitter) {
                     let dest = match other.read(cx).location() {
-                        Location::Path(p) if !rf_win::ftp::is_ftp(p) && rf_win::network::server_root(p).is_none() => Some(p.clone()),
+                        Location::Path(p) if !rf_mac::ftp::is_ftp(p) && rf_mac::network::server_root(p).is_none() => Some(p.clone()),
                         _ => None,
                     };
                     if let Some(dest) = dest {
@@ -1468,10 +1497,10 @@ impl Workspace {
         // List on a worker (can stall on network/optical drives); the shell thread only shows the menu.
         let listing = cx.background_spawn(async move {
             let mut entries: Vec<(String, PathBuf)> = match &dir {
-                None => rf_win::drives::visible_drives().into_iter().map(|d| (crate::places::drive_name(&d), d.root)).collect(),
+                None => rf_mac::drives::visible_drives().into_iter().map(|d| (crate::places::drive_name(&d), d.root)).collect(),
                 Some(d) => {
                     let mut v = Vec::new();
-                    let _ = rf_win::list_dir(d, 4096, &|| false, &mut |b| {
+                    let _ = rf_mac::list_dir(d, 4096, &|| false, &mut |b| {
                         for e in b {
                             if e.is_dir() && !e.is_package() && !e.is_hidden() {
                                 v.push((e.name.to_string(), d.join(&*e.name)));
@@ -1513,10 +1542,18 @@ impl Workspace {
         .detach();
     }
 
-    /// Boşluk: DirectLook'a (ayrı süreç) aç/kapat iletisi. DirectLook kapalıyken bir şey yapmaz.
+    /// Boşluk: DirectLook'a (ayrı süreç) aç/kapat iletisi; macOS'ta varsayılan olarak sistem Quick Look'u açar.
     fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
         use std::sync::atomic::Ordering;
         if !cx.global::<crate::settings::Settings>().directlook_enabled {
+            #[cfg(target_os = "macos")]
+            if let Some((path, _)) = self.active_tab().read(cx).preview_target() {
+                std::thread::spawn(move || {
+                    if let Err(e) = rf_mac::quick_actions::quick_look(&[path]) {
+                        log::warn!("quick_look: {e:#}");
+                    }
+                });
+            }
             return;
         }
         let open = crate::folder_view::QUICK_LOOK_OPEN.load(Ordering::Relaxed);
@@ -1689,7 +1726,7 @@ impl Workspace {
             ShelfEvent::Transfer(kind, items) => {
                 let dest = match self.active_tab().read(cx).location() {
                     Location::Path(p)
-                        if !rf_win::ftp::is_ftp(p) && rf_win::network::server_root(p).is_none() =>
+                        if !rf_mac::ftp::is_ftp(p) && rf_mac::network::server_root(p).is_none() =>
                     {
                         Some(p.clone())
                     }
@@ -1697,7 +1734,7 @@ impl Workspace {
                 };
                 if let Some(dest) = dest {
                     crate::status_center::transfer(cx, *kind, items.clone(), dest);
-                    if *kind == rf_win::fileops::Transfer::Move {
+                    if *kind == rf_mac::fileops::Transfer::Move {
                         // moved items leave their old place; the shelf is done with them
                         self.shelf.update(cx, |s, cx| s.clear(cx));
                     }
@@ -1804,7 +1841,7 @@ impl Workspace {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         match HasWindowHandle::window_handle(window).ok()?.as_raw() {
             RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
-            // `rf_win::window` on macOS takes the NSView pointer and reaches its NSWindow.
+            // `rf_mac::window` on macOS takes the NSView pointer and reaches its NSWindow.
             RawWindowHandle::AppKit(w) => Some(w.ns_view.as_ptr() as isize),
             _ => None,
         }
@@ -1823,21 +1860,21 @@ impl Workspace {
         if let Some(r) = self.compact.take() {
             let (rect, maximized, topmost) = (r.rect, r.maximized, r.topmost);
             cx.spawn(async move |_, _| {
-                rf_win::window::set_min_size(hwnd, None);
-                rf_win::window::place(hwnd, rect);
+                rf_mac::window::set_min_size(hwnd, None);
+                rf_mac::window::place(hwnd, rect);
                 if maximized {
-                    rf_win::window::maximize(hwnd);
+                    rf_mac::window::maximize(hwnd);
                 }
                 if !topmost {
-                    let _ = rf_win::window::set_topmost(hwnd, false);
+                    let _ = rf_mac::window::set_topmost(hwnd, false);
                 }
             })
             .detach();
         } else {
-            let Some((rect, maximized)) = rf_win::window::rect(hwnd) else { return };
+            let Some((rect, maximized)) = rf_mac::window::rect(hwnd) else { return };
             // restore to the normal (not maximized) rectangle later
             let normal = if maximized { None } else { Some(rect) };
-            let topmost = rf_win::window::is_topmost(hwnd);
+            let topmost = rf_mac::window::is_topmost(hwnd);
             let scale = window.scale_factor();
             let (w, h) = ((COMPACT_W * scale) as i32, (COMPACT_H * scale) as i32);
             // keep the top-right corner where it was: the overlay hugs the side it came from
@@ -1849,9 +1886,9 @@ impl Workspace {
             });
             let small = [right - w, top, right, top + h];
             cx.spawn(async move |_, _| {
-                rf_win::window::set_min_size(hwnd, Some((COMPACT_MIN.0, COMPACT_MIN.1)));
-                rf_win::window::place(hwnd, small);
-                let _ = rf_win::window::set_topmost(hwnd, true);
+                rf_mac::window::set_min_size(hwnd, Some((COMPACT_MIN.0, COMPACT_MIN.1)));
+                rf_mac::window::place(hwnd, small);
+                let _ = rf_mac::window::set_topmost(hwnd, true);
             })
             .detach();
             self.compact = Some(CompactRestore { rect: restore, maximized, topmost });
@@ -1861,8 +1898,8 @@ impl Workspace {
 
     fn toggle_always_on_top(&mut self, window: &mut Window) {
         let Some(hwnd) = Self::hwnd(window) else { return };
-        let on = !rf_win::window::is_topmost(hwnd);
-        if let Err(e) = rf_win::window::set_topmost(hwnd, on) {
+        let on = !rf_mac::window::is_topmost(hwnd);
+        if let Err(e) = rf_mac::window::set_topmost(hwnd, on) {
             log::warn!("always on top: {e}");
         }
     }
@@ -1889,13 +1926,13 @@ impl Workspace {
             return;
         }
         let expanded = expand_env(text.trim());
-        if !rf_win::complete::completable(&expanded) {
+        if !rf_mac::complete::completable(&expanded) {
             self.clear_suggestions();
             cx.notify();
             return;
         }
         let hidden = cx.global::<crate::settings::Settings>().show_hidden;
-        let work = cx.background_spawn(async move { rf_win::complete::complete_dirs(&expanded, 8, hidden) });
+        let work = cx.background_spawn(async move { rf_mac::complete::complete_dirs(&expanded, 8, hidden) });
         self._addr_task = Some(cx.spawn(async move |this, cx| {
             let list = work.await;
             let _ = this.update(cx, |ws, cx| {
@@ -2021,7 +2058,7 @@ impl Workspace {
     #[cfg(target_os = "macos")]
     fn eject_volume(path: PathBuf, cx: &mut App) {
         crate::status_center::start(cx, t!("Diski çıkar").into(), move |_| {
-            rf_win::drives::eject(&path)?;
+            rf_mac::drives::eject(&path)?;
             Ok(true)
         });
     }
@@ -2162,7 +2199,7 @@ impl Workspace {
             .flex_shrink(1.)
             .min_w_0()
             .h_full()
-            .items_end()
+            .items_center()
             .gap_1()
             .pl_1()
             .overflow_x_scroll()
@@ -2204,7 +2241,7 @@ impl Workspace {
                     .pr_1()
                     .gap_2()
                     .items_center()
-                    .rounded_t(theme::RADIUS)
+                    .rounded(theme::RADIUS)
                     .text_sm()
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
@@ -2290,7 +2327,6 @@ impl Workspace {
                 .ml_1()
                 .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::shortcuts::hint(t!("Yeni sekme  (Ctrl+T)"))).build(w, cx))
                 .size(px(28.))
-                .mb(px(2.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2333,18 +2369,14 @@ impl Workspace {
                     .w(px(content_width))
                     .min_w_0()
                     .overflow_hidden()
-                    .items_end()
+                    .items_center()
                     .child(
                         // sidebar toggle in the corner (Files has the pane button here, no app name)
-                        // same size and baseline as the "+" button; centered over the Back
-                        // button below (title bar pads 12 px, the nav row 8 px)
-                        h_flex().flex_shrink_0().w(px(TITLEBAR_LEAD)).h_full().items_end().child(
+                        // centered on the traffic-light horizontal axis
+                        h_flex().flex_shrink_0().w(px(TITLEBAR_LEAD)).h_full().items_center().child(
                             div()
                                 .id("tab-actions")
-                                // a little right of the old flush-left position, without
-                                // crowding the first tab
                                 .ml(px(2.))
-                                .mb(px(2.))
                                 .size(px(28.))
                                 .flex()
                                 .items_center()
@@ -2451,7 +2483,7 @@ impl Workspace {
     /// plus open in new tab/window and pin/unpin.
     fn sidebar_menu(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let shift = unsafe {
-            rf_win::input::shift_down()
+            rf_mac::input::shift_down()
         };
         self.sidebar_menu_at(path, shift, window.mouse_position(), window, cx);
     }
@@ -2464,9 +2496,9 @@ impl Workspace {
         if classic {
             // the classic Explorer menu, extended verbs included
             let p2 = path.clone();
-            rf_win::sta::run(move |owner| {
-                let pt = rf_win::input::cursor_pos();
-                if let Err(e) = rf_win::ctxmenu::show_for_one(owner, &p2, pt, true, &[]) {
+            rf_mac::sta::run(move |owner| {
+                let pt = rf_mac::input::cursor_pos();
+                if let Err(e) = rf_mac::ctxmenu::show_for_one(owner, &p2, pt, true, &[]) {
                     log::warn!("sidebar menu: {e:#}");
                 }
             });
@@ -2507,26 +2539,25 @@ impl Workspace {
             })),
             Item::action(t!("Terminalde aç"), MenuIcon::Lucide(L::SquareTerminal), with(|_, p, _, _| {
                 std::thread::spawn(move || {
-                    let _ = rf_win::shell::open_terminal(&p);
+                    let _ = rf_mac::shell::open_terminal(&p);
                 });
             })),
+            #[cfg(target_os = "macos")]
+            if self.places.read(cx).drives.iter().any(|d| d.root == path && d.root.parent() == Some(Path::new("/Volumes"))) {
+                Item::action(t!("Diski çıkar"), MenuIcon::Lucide(L::LogOut), with(|_, p, _, cx| Self::eject_volume(p, cx))).hint("Cmd+E")
+            } else {
+                Item::Separator
+            },
             // our Properties window (a drive gets its own page there)
             Item::action(if cfg!(target_os = "macos") { t!("Bilgi Al") } else { t!("Özellikler") }, MenuIcon::Lucide(L::Info), with(|ws, p, _, cx| {
                 crate::properties_view::open(vec![p], ws.images.clone(), cx);
             }))
             .hint("Alt+Enter"),
+            #[cfg(windows)]
             Item::Separator,
             #[cfg(windows)]
             Item::Sub { label: t!("Diğer seçenekleri göster").into(), icon: MenuIcon::Lucide(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None } },
         ];
-        #[cfg(target_os = "macos")]
-        let items = {
-            let mut items = items;
-            if self.places.read(cx).drives.iter().any(|d| d.root == path && d.root.parent() == Some(Path::new("/Volumes"))) {
-                items.push(Item::action(t!("Diski çıkar"), MenuIcon::Lucide(L::LogOut), with(|_, p, _, cx| Self::eject_volume(p, cx))).hint("Cmd+E"));
-            }
-            items
-        };
         // a drive can be taken off the lists of places (it comes back from Settings > Files and folders)
         let mut items = items;
         if let Some(letter) = crate::settings_view::drive_letter(&path) {
@@ -2541,21 +2572,21 @@ impl Workspace {
         let root = path.parent().is_none();
         let quick = {
             use crate::fluent_menu::Quick;
-            let clip = |kind: rf_win::fileops::Transfer| {
+            let clip = |kind: rf_mac::fileops::Transfer| {
                 let p = path.clone();
                 move |_: &mut Window, _: &mut App| {
                     let p = p.clone();
-                    rf_win::sta::run(move |owner| {
-                        if let Err(e) = rf_win::clipboard::set_files(owner, &[p], kind) {
+                    rf_mac::sta::run(move |owner| {
+                        if let Err(e) = rf_mac::clipboard::set_files(owner, &[p], kind) {
                             log::warn!("clipboard: {e:#}");
                         }
                     });
                 }
             };
             vec![
-                Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), !root, clip(rf_win::fileops::Transfer::Move)),
-                Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, clip(rf_win::fileops::Transfer::Copy)),
-                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), rf_win::clipboard::can_paste(), with(|ws, p, w, cx| {
+                Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), !root, clip(rf_mac::fileops::Transfer::Move)),
+                Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, clip(rf_mac::fileops::Transfer::Copy)),
+                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), rf_mac::clipboard::can_paste(), with(|ws, p, w, cx| {
                     ws.active_tab().clone().update(cx, |v, cx| v.paste_to(p, w, cx))
                 })),
                 Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), !root, with(|ws, p, w, cx| ws.rename_place(p, w, cx))),
@@ -2582,7 +2613,7 @@ impl Workspace {
         };
         let menu = crate::fluent_menu::show(Menu { quick, items }, at, window, cx);
         let view = self.active_tab().downgrade();
-        crate::ctx_menu::load_shell_more(menu.downgrade(), rf_win::ctxmenu::ShellTarget::One(path), view, cx);
+        crate::ctx_menu::load_shell_more(menu.downgrade(), rf_mac::ctxmenu::ShellTarget::One(path), view, cx);
     }
 
     /// Renames a folder of the sidebar or the folder tree (its menu's Rename, issue 53): asks the new name, renames it off the
@@ -2610,7 +2641,7 @@ impl Workspace {
                     let (from, me) = (path.clone(), me.clone());
                     let done = cx.background_spawn({
                         let (from, name) = (from.clone(), name.clone());
-                        async move { rf_win::fileops::rename(&from, &name) }
+                        async move { rf_mac::fileops::rename(&from, &name) }
                     });
                     cx.spawn(async move |cx| match done.await {
                         Ok(true) => {
@@ -2769,56 +2800,16 @@ impl Workspace {
         let can_fwd = tab.history.can_forward();
         let loc = tab.location().clone();
         let can_up = loc.parent().is_some();
-        // The Omnibar shows the search box only while it is being typed in; afterwards the path
-        // comes back and a small chip keeps the active query visible (and clearable).
         let searching = self.search_mode;
-        let live_query = self.search.read(cx).value().to_string();
-        let active_query: Option<String> = match &loc {
-            Location::Search { query, .. } => Some(query.clone()),
-            _ => (!live_query.is_empty()).then_some(live_query),
-        };
 
-        let suggestions = if self.search_mode { self.render_search_history(p, cx) } else { self.render_suggestions(p, cx) };
-        let field: AnyElement = if searching {
-            Input::new(&self.search).appearance(false).cleanable(true).into_any_element()
-        } else if self.editing_address {
+        let addr_suggestions = self.render_suggestions(p, cx);
+        let search_suggestions = self.render_search_history(p, cx);
+        let field: AnyElement = if self.editing_address {
             Input::new(&self.address).appearance(false).into_any_element()
         } else {
             self.render_breadcrumb(&loc, p, window, cx).into_any_element()
         };
-        let focused = self.editing_address || searching;
-        let chip = active_query.filter(|_| !searching).map(|q| {
-            h_flex()
-                .id("search-chip")
-                .flex_shrink_0()
-                .max_w(px(220.))
-                .h(px(24.))
-                .pl_2()
-                .gap_1()
-                .items_center()
-                .rounded(theme::RADIUS_SM)
-                .bg(p.selection)
-                .text_xs()
-                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Aramayı düzenle")).build(w, cx))
-                .child(Icon::new(L::Search).size(px(12.)).text_color(p.accent))
-                .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(q))
-                .child(
-                    div()
-                        .id("search-chip-x")
-                        .size(px(22.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme::RADIUS_SM)
-                        .hover(|s| s.bg(p.hover))
-                        .child(Icon::new(L::X).size(px(11.)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, window, cx| this.exit_search(window, cx))),
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| this.enter_search(window, cx)))
-        });
+        let addr_focused = self.editing_address;
         let mode_btn = |id: &'static str, icon: L, on: bool, tip: &'static str, cx: &mut Context<Self>, f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             div()
                 .id(id)
@@ -2839,33 +2830,23 @@ impl Workspace {
         let omnibar = h_flex()
             .id("omnibar")
             .flex_1()
-            .min_w(px(160.))
+            .min_w(px(140.))
             .h(px(36.))
-            .mx_1()
+            .ml_1()
             .pl_2()
             .pr_1()
             .gap_1()
             .items_center()
-            // a capsule, like Files' Omnibar
-            .rounded_full()
+            .rounded(theme::RADIUS)
             .bg(p.content_bg)
             .border_1()
-            .border_color(if focused { p.accent } else { p.border })
+            .border_color(if addr_focused { p.accent } else { p.border })
             .relative()
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.search_mode && ev.keystroke.key == "escape" {
-                    this.exit_search(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if this.search_mode {
-                    crate::rtl::handle_key_down(&this.search, ev, cx);
-                } else if this.editing_address {
+                if this.editing_address {
                     crate::rtl::handle_key_down(&this.address, ev, cx);
                 }
-                if !this.search_mode {
-                    this.address_key(ev, window, cx)
-                }
+                this.address_key(ev, window, cx)
             }))
             .on_action(cx.listener(|this, _: &gpui_kit::component::input::IndentInline, window, cx| this.accept_suggestion(window, cx)))
             .on_action(cx.listener(|this, _: &gpui_kit::component::input::OutdentInline, window, cx| {
@@ -2875,7 +2856,6 @@ impl Workspace {
                     cx.propagate();
                 }
             }))
-            .when(searching, |d| d.child(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary)))
             .child(div().flex_1().min_w_0().overflow_hidden().relative().child({
                 let me = cx.entity().downgrade();
                 let previous = self.address_width;
@@ -2887,18 +2867,43 @@ impl Workspace {
                     }
                 }, |_, _, _, _| {}).absolute().size_full()
             }).child(field))
-            .children(suggestions)
-            .children(chip)
-            .child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider))
+            .children(addr_suggestions)
+            .child(div().w(px(1.)).h(px(18.)).mx_0p5().bg(p.divider))
             .child(mode_btn("omni-cmd", L::SquareChevronRight, self.palette.is_some(), "Komut paleti  (Ctrl+Shift+P)", cx, |this, window, cx| {
                 this.toggle_palette(window, cx)
             }))
-            .child(mode_btn("omni-search", L::Search, searching, "Ara  (Ctrl+F)", cx, |this, window, cx| this.enter_search(window, cx)))
             .on_click(cx.listener(|this, _, window, cx| {
-                if !this.editing_address && !this.search_mode {
+                if !this.editing_address {
                     this.begin_address_edit(window, cx);
                 }
             }));
+
+        let search_box = h_flex()
+            .id("search-box")
+            .w(px(220.))
+            .flex_shrink_0()
+            .h(px(36.))
+            .mr_1()
+            .pl_2()
+            .pr_1()
+            .gap_1p5()
+            .items_center()
+            .rounded(theme::RADIUS)
+            .bg(p.content_bg)
+            .border_1()
+            .border_color(if searching { p.accent } else { p.border })
+            .relative()
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.exit_search(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                crate::rtl::handle_key_down(&this.search, ev, cx);
+            }))
+            .child(Icon::new(L::Search).size(px(14.)).text_color(if searching { p.accent } else { p.text_secondary }))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).cleanable(true)))
+            .children(search_suggestions);
 
         h_flex()
             .h(px(48.))
@@ -2920,6 +2925,7 @@ impl Workspace {
             .child(self.nav_button("up", L::ArrowUp, can_up, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.up(cx))))
             .child(self.nav_button("refresh", L::RotateCw, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
             .child(omnibar)
+            .child(search_box)
             .child(crate::status_center::render_button(&self.ops, p, cx))
     }
 
@@ -2958,7 +2964,7 @@ impl Workspace {
         let writable_sel = has_sel && !matches!(tab.location(), Location::Shell { .. });
         let preview_open = self.preview_open;
         let filter_on = self.filter_bar;
-        let paste_ok = in_folder && rf_win::clipboard::can_paste();
+        let paste_ok = in_folder && rf_mac::clipboard::can_paste();
 
         let cmd = |id: &'static str, icon: L, tip: &'static str, enabled: bool, cx: &mut Context<Self>, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             div()
@@ -2977,7 +2983,7 @@ impl Workspace {
                         .active(|s| s.bg(p.pressed))
                         .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
                 })
-                .child(Icon::new(icon).size(px(16.)))
+                .child(crate::dual_icons::render(icon, px(16.), enabled, p.dark, None))
         };
         let popups_open = self.popups_open(cx);
         let drop = |id: &'static str, icon: L, label: Option<&'static str>, tip: &'static str, enabled: bool, cx: &mut Context<Self>, which: fn(&Self, &App) -> crate::ctx_menu::BarMenu| {
@@ -2992,7 +2998,7 @@ impl Workspace {
                 .text_sm()
                 .text_color(if enabled { p.text } else { p.text_tertiary })
                 .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx)))
-                .child(Icon::new(icon).size(px(16.)))
+                .child(crate::dual_icons::render(icon, px(16.), enabled, p.dark, None))
                 .children(label.map(|l| div().child(crate::i18n::t(l))))
                 .child(Icon::new(L::ChevronDown).size(px(12.)).text_color(p.text_secondary))
                 .when(enabled, |d| {
@@ -3027,12 +3033,12 @@ impl Workspace {
             .children(on("new").then(sep))
             .children(on("cut").then(|| {
                 cmd("cb-cut", L::Scissors, "Kes  (Ctrl+X)", writable_sel, cx, |this, w, cx| {
-                    this.with_tab(cx, |v, cx| v.copy_to_clipboard(rf_win::fileops::Transfer::Move, w, cx))
+                    this.with_tab(cx, |v, cx| v.copy_to_clipboard(rf_mac::fileops::Transfer::Move, w, cx))
                 })
             }))
             .children(on("copy").then(|| {
                 cmd("cb-copy", L::Copy, "Kopyala  (Ctrl+C)", has_sel, cx, |this, w, cx| {
-                    this.with_tab(cx, |v, cx| v.copy_to_clipboard(rf_win::fileops::Transfer::Copy, w, cx))
+                    this.with_tab(cx, |v, cx| v.copy_to_clipboard(rf_mac::fileops::Transfer::Copy, w, cx))
                 })
             }))
             .children(on("paste").then(|| cmd("cb-paste", L::ClipboardPaste, "Yapıştır  (Ctrl+V)", paste_ok, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.paste(w, cx)))))
@@ -3068,7 +3074,7 @@ impl Workspace {
                     .when(!filter_on, |d| d.hover(|s| s.bg(p.hover)))
                     .when(in_folder, |d| d.on_click(cx.listener(|this, _, window, cx| this.toggle_filter_bar(window, cx))))
                     .when(!in_folder, |d| d.text_color(p.text_tertiary))
-                    .child(Icon::new(L::ListFilter).size(px(16.)))
+                    .child(crate::dual_icons::render(L::ListFilter, px(16.), in_folder, p.dark, None))
             }))
             .children(on("sort").then(|| drop("cb-sort", L::ArrowUpDown, None, "Sırala ve gruplandır", in_folder, cx, |_, _| crate::ctx_menu::BarMenu::Sort)))
             .children(on("view").then(|| {
@@ -3225,6 +3231,10 @@ impl Workspace {
         // that is pinned and also a library): the first gets the lens, the other keeps the Fluent selection.
         let lens_key = (active && self.sidebar_lens && !self.sidebar_lens_claimed.replace(true)).then(|| crate::glass::key_of(&target));
         let fluent = active && lens_key.is_none();
+        self.sb_pill_cur_order.borrow_mut().push(target3.clone());
+        let sb_anim = crate::settings::animations() && self.sb_pill_delta.abs() >= 0.5;
+        let sb_delta = self.sb_pill_delta;
+        let sb_serial = self.sb_pill_serial;
         // drives look alike as bare icons: on the rail their letter sits in the icon's corner
         let letter = target3.path().filter(|_| rail).and_then(|p| {
             let s = p.to_str()?;
@@ -3242,7 +3252,14 @@ impl Workspace {
             .rounded(theme::RADIUS_SM)
             .text_sm()
             .relative()
-            .when(fluent, |d| d.bg(p.selection).child(theme::selection_pill(p)))
+            .when(fluent, |d| {
+                let pill = if sb_anim {
+                    theme::selection_pill_fluent(p, ("sb-pill", sb_serial), sb_delta)
+                } else {
+                    theme::selection_pill(p).into_any_element()
+                };
+                d.bg(p.selection).child(pill)
+            })
             // while the row moves (the sidebar scrolls) the scene paints the pill itself: the engine's lens would trail the row
             .when(lens_key.is_some() && crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_SIDEBAR) != crate::glass::LensPhase::Rest, |d| {
                 d.child(crate::glass::lens_stand_in(p.dark, 32.))
@@ -3253,7 +3270,56 @@ impl Workspace {
                 div()
                     .relative()
                     .flex_shrink_0()
-                    .child(Icon::new(icon).size(px(if rail { 18. } else { 16. })).text_color(icon_color))
+                    .child({
+                        let sz = px(if rail { 20. } else { 18. });
+                        let is_apps = target3.path().is_some_and(|path| {
+                            path == Path::new("/Applications")
+                                || dirs::home_dir().is_some_and(|h| path == h.join("Applications"))
+                        });
+                        let is_tag = matches!(target3, Location::Tag(_));
+                        let is_pinned = target3.path().is_some_and(|path| {
+                            self.places.read(cx).pinned.iter().any(|f| f.path == path)
+                        });
+                        let custom = if is_pinned {
+                            let kind = target3.path().map(crate::folder_view::win11_kind_for_path).unwrap_or("folder");
+                            static PIN_ICONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, Option<std::sync::Arc<RenderImage>>>>> = std::sync::OnceLock::new();
+                            let mut cache = PIN_ICONS.get_or_init(Default::default).lock().unwrap();
+                            cache.entry(kind).or_insert_with(|| {
+                                rf_mac::file_icons::win11_quick_icon(kind)
+                                    .and_then(|b| crate::image_cache::to_render_image(&b))
+                            }).clone()
+                        } else if is_apps {
+                            static APP_ICON_LIGHT: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
+                            static APP_ICON_DARK: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
+                            let cell = if p.dark { &APP_ICON_DARK } else { &APP_ICON_LIGHT };
+                            cell.get_or_init(|| {
+                                rf_mac::thumbs::app_store_icon(p.dark)
+                                    .and_then(|b| crate::image_cache::to_render_image(&b))
+                            })
+                            .clone()
+                        } else if is_tag {
+                            static TAG_ICONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, Option<std::sync::Arc<RenderImage>>>>> = std::sync::OnceLock::new();
+                            let rgba: Rgba = icon_color.into();
+                            let key = (((rgba.r * 255.0).round() as u32) << 16)
+                                | (((rgba.g * 255.0).round() as u32) << 8)
+                                | ((rgba.b * 255.0).round() as u32);
+                            let map = TAG_ICONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                            let mut guard = map.lock().unwrap();
+                            guard
+                                .entry(key)
+                                .or_insert_with(|| {
+                                    rf_mac::thumbs::solid_tag_icon(key)
+                                        .and_then(|b| crate::image_cache::to_render_image(&b))
+                                })
+                                .clone()
+                        } else {
+                            None
+                        };
+                        match custom {
+                            Some(im) => img(im).size(sz).into_any_element(),
+                            None => Icon::new(icon).size(sz).text_color(icon_color).into_any_element(),
+                        }
+                    })
                     .when_some(letter, |d, l| {
                         d.child(
                             div()
@@ -3355,6 +3421,20 @@ impl Workspace {
                     cx.notify();
                 }
             }));
+        self.sb_pill_cur_order.borrow_mut().clear();
+        if self.sb_pill_last_loc.as_ref() != Some(&cur) {
+            let old_ix = self
+                .sb_pill_last_loc
+                .as_ref()
+                .and_then(|old| self.sb_pill_prev_order.iter().position(|x| x == old));
+            let new_ix = self.sb_pill_prev_order.iter().position(|x| x == &cur);
+            self.sb_pill_delta = match (old_ix, new_ix) {
+                (Some(old), Some(new)) if (old as isize - new as isize).abs() <= 40 => (old as f32 - new as f32) * 34.0,
+                _ => 0.0,
+            };
+            self.sb_pill_serial = self.sb_pill_serial.wrapping_add(1);
+            self.sb_pill_last_loc = Some(cur.clone());
+        }
         col = col.child(self.sidebar_item(
             "sb-home".into(),
             L::LayoutDashboard,
@@ -3432,25 +3512,28 @@ impl Workspace {
         for (i, d) in drives.into_iter().enumerate() {
             let loc = Location::Path(d.root.clone());
             let active = cur == loc;
-            let frac = d.used_fraction();
-            let bar = (d.total > 0).then(|| {
-                div()
-                    .mt(px(5.))
-                    .h(px(2.))
-                    .w_full()
-                    .rounded_full()
-                    .bg(p.pressed)
-                    .child(div().h_full().rounded_full().bg(if frac > 0.9 { p.danger } else { p.accent }).w(relative(frac)))
-                    .into_any_element()
-            });
-            col = col.child(self.sidebar_item(
+            self.sb_pill_cur_order.borrow_mut().clear();
+        if self.sb_pill_last_loc.as_ref() != Some(&cur) {
+            let old_ix = self
+                .sb_pill_last_loc
+                .as_ref()
+                .and_then(|old| self.sb_pill_prev_order.iter().position(|x| x == old));
+            let new_ix = self.sb_pill_prev_order.iter().position(|x| x == &cur);
+            self.sb_pill_delta = match (old_ix, new_ix) {
+                (Some(old), Some(new)) if (old as isize - new as isize).abs() <= 40 => (old as f32 - new as f32) * 34.0,
+                _ => 0.0,
+            };
+            self.sb_pill_serial = self.sb_pill_serial.wrapping_add(1);
+            self.sb_pill_last_loc = Some(cur.clone());
+        }
+        col = col.child(self.sidebar_item(
                 ("sb-drive", i).into(),
                 places::drive_icon(&d),
                 p.text_secondary,
                 crate::places::drive_name(&d),
                 loc,
                 active,
-                bar,
+                None,
                 p,
                 cx,
             ));
@@ -3463,7 +3546,21 @@ impl Workspace {
             for (i, d) in devices.into_iter().enumerate() {
                 let loc = Location::Shell { parsing: d.parsing.clone(), name: d.name.clone() };
                 let active = cur == loc;
-                col = col.child(self.sidebar_item(("sb-dev", i).into(), L::Usb, p.text_secondary, d.name.clone(), loc, active, None, p, cx));
+                self.sb_pill_cur_order.borrow_mut().clear();
+        if self.sb_pill_last_loc.as_ref() != Some(&cur) {
+            let old_ix = self
+                .sb_pill_last_loc
+                .as_ref()
+                .and_then(|old| self.sb_pill_prev_order.iter().position(|x| x == old));
+            let new_ix = self.sb_pill_prev_order.iter().position(|x| x == &cur);
+            self.sb_pill_delta = match (old_ix, new_ix) {
+                (Some(old), Some(new)) if (old as isize - new as isize).abs() <= 40 => (old as f32 - new as f32) * 34.0,
+                _ => 0.0,
+            };
+            self.sb_pill_serial = self.sb_pill_serial.wrapping_add(1);
+            self.sb_pill_last_loc = Some(cur.clone());
+        }
+        col = col.child(self.sidebar_item(("sb-dev", i).into(), L::Usb, p.text_secondary, d.name.clone(), loc, active, None, p, cx));
             }
         }
         let cloud = self.places.read(cx).cloud.clone();
@@ -3472,7 +3569,21 @@ impl Workspace {
             for (i, c) in cloud.into_iter().enumerate() {
                 let loc = Location::Path(c.path.clone());
                 let active = cur == loc;
-                col = col.child(self.sidebar_item(("sb-cloud", i).into(), c.icon, p.accent, crate::i18n::td(&c.title), loc, active, None, p, cx));
+                self.sb_pill_cur_order.borrow_mut().clear();
+        if self.sb_pill_last_loc.as_ref() != Some(&cur) {
+            let old_ix = self
+                .sb_pill_last_loc
+                .as_ref()
+                .and_then(|old| self.sb_pill_prev_order.iter().position(|x| x == old));
+            let new_ix = self.sb_pill_prev_order.iter().position(|x| x == &cur);
+            self.sb_pill_delta = match (old_ix, new_ix) {
+                (Some(old), Some(new)) if (old as isize - new as isize).abs() <= 40 => (old as f32 - new as f32) * 34.0,
+                _ => 0.0,
+            };
+            self.sb_pill_serial = self.sb_pill_serial.wrapping_add(1);
+            self.sb_pill_last_loc = Some(cur.clone());
+        }
+        col = col.child(self.sidebar_item(("sb-cloud", i).into(), c.icon, p.accent, crate::i18n::td(&c.title), loc, active, None, p, cx));
             }
         }
         let libraries = self.places.read(cx).libraries.clone();
@@ -3482,7 +3593,21 @@ impl Workspace {
             for (i, l) in libraries.into_iter().enumerate() {
                 let loc = Location::Library { file: l.file.clone(), name: l.name.clone() };
                 let active = cur == loc;
-                col = col.child(self.sidebar_item(("sb-lib", i).into(), L::Library, p.accent, l.name, loc, active, None, p, cx));
+                self.sb_pill_cur_order.borrow_mut().clear();
+        if self.sb_pill_last_loc.as_ref() != Some(&cur) {
+            let old_ix = self
+                .sb_pill_last_loc
+                .as_ref()
+                .and_then(|old| self.sb_pill_prev_order.iter().position(|x| x == old));
+            let new_ix = self.sb_pill_prev_order.iter().position(|x| x == &cur);
+            self.sb_pill_delta = match (old_ix, new_ix) {
+                (Some(old), Some(new)) if (old as isize - new as isize).abs() <= 40 => (old as f32 - new as f32) * 34.0,
+                _ => 0.0,
+            };
+            self.sb_pill_serial = self.sb_pill_serial.wrapping_add(1);
+            self.sb_pill_last_loc = Some(cur.clone());
+        }
+        col = col.child(self.sidebar_item(("sb-lib", i).into(), L::Library, p.accent, l.name, loc, active, None, p, cx));
             }
         }
         let network = self.places.read(cx).network.clone();
@@ -3491,7 +3616,21 @@ impl Workspace {
             for (i, (name, target)) in network.into_iter().enumerate() {
                 let loc = Location::Path(target);
                 let active = cur == loc;
-                col = col.child(self.sidebar_item(("sb-net", i).into(), L::Network, p.text_secondary, name, loc, active, None, p, cx));
+                self.sb_pill_cur_order.borrow_mut().clear();
+        if self.sb_pill_last_loc.as_ref() != Some(&cur) {
+            let old_ix = self
+                .sb_pill_last_loc
+                .as_ref()
+                .and_then(|old| self.sb_pill_prev_order.iter().position(|x| x == old));
+            let new_ix = self.sb_pill_prev_order.iter().position(|x| x == &cur);
+            self.sb_pill_delta = match (old_ix, new_ix) {
+                (Some(old), Some(new)) if (old as isize - new as isize).abs() <= 40 => (old as f32 - new as f32) * 34.0,
+                _ => 0.0,
+            };
+            self.sb_pill_serial = self.sb_pill_serial.wrapping_add(1);
+            self.sb_pill_last_loc = Some(cur.clone());
+        }
+        col = col.child(self.sidebar_item(("sb-net", i).into(), L::Network, p.text_secondary, name, loc, active, None, p, cx));
             }
         }
         // The tags are known at once, the pins and drives above them a moment later: drawn before those, the coloured tag rows stood
@@ -3504,7 +3643,21 @@ impl Workspace {
         for d in tag_defs {
             let loc = Location::Tag(d.id);
             let active = cur == loc;
-            col = col.child(self.sidebar_item(
+            self.sb_pill_cur_order.borrow_mut().clear();
+        if self.sb_pill_last_loc.as_ref() != Some(&cur) {
+            let old_ix = self
+                .sb_pill_last_loc
+                .as_ref()
+                .and_then(|old| self.sb_pill_prev_order.iter().position(|x| x == old));
+            let new_ix = self.sb_pill_prev_order.iter().position(|x| x == &cur);
+            self.sb_pill_delta = match (old_ix, new_ix) {
+                (Some(old), Some(new)) if (old as isize - new as isize).abs() <= 40 => (old as f32 - new as f32) * 34.0,
+                _ => 0.0,
+            };
+            self.sb_pill_serial = self.sb_pill_serial.wrapping_add(1);
+            self.sb_pill_last_loc = Some(cur.clone());
+        }
+        col = col.child(self.sidebar_item(
                 ("sb-tag", d.id as usize).into(),
                 L::Tag,
                 crate::tags::color(d.color),
@@ -3517,6 +3670,20 @@ impl Workspace {
             ));
         }
         col = col.child(div().h_2());
+        self.sb_pill_cur_order.borrow_mut().clear();
+        if self.sb_pill_last_loc.as_ref() != Some(&cur) {
+            let old_ix = self
+                .sb_pill_last_loc
+                .as_ref()
+                .and_then(|old| self.sb_pill_prev_order.iter().position(|x| x == old));
+            let new_ix = self.sb_pill_prev_order.iter().position(|x| x == &cur);
+            self.sb_pill_delta = match (old_ix, new_ix) {
+                (Some(old), Some(new)) if (old as isize - new as isize).abs() <= 40 => (old as f32 - new as f32) * 34.0,
+                _ => 0.0,
+            };
+            self.sb_pill_serial = self.sb_pill_serial.wrapping_add(1);
+            self.sb_pill_last_loc = Some(cur.clone());
+        }
         col = col.child(self.sidebar_item(
             "sb-recycle".into(),
             L::Trash,
@@ -3539,6 +3706,7 @@ impl Workspace {
             p,
             cx,
         );
+        self.sb_pill_prev_order = self.sb_pill_cur_order.borrow_mut().drain(..).collect();
         // Files: Settings stays at the bottom of the sidebar, under a divider
         v_flex()
             .w(px(if self.sidebar_rail { RAIL_W } else { self.sidebar_w }))
@@ -3601,19 +3769,6 @@ impl Workspace {
             if loading {
                 left = left.child(t!("Yükleniyor…"));
                 busy = true;
-            }
-            // Finder's status bar ends with the room left on the volume.
-            #[cfg(target_os = "macos")]
-            if let Some(dir) = tab.location().path()
-                && let Some(d) = self
-                    .places
-                    .read(cx)
-                    .drives
-                    .iter()
-                    .filter(|d| dir.starts_with(&d.root))
-                    .max_by_key(|d| d.root.components().count())
-            {
-                left = left.child(format!("{}: {}", t!("Boş alan"), format::size(d.free)));
             }
             // values being read for a sort or grouping by a property column
             if let Some(s) = tab.prop_status() {
@@ -3813,7 +3968,7 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
             // A .app is a bundle, not an executable: `open -a` starts it (and brings it forward).
             // "automatic" takes the first editor installed in /Applications, else `code` on the PATH.
             let program = if ide.is_empty() {
-                rf_win::editors::installed().first().map(|e| e.exe.display().to_string()).unwrap_or_else(|| "code".to_string())
+                rf_mac::editors::installed().first().map(|e| e.exe.display().to_string()).unwrap_or_else(|| "code".to_string())
             } else {
                 ide.clone()
             };
@@ -3825,8 +3980,8 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
         };
         #[cfg(not(target_os = "macos"))]
         let r = if ide.is_empty() {
-            // "automatic": the first of the editors we know that is installed (`rf_win::editors`; looked for here, on this thread)
-            match rf_win::editors::installed().first() {
+            // "automatic": the first of the editors we know that is installed (`rf_mac::editors`; looked for here, on this thread)
+            match rf_mac::editors::installed().first() {
                 Some(editor) => std::process::Command::new(&editor.exe).arg(&dir).spawn(),
                 // none of them: `code` on the PATH, as it always was (a .cmd launcher: through cmd, without a console window)
                 #[cfg(windows)]
@@ -3845,20 +4000,20 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
 
 fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
     let sources: Vec<PathBuf> = paths.paths().to_vec();
-    if sources.is_empty() || rf_win::dnd::is_invalid_drop(&sources, &dest) {
+    if sources.is_empty() || rf_mac::dnd::is_invalid_drop(&sources, &dest) {
         return;
     }
     let (ctrl, shift) = unsafe {
-        (rf_win::input::ctrl_down(), rf_win::input::shift_down())
+        (rf_mac::input::ctrl_down(), rf_mac::input::shift_down())
     };
-    let kind = rf_win::dnd::default_transfer(&sources, &dest, ctrl, shift);
+    let kind = rf_mac::dnd::default_transfer(&sources, &dest, ctrl, shift);
     crate::status_center::transfer(cx, kind, sources, dest);
 }
 
 /// Shows which device draws the window (hybrid renderer) and cycles Auto → GPU → CPU on click.
 /// (Only reachable on Windows: the setting is hidden and forced off on macOS.)
 fn render_backend_badge(p: &Palette) -> impl IntoElement + use<> {
-    use gpui_windows::hybrid::{self, RendererMode};
+    use crate::gpui_windows::hybrid::{self, RendererMode};
     let mode = hybrid::mode();
     let backend = hybrid::current_backend_label();
     let mode_label = match mode {
@@ -3927,8 +4082,45 @@ mod breadcrumb_width_tests {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn icloud_drive_root() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join("Library/Mobile Documents/com~apple~CloudDocs"))
+}
+
+#[cfg(target_os = "macos")]
+fn breadcrumbs_with_icloud(path: &Path, icloud_root: Option<&Path>) -> Vec<(String, Location)> {
+    if let Some(root) = icloud_root
+        && let Ok(rest) = path.strip_prefix(root)
+    {
+        let mut out = vec![("iCloud 云盘".to_string(), Location::Path(root.to_path_buf()))];
+        let mut acc = root.to_path_buf();
+        for comp in rest.components() {
+            acc.push(comp.as_os_str());
+            if matches!(comp, std::path::Component::RootDir) {
+                continue;
+            }
+            let label = match rf_mac::localized::label_if_known(&acc) {
+                Some(l) => l.to_string(),
+                None => rf_core::history::redact_credentials(comp.as_os_str().to_string_lossy().trim_end_matches('\\')),
+            };
+            out.push((label, Location::Path(acc.clone())));
+        }
+        return out;
+    }
+    breadcrumbs_plain(path)
+}
+
 /// "C:\Users\x" → [("C:", C:\), ("Users", C:\Users), ("x", C:\Users\x)]
 fn breadcrumbs(path: &Path) -> Vec<(String, Location)> {
+    #[cfg(target_os = "macos")]
+    {
+        return breadcrumbs_with_icloud(path, icloud_drive_root().as_deref());
+    }
+    #[cfg(not(target_os = "macos"))]
+    breadcrumbs_plain(path)
+}
+
+fn breadcrumbs_plain(path: &Path) -> Vec<(String, Location)> {
     let mut out = Vec::new();
     let mut acc = PathBuf::new();
     for comp in path.components() {
@@ -3942,7 +4134,7 @@ fn breadcrumbs(path: &Path) -> Vec<(String, Location)> {
             continue;
         }
         // (the cache only: this runs while drawing; FolderView::warm_labels fills it from a worker)
-        let label = match rf_win::localized::label_if_known(&acc) {
+        let label = match rf_mac::localized::label_if_known(&acc) {
             Some(l) => l.to_string(),
             None => rf_core::history::redact_credentials(comp.as_os_str().to_string_lossy().trim_end_matches('\\')),
         };
@@ -4010,10 +4202,10 @@ impl Workspace {
     fn start_glass(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
         let hwnd = crate::look::window::hwnd_of(window);
         self.glass_gen = self.glass_gen.wrapping_add(1);
-        let attached = hwnd != 0 && rf_win::glass::attach(hwnd, dark);
+        let attached = hwnd != 0 && rf_mac::glass::attach(hwnd, dark);
         if !attached {
-            let why = match rf_win::glass::state(hwnd) {
-                rf_win::glass::GlassState::Failed(why) => why,
+            let why = match rf_mac::glass::state(hwnd) {
+                rf_mac::glass::GlassState::Failed(why) => why,
                 _ => "the window has no handle".into(),
             };
             self.glass_hwnd = hwnd;
@@ -4024,7 +4216,7 @@ impl Workspace {
         self.glass_dark = Some(dark);
         // this is a window the user works in: its glass may freeze while it is not in front, if the setting is on (a dock island or a
         // menu never does)
-        rf_win::glass::set_freezable(hwnd, true);
+        rf_mac::glass::set_freezable(hwnd, true);
         // The engine reports from its own thread, so ask it: every 50 ms until it has drawn (then the window turns see-through), and
         // after that every 500 ms, so a glass that is lost later (a removed graphics device) is noticed within half a second.
         let generation = self.glass_gen;
@@ -4047,14 +4239,14 @@ impl Workspace {
         if generation != self.glass_gen || self.glass_hwnd == 0 {
             return false;
         }
-        match rf_win::glass::state(self.glass_hwnd) {
-            rf_win::glass::GlassState::Failed(why) => {
+        match rf_mac::glass::state(self.glass_hwnd) {
+            rf_mac::glass::GlassState::Failed(why) => {
                 self.give_up_glass(why, cx);
                 false
             }
             // taken off from elsewhere
-            rf_win::glass::GlassState::Off => false,
-            rf_win::glass::GlassState::Running => {
+            rf_mac::glass::GlassState::Off => false,
+            rf_mac::glass::GlassState::Running => {
                 if !self.glass_shown {
                     // the glass is on the window: now the scene may be see-through
                     self.glass_shown = true;
@@ -4063,7 +4255,7 @@ impl Workspace {
                     window.set_background_appearance(WindowBackgroundAppearance::Transparent);
                     cx.notify();
                 }
-                let mode = rf_win::glass::capture_mode();
+                let mode = rf_mac::glass::capture_mode();
                 if mode != self.glass_capture {
                     self.glass_capture = mode;
                     cx.notify(); // the settings page tells whether the windows show in screenshots
@@ -4071,7 +4263,7 @@ impl Workspace {
                 true
             }
             // still starting: the window keeps its Mica
-            rf_win::glass::GlassState::Starting => true,
+            rf_mac::glass::GlassState::Starting => true,
         }
     }
 
@@ -4080,7 +4272,7 @@ impl Workspace {
     fn give_up_glass(&mut self, why: String, cx: &mut Context<Self>) {
         log::warn!("glass: giving up on this window, Mica is used: {why}");
         if self.glass_hwnd != 0 {
-            rf_win::glass::detach(self.glass_hwnd);
+            rf_mac::glass::detach(self.glass_hwnd);
             crate::glass::set_shown(self.glass_hwnd, false);
             crate::glass::forget_window(self.glass_hwnd); // the engine drops the lenses with the glass
         }
@@ -4096,7 +4288,7 @@ impl Workspace {
     fn stop_glass(&mut self, window: &mut Window) {
         self.glass_gen = self.glass_gen.wrapping_add(1);
         if self.glass_hwnd != 0 {
-            rf_win::glass::detach(self.glass_hwnd);
+            rf_mac::glass::detach(self.glass_hwnd);
             crate::glass::set_shown(self.glass_hwnd, false);
             crate::glass::forget_window(self.glass_hwnd); // the engine drops the lenses with the glass
             self.glass_hwnd = 0;
@@ -4112,7 +4304,7 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         // the window closed
         if self.glass_hwnd != 0 {
-            rf_win::glass::detach(self.glass_hwnd);
+            rf_mac::glass::detach(self.glass_hwnd);
             crate::glass::set_shown(self.glass_hwnd, false);
             crate::glass::forget_window(self.glass_hwnd); // the engine drops the lenses with the glass
         }
@@ -4173,14 +4365,10 @@ impl Render for Workspace {
                 self.stop_glass(window);
             }
             window.set_background_appearance(theme::window_material(match backdrop {
-                BackdropPref::Mica => WindowBackgroundAppearance::MicaBackdrop,
-                BackdropPref::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
-                BackdropPref::Acrylic => WindowBackgroundAppearance::Blurred,
-                // opaque surface painted by the palette; keep Mica under it so a switch back is instant
-                BackdropPref::Solid => WindowBackgroundAppearance::MicaBackdrop,
-                // The glass is a second DirectComposition target behind the scene, so the scene must become see-through, but only once the
-                // engine has drawn (`check_glass` does that): until then, and for good if the engine gives up, the window has Mica.
-                BackdropPref::Glass => WindowBackgroundAppearance::MicaBackdrop,
+                BackdropPref::Solid => WindowBackgroundAppearance::Opaque,
+                BackdropPref::Mica | BackdropPref::MicaAlt | BackdropPref::Acrylic | BackdropPref::Glass => {
+                    WindowBackgroundAppearance::Blurred
+                }
             }));
             if backdrop == BackdropPref::Glass {
                 self.start_glass(p.dark, window, cx);
@@ -4189,7 +4377,7 @@ impl Render for Workspace {
         // the theme changed: the glass changes its tint
         if self.glass_hwnd != 0 && self.glass_dark != Some(p.dark) {
             self.glass_dark = Some(p.dark);
-            rf_win::glass::set_dark(self.glass_hwnd, p.dark);
+            rf_mac::glass::set_dark(self.glass_hwnd, p.dark);
         }
         // background color tint and picture (under everything)
         let mut backdrop_layers: Vec<AnyElement> = Vec::new();
@@ -4215,7 +4403,7 @@ impl Render for Workspace {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(h) = window.window_handle() {
                 if let RawWindowHandle::Win32(w) = h.as_raw() {
-                    rf_win::window::set_dark_mode(w.hwnd.get(), p.dark);
+                    rf_mac::window::set_dark_mode(w.hwnd.get(), p.dark);
                 }
             }
         }
@@ -4331,7 +4519,7 @@ impl Render for Workspace {
             panel
                 .with_animation(
                     ("rail-peek-move", serial as usize),
-                    Animation::new(std::time::Duration::from_millis(ms)).with_easing(move |t| rf_win::dock::spring::curve_with(t, bounce)),
+                    Animation::new(std::time::Duration::from_millis(ms)).with_easing(move |t| rf_mac::dock::spring::curve_with(t, bounce)),
                     move |el, t| {
                         let shown = if opening { t } else { 1.0 - t };
                         // (the width alone moves: the panel is matte from its first frame, nothing shows through it on the way)
@@ -4347,88 +4535,8 @@ impl Render for Workspace {
             .flatten();
         let status = self.render_statusbar(&p, strip_bar_w, cx);
         let picker_footer = self.picker.clone().map(|pk| crate::picker::footer(self, &pk, &p, window, cx));
-        let star_strip = (self.picker.is_none() && crate::installer::star_due(cx.global::<crate::settings::Settings>())).then(|| {
-            let action = |id: &'static str, label: &'static str, star: bool| {
-                div()
-                    .id(id)
-                    .px_2()
-                    .py_0p5()
-                    .rounded(theme::RADIUS_SM)
-                    .cursor_pointer()
-                    .when(star, |d| d.text_color(p.accent))
-                    .hover(|s| s.bg(p.hover))
-                    .child(label)
-                    .on_click(move |_, _, cx| {
-                        if star {
-                            std::thread::spawn(|| {
-                                let _ = rf_win::shell::open(std::path::Path::new(crate::installer::REPO));
-                            });
-                        }
-                        crate::settings::update(cx, |s| s.star_asked = true);
-                    })
-            };
-            h_flex()
-                .flex_shrink_0()
-                .px_3()
-                .py_1()
-                .gap_2()
-                .items_center()
-                .border_t_1()
-                .border_color(p.divider)
-                .text_xs()
-                .text_color(p.text_secondary)
-                .child(Icon::new(L::Star).size(px(12.)).text_color(p.accent))
-                .child(div().flex_1().child(t!("Brysk işinize yarıyor mu? GitHub'da bir yıldız, başkalarının da bulmasına yardım eder.")))
-                .child(action("star-yes", t!("Yıldız ver"), true))
-                .child(action("star-no", t!("Bir daha gösterme"), false))
-        });
-        // now and then, a note from the author; its message changes each time it is answered
-        let donate_strip = (self.picker.is_none() && crate::installer::donate_due(cx.global::<crate::settings::Settings>())).then(|| {
-            let s = cx.global::<crate::settings::Settings>();
-            let all = crate::donate::messages(s.starts);
-            let message = all[s.donate_seen as usize % all.len()].clone();
-            let action = |id: &'static str, label: &'static str, kind: u8| {
-                div()
-                    .id(id)
-                    .px_2()
-                    .py_0p5()
-                    .flex_shrink_0()
-                    .rounded(theme::RADIUS_SM)
-                    .cursor_pointer()
-                    .when(kind == 0, |d| d.text_color(p.accent))
-                    .hover(|s| s.bg(p.hover))
-                    .child(label)
-                    .on_click(move |_, _, cx| {
-                        if kind == 0 {
-                            std::thread::spawn(|| {
-                                let _ = rf_win::shell::open(std::path::Path::new(crate::installer::DONATE));
-                            });
-                        }
-                        crate::settings::update(cx, |s| match kind {
-                            0 => crate::installer::donate_answered(s, true),
-                            1 => crate::installer::donate_answered(s, false),
-                            _ => s.donate_never = true,
-                        });
-                    })
-            };
-            h_flex()
-                .flex_shrink_0()
-                .px_3()
-                .py_1()
-                .gap_2()
-                .items_center()
-                .border_t_1()
-                .border_color(p.divider)
-                .text_xs()
-                .text_color(p.text_secondary)
-                .child(Icon::new(L::Coffee).size(px(12.)).text_color(p.accent))
-                .child(div().flex_1().min_w_0().child(message))
-                .child(action("coffee-yes", t!("Kahve ısmarla"), 0))
-                .child(action("coffee-later", t!("Sonra"), 1))
-                .child(action("coffee-no", t!("Bir daha gösterme"), 2))
-        });
         // Taskbar title follows the active folder.
-        let title = format!("{} — Brysk", self.active_tab().read(cx).title(cx));
+        let title = format!("{} — iFinder", self.active_tab().read(cx).title(cx));
         if title != self.last_title {
             window.set_window_title(&title);
             self.last_title = title;
@@ -4590,7 +4698,7 @@ impl Render for Workspace {
             // it moves
             .on_hover(cx.listener(|this, over: &bool, _, _| {
                 if *over && this.glass_hwnd != 0 {
-                    rf_win::glass::pointer_over(this.glass_hwnd);
+                    rf_mac::glass::pointer_over(this.glass_hwnd);
                 }
             }))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.with_tab(cx, |v, cx| v.back(cx))))
@@ -4607,11 +4715,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SaveSession, window, cx| this.save_named_session(window, cx)))
             .on_action(cx.listener(|_, _: &MapNetworkDrive, window, _| {
                 let owner = Self::hwnd(window).unwrap_or(0);
-                std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
+                std::thread::spawn(move || rf_mac::network::map_drive_dialog(owner));
             }))
             .on_action(cx.listener(|_, _: &DisconnectNetworkDrive, window, _| {
                 let owner = Self::hwnd(window).unwrap_or(0);
-                std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
+                std::thread::spawn(move || rf_mac::network::disconnect_drive_dialog(owner));
             }))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.with_tab(cx, |v, cx| v.forward(cx))))
             .on_action(cx.listener(|this, _: &GoUp, _, cx| this.with_tab(cx, |v, cx| v.up(cx))))
@@ -4688,7 +4796,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenTerminalAdmin, _, cx| {
                 if let Some(dir) = this.active_tab().read(cx).location().path().map(Path::to_path_buf) {
                     std::thread::spawn(move || {
-                        if let Err(e) = rf_win::shell::open_terminal_admin(&dir) {
+                        if let Err(e) = rf_mac::shell::open_terminal_admin(&dir) {
                             log::warn!("terminal (admin): {e:#}");
                         }
                     });
@@ -4753,7 +4861,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenTerminal, _, cx| {
                 if let Some(dir) = this.active_tab().read(cx).location().path().map(Path::to_path_buf) {
                     std::thread::spawn(move || {
-                        let _ = rf_win::shell::open_terminal(&dir);
+                        let _ = rf_mac::shell::open_terminal(&dir);
                     });
                 }
             }))
@@ -4793,7 +4901,7 @@ impl Render for Workspace {
                                         let height = f32::from(window.viewport_size().height);
                                         let at = |v: f32| (v * s) as i32;
                                         // (over glass the screen shows the desktop behind the window, not the window's tint)
-                                        this.rail_peek_bg = rf_win::window::screen_color(crate::look::window::hwnd_of(window), at(3.), at(110.), at(height - 60.))
+                                        this.rail_peek_bg = rf_mac::window::screen_color(crate::look::window::hwnd_of(window), at(3.), at(110.), at(height - 60.))
                                             .filter(|_| this.glass_hwnd == 0)
                                             .map(|[r, g, b]| Hsla::from(gpui_kit::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))));
                                     }
@@ -4822,8 +4930,6 @@ impl Render for Workspace {
                             .child(main_row)
                             // the floating card of a running operation (Settings → Aktarım ilerlemesi → Yüzen kart)
                             .children(cards)
-                            .children(star_strip)
-                            .children(donate_strip)
                             .when(show_statusbar, |d| d.child(status))
                             .children(picker_footer),
                     ),
@@ -4886,15 +4992,46 @@ mod tests {
     #[test]
     fn crumbs() {
         // the names are read on a worker in the app (FolderView::warm_labels); here the same call, first
-        rf_win::localized::warm(crate::nav_touch::label_paths(Path::new(r"C:\Users\demo")));
+        rf_mac::localized::warm(crate::nav_touch::label_paths(Path::new(r"C:\Users\demo")));
         let c = breadcrumbs(Path::new(r"C:\Users\demo"));
         let labels: Vec<_> = c.iter().map(|(l, _)| l.as_str()).collect();
         // C:\Users shows Explorer's localized name ("Kullanıcılar" on Turkish Windows)
-        let users = rf_win::localized::label_if_known(Path::new(r"C:\Users")).map_or("Users".to_string(), |l| l.to_string());
+        let users = rf_mac::localized::label_if_known(Path::new(r"C:\Users")).map_or("Users".to_string(), |l| l.to_string());
         assert_eq!(labels, vec!["C:", users.as_str(), "demo"]);
         assert_ne!(users, "");
         assert_eq!(c[0].1, Location::Path(PathBuf::from(r"C:\")));
         assert_eq!(parse_location("d:"), Some(Location::Path(PathBuf::from(r"d:\"))));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn icloud_drive_breadcrumbs_match_full_prefix_only() {
+        let root = Path::new("/Users/admin/Library/Mobile Documents/com~apple~CloudDocs");
+        let sub = super::breadcrumbs_with_icloud(
+            Path::new("/Users/admin/Library/Mobile Documents/com~apple~CloudDocs/此电脑/I-Project.nosync"),
+            Some(root),
+        );
+        assert_eq!(sub.len(), 3);
+        assert_eq!(sub[0].0, "iCloud 云盘");
+        assert_eq!(sub[0].1, Location::Path(root.to_path_buf()));
+        assert_eq!(sub[1].0, "此电脑");
+        assert_eq!(sub[2].0, "I-Project.nosync");
+
+        // Shallower than iCloud root: keep original full segments.
+        let parent = super::breadcrumbs_with_icloud(
+            Path::new("/Users/admin/Library/Mobile Documents"),
+            Some(root),
+        );
+        assert_ne!(parent[0].0, "iCloud 云盘");
+        assert_eq!(parent.last().unwrap().0, "Mobile Documents");
+
+        // Partial component name match must not abbreviate.
+        let partial = super::breadcrumbs_with_icloud(
+            Path::new("/Users/admin/Library/Mobile Documents/com~apple~CloudDocs2/foo"),
+            Some(root),
+        );
+        assert_ne!(partial[0].0, "iCloud 云盘");
+        assert!(partial.iter().any(|(l, _)| l == "com~apple~CloudDocs2"));
     }
 }
 

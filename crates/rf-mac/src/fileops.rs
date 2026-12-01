@@ -162,12 +162,15 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
         if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     }
-    let same_item = match (std::fs::symlink_metadata(from), std::fs::symlink_metadata(to)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+    let same_entry = match (std::fs::symlink_metadata(from), std::fs::symlink_metadata(to)) {
+        (Ok(a), Ok(b)) => {
+            a.dev() == b.dev()
+                && a.ino() == b.ino()
+                && (a.nlink() == 1 || from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase())
+        }
         _ => false,
     };
-    if same_item && from.as_os_str().as_bytes() != to.as_os_str().as_bytes()
-        && from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase() {
+    if same_entry && from.as_os_str().as_bytes() != to.as_os_str().as_bytes() {
         let parent = from.parent().unwrap_or(Path::new("."));
         let temp = unique_name(parent, ".brysk-rename", "");
         exclusive(from, &temp)?;
@@ -184,7 +187,7 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Copies or moves `sources` into `dest_dir` without progress (small drag-and-drop cases).
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
     for src in sources {
-        let name = src.file_name().ok_or_else(|| anyhow::anyhow!("ad yok"))?;
+        let name = src.file_name().ok_or_else(|| anyhow::anyhow!("missing file name"))?;
         // Never overwrite: a name that exists is kept apart (the tracked path asks the user).
         let dest = if taken(&dest_dir.join(name)) {
             duplicate_name_in(dest_dir, &name.to_string_lossy(), src.is_dir())
@@ -194,7 +197,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow:
         match kind {
             Transfer::Copy => copy_recursive(src, &dest)?,
             Transfer::Move => {
-                if std::fs::rename(src, &dest).is_err() {
+                if rename_no_replace(src, &dest).is_err() {
                     copy_recursive(src, &dest)?;
                     remove_recursive(src)?;
                 }
@@ -215,7 +218,9 @@ pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>)
             return Ok(false);
         }
         let bin = if permanent {
-            crate::fastdelete::delete_permanent(std::slice::from_ref(p), tracker.clone(), 1)?;
+            if !crate::fastdelete::delete_permanent(std::slice::from_ref(p), tracker.clone(), 1)? {
+                return Ok(false);
+            }
             PathBuf::new()
         } else {
             crate::recycle::trash(p)?
@@ -245,10 +250,29 @@ pub fn copy_recursive(src: &Path, dest: &Path) -> anyhow::Result<()> {
 
 pub fn remove_recursive(src: &Path) -> anyhow::Result<()> {
     let md = std::fs::symlink_metadata(src)?;
-    if md.is_dir() && !md.file_type().is_symlink() {
-        std::fs::remove_dir_all(src)?;
-    } else {
+    if !md.is_dir() || md.file_type().is_symlink() {
         std::fs::remove_file(src)?;
+        return Ok(());
+    }
+    let mut stack: Vec<(PathBuf, std::fs::ReadDir)> = vec![(src.to_path_buf(), std::fs::read_dir(src)?)];
+    while let Some((dir, mut iter)) = stack.pop() {
+        match iter.next() {
+            Some(Ok(entry)) => {
+                let ep = entry.path();
+                let ft = entry.file_type()?;
+                if ft.is_dir() && !ft.is_symlink() {
+                    stack.push((dir, iter));
+                    stack.push((ep.clone(), std::fs::read_dir(&ep)?));
+                } else {
+                    std::fs::remove_file(&ep)?;
+                    stack.push((dir, iter));
+                }
+            }
+            Some(Err(e)) => return Err(e.into()),
+            None => {
+                std::fs::remove_dir(&dir)?;
+            }
+        }
     }
     Ok(())
 }

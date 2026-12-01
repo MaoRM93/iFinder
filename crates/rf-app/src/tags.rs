@@ -90,14 +90,14 @@ fn write_finder(before: Vec<(String, PathBuf)>, store: std::sync::Arc<TagStore>)
                 .iter()
                 .filter_map(|id| store.def(*id).map(|d| (d.name.clone(), finder_index(d.color))))
                 .collect();
-            if let Err(e) = rf_win::tags::write(&item.path, &tags) {
+            if let Err(e) = rf_mac::tags::write(&item.path, &tags) {
                 log::debug!("finder tags: {}: {e}", item.path.display());
             }
         }
         // (the store's keys are folded: a case-only rename is the same file on APFS)
         for (key, path) in before {
             if !store.items.contains_key(&key) {
-                if let Err(e) = rf_win::tags::write(&path, &[]) {
+                if let Err(e) = rf_mac::tags::write(&path, &[]) {
                     log::debug!("finder tags (clear): {}: {e}", path.display());
                 }
             }
@@ -112,27 +112,32 @@ fn write_finder(_store: std::sync::Arc<TagStore>) {}
 /// the tag menu and the tag views). Capped: a menu on a thousand files stays quick.
 #[cfg(target_os = "macos")]
 pub fn import_finder(cx: &mut App, paths: &[std::path::PathBuf]) {
-    let mut changed = false;
-    cx.update_global::<Tags, _>(|t, _| {
-        for p in paths.iter().take(200) {
-            for (name, index) in rf_win::tags::read(p) {
-                let id = t
-                    .0
-                    .defs
-                    .iter()
-                    .find(|d| d.name.eq_ignore_ascii_case(&name))
-                    .map(|d| d.id)
-                    .unwrap_or_else(|| t.0.add(&name, finder_color(index)));
-                if !t.0.has(p, id) {
-                    t.0.toggle(std::slice::from_ref(p), id);
-                    changed = true;
-                }
-            }
-        }
+    let paths: Vec<_> = paths.iter().take(200).cloned().collect();
+    let work = cx.background_spawn(async move {
+        paths.into_iter().map(|p| {
+            let tags = rf_mac::tags::read(&p);
+            (p, tags)
+        }).collect::<Vec<_>>()
     });
-    if changed {
-        persist(cx);
-    }
+    cx.spawn(async move |cx| {
+        let records = work.await;
+        let _ = cx.update(|cx| {
+            let mut changed = false;
+            cx.update_global::<Tags, _>(|t, _| {
+                for (p, tags) in records {
+                    for (name, index) in tags {
+                        let id = t.0.defs.iter().find(|d| d.name.eq_ignore_ascii_case(&name))
+                            .map(|d| d.id).unwrap_or_else(|| t.0.add(&name, finder_color(index)));
+                        if !t.0.has(&p, id) {
+                            t.0.toggle(std::slice::from_ref(&p), id);
+                            changed = true;
+                        }
+                    }
+                }
+            });
+            if changed { persist(cx); }
+        });
+    }).detach();
 }
 
 #[cfg(not(target_os = "macos"))]

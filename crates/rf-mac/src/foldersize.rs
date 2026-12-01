@@ -25,7 +25,13 @@ impl Default for FolderSize {
 }
 
 fn key(dir: &Path) -> String {
-    dir.to_string_lossy().trim_end_matches('/').to_lowercase()
+    let s = dir.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && s.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn dir_mtime(dir: &Path) -> Option<SystemTime> {
@@ -98,10 +104,20 @@ impl FolderSizeCache {
 
     pub fn invalidate(&self, dir: &Path) {
         let k = key(dir);
-        let prefix = format!("{k}/");
+        let prefix = if k == "/" { "/".to_string() } else { format!("{k}/") };
+        let mut ancestors = Vec::new();
+        let mut cur = dir.parent();
+        while let Some(anc) = cur {
+            let ak = key(anc);
+            if ak.is_empty() {
+                break;
+            }
+            ancestors.push(ak);
+            cur = anc.parent();
+        }
         let mut map = self.map.lock().unwrap();
         let before = map.len();
-        map.retain(|p, _| *p != k && !p.starts_with(&prefix));
+        map.retain(|p, _| *p != k && !p.starts_with(&prefix) && !ancestors.contains(p));
         if map.len() != before {
             self.dirty.store(true, Ordering::Relaxed);
         }
@@ -163,7 +179,7 @@ impl FolderSizeCache {
         let mut rows = rows;
         rows.sort_unstable_by_key(|r| r.0);
         let skip = rows.len().saturating_sub(limit);
-        let mut text = String::from("Brysk foldersizes 1\n");
+        let mut text = String::from("iFinder foldersizes 2\n");
         for (_, k, s) in rows[skip..].iter() {
             let _ = std::fmt::Write::write_fmt(
                 &mut text,
@@ -180,8 +196,12 @@ impl FolderSizeCache {
 
 fn read_cache(path: &Path) -> Option<Vec<(String, FolderSize)>> {
     let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "iFinder foldersizes 2" {
+        return None;
+    }
     let mut out = Vec::new();
-    for line in text.lines().skip(1) {
+    for line in lines {
         let mut it = line.splitn(5, '\t');
         let bytes = it.next()?.parse().ok()?;
         let files = it.next()?.parse().ok()?;

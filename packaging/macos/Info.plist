@@ -2,63 +2,78 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>en</string>
-    <key>CFBundleExecutable</key>
-    <string>brysk</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.rexmont.brysk</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleName</key>
-    <string>Brysk</string>
-    <key>CFBundleDisplayName</key>
-    <string>Brysk</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>0.1.2</string>
-    <key>CFBundleVersion</key>
-    <string>6</string>
-    <key>SUFeedURL</key>
-    <string>https://raw.githubusercontent.com/rexmont/brysk/macos/packaging/macos/appcast.xml</string>
-    <key>SUPublicEDKey</key>
-    <string>yxOvuto/41mS/9+r57zNNJ7HaTRkIgo28UeF+wsTHeo=</string>
-    <key>SUEnableAutomaticChecks</key>
-    <true/>
-    <key>SUAutomaticallyUpdate</key>
-    <false/>
-    <key>SUSendProfileInfo</key>
-    <false/>
-    <key>SUVerifyUpdateBeforeExtraction</key>
-    <true/>
-    <key>SURequireSignedFeed</key>
-    <true/>
-    <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
-    <key>LSMultipleInstancesProhibited</key>
-    <false/>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSPrincipalClass</key>
-    <string>NSApplication</string>
-    <!-- The folders the file manager reads: macOS shows its own consent prompt the first
-         time one of them is touched (TCC), naming the app with these texts. -->
-    <key>NSDesktopFolderUsageDescription</key>
-    <string>Brysk shows and manages the files on your Desktop.</string>
-    <key>NSDocumentsFolderUsageDescription</key>
-    <string>Brysk shows and manages the files in your Documents folder.</string>
-    <key>NSDownloadsFolderUsageDescription</key>
-    <string>Brysk shows and manages the files in your Downloads folder.</string>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>Brysk uses Finder, Terminal and System Events for Open With, Open Terminal and Set Desktop Picture.</string>
-    <key>NSRemovableVolumesUsageDescription</key>
-    <string>Brysk browses and copies files on external disks.</string>
-    <key>NSNetworkVolumesUsageDescription</key>
-    <string>Brysk browses and copies files on network shares.</string>
-    <!-- Not sandboxed: a file manager must reach every folder the user can. Developer ID +
-         hardened runtime is the distribution route. -->
-    <key>NSHumanReadableCopyright</key>
-    <string>Brysk — a file manager built for macOS.</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>iFinder</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Folder</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.folder</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Finder Alias</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.apple.alias-file</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleExecutable</key>
+	<string>ifinder</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.ifinder.app</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>iFinder</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>101.0.0.105</string>
+	<key>CFBundleVersion</key>
+	<string>105</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSMultipleInstancesProhibited</key>
+	<false/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>iFinder uses Finder, Terminal and System Events for Open With, Open Terminal and Set Desktop Picture.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>iFinder shows and manages the files on your Desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>iFinder shows and manages the files in your Documents folder.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>iFinder shows and manages the files in your Downloads folder.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>iFinder — a file manager built for macOS.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>iFinder browses and copies files on network shares.</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>iFinder browses and copies files on external disks.</string>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<false/>
+	<key>SUSendProfileInfo</key>
+	<false/>
 </dict>
 </plist>

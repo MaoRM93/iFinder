@@ -86,12 +86,18 @@ fn rgba(img: image::RgbaImage) -> Bgra {
 
 /// The picture's size without decoding it (a header read).
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
+    if crate::thumbs::is_dataless(path) {
+        return None;
+    }
     source(path).and_then(|s| properties(&s)).map(|(w, h, o)| if (5..=8).contains(&o) { (h, w) } else { (w, h) })
         .or_else(|| image::image_dimensions(path).ok().filter(|(w, h)| *w > 0 && *h > 0))
 }
 
 /// Decodes the first frame, at most `max_side` pixels on its longer side, with its EXIF facts.
 pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+    if crate::thumbs::is_dataless(path) {
+        anyhow::bail!("iCloud placeholder is not downloaded");
+    }
     let (pixels, w, h, native_orientation) = match native(path, max_side) {
         Some(decoded) => decoded,
         None => {
@@ -108,13 +114,13 @@ pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
                 orientation = f.value.get_uint(0).unwrap_or(1) as u8;
             }
             for (tag, name) in [
-                (exif::Tag::Make, "Kamera"),
+                (exif::Tag::Make, "Camera"),
                 (exif::Tag::Model, "Model"),
-                (exif::Tag::DateTimeOriginal, "Çekim"),
-                (exif::Tag::ExposureTime, "Pozlama"),
-                (exif::Tag::FNumber, "Diyafram"),
+                (exif::Tag::DateTimeOriginal, "Taken"),
+                (exif::Tag::ExposureTime, "Exposure"),
+                (exif::Tag::FNumber, "Aperture"),
                 (exif::Tag::ISOSpeed, "ISO"),
-                (exif::Tag::FocalLength, "Odak"),
+                (exif::Tag::FocalLength, "Focal length"),
             ] {
                 if let Some(f) = r.get_field(tag, exif::In::PRIMARY) {
                     exif.push((name.to_string(), f.display_value().with_unit(&r).to_string()));

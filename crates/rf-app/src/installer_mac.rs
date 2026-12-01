@@ -1,7 +1,7 @@
 //! Sparkle owns update scheduling, verification and installation; Brysk supplies a quiet badge.
 
 use gpui_kit::App;
-use rf_win::updater::Event;
+use rf_mac::updater::Event;
 use std::sync::Mutex;
 
 pub const APP_ID: &str = "brysk";
@@ -56,7 +56,7 @@ pub fn check() {
     if !matches!(state(), State::Available(_)) {
         *STATE.lock().unwrap() = State::Checking;
     }
-    if !rf_win::updater::check() {
+    if !rf_mac::updater::check() {
         *STATE.lock().unwrap() = State::Failed("The update framework is unavailable.".into());
     }
 }
@@ -65,7 +65,7 @@ pub async fn redraw_while_busy(_cx: &mut gpui_kit::AsyncApp) {}
 
 pub fn spawn_checks(cx: &mut App, changed: impl Fn(&mut App) + 'static) {
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
-    match rf_win::updater::start(move |event| {
+    match rf_mac::updater::start(move |event| {
         let _ = tx.unbounded_send(event);
     }) {
         Ok(true) => *STATE.lock().unwrap() = State::Idle,
@@ -80,8 +80,8 @@ pub fn spawn_checks(cx: &mut App, changed: impl Fn(&mut App) + 'static) {
         while let Some(event) = rx.next().await {
             cx.update(|cx| {
                 if matches!(event, Event::Failed(_) | Event::Cancelled) && matches!(state(), State::Installing) {
-                    rf_win::handover::GATE.resume();
-                    rf_win::finder_replace::resume_after_update_failure();
+                    rf_mac::handover::GATE.resume();
+                    rf_mac::finder_replace::resume_after_update_failure();
                 }
                 let installing = event == Event::InstallRequested;
                 let mut state = STATE.lock().unwrap();
@@ -139,7 +139,7 @@ fn install_when_idle(cx: &mut App) {
 fn prepare_install(cx: &mut App) {
     crate::workspace::save_all_sessions(cx);
     cx.global::<crate::settings::Settings>().clone().save();
-    rf_win::handover::GATE.leave_now();
+    rf_mac::handover::GATE.leave_now();
     // Once idle, close file-manager windows so no new operation can start during replacement.
     // Sparkle's native progress window remains open until the app relaunches.
     for window in cx.windows() {
@@ -149,16 +149,16 @@ fn prepare_install(cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor()
             .spawn(async {
-                rf_win::finder_replace::stop_for_update();
-                rf_win::single_instance::send_to(
+                rf_mac::finder_replace::stop_for_update();
+                rf_mac::single_instance::send_to(
                     &crate::look::ipc::app_name(),
                     &crate::look::ipc::Msg::Quit.encode(),
                 );
-                rf_win::indexer::stop();
+                rf_mac::indexer::stop();
             })
             .await;
         cx.update(|_| {
-            rf_win::updater::install();
+            rf_mac::updater::install();
         });
     })
     .detach();

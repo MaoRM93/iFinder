@@ -9,7 +9,7 @@ use crate::t;
 
 /// Installs the menu bar (once, after the actions are bound).
 pub fn install(cx: &mut App) {
-    let app = Menu::new("Brysk").items([
+    let app = Menu::new("iFinder").items([
         MenuItem::action(t!("Brysk Hakkında"), About),
         MenuItem::action(crate::i18n::tx("Güncellemeleri Denetle…", "Check for Updates…"), CheckForUpdates),
         MenuItem::separator(),

@@ -11,7 +11,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::shelf::Shelf;
-use rf_win::fileops::Transfer;
+use rf_mac::fileops::Transfer;
 
 use crate::theme::{self, Palette};
 
@@ -133,7 +133,7 @@ impl Render for ShelfView {
             for (i, path) in items.iter().enumerate() {
                 let name = rf_core::history::display_name(path);
                 let parent = path.parent().map(rf_core::history::display_name).unwrap_or_default();
-                let is_dir_guess = path.extension().is_none();
+                let is_dir_guess = path.extension().is_none() || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("nosync"));
                 let is_app = rf_core::is_package_name(&name);
                 let reveal = path.clone();
                 let remove = path.clone();

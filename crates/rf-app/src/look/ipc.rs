@@ -141,16 +141,16 @@ pub fn send(msg: Msg, start: bool) {
             SEND.lock().unwrap_or_else(|e| e.into_inner())
         };
         #[cfg(target_os = "macos")]
-        if start && let Some(exe) = exe() && rf_win::single_instance::peer_is_stale(&app_name(), &exe) == Some(true) {
+        if start && let Some(exe) = exe() && rf_mac::single_instance::peer_is_stale(&app_name(), &exe) == Some(true) {
             log::info!("directlook: replacing helper from an older build");
-            rf_win::single_instance::send_to(&app_name(), &Msg::Quit.encode());
+            rf_mac::single_instance::send_to(&app_name(), &Msg::Quit.encode());
             for _ in 0..100 {
-                if !rf_win::single_instance::send_to(&app_name(), "") { break; }
+                if !rf_mac::single_instance::send_to(&app_name(), "") { break; }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
         let text = msg.encode();
-        if rf_win::single_instance::send_to(&app_name(), &text) {
+        if rf_mac::single_instance::send_to(&app_name(), &text) {
             return;
         }
         if !start {

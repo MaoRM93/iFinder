@@ -293,10 +293,10 @@ mod tests {
 
     #[test]
     fn place_command_or_neither() {
-        let folder = PathBuf::from(r"D:\Work");
-        let exists = |p: &Path| p == Path::new(r"D:\Work") || p == Path::new(r"D:\Work\cmd") || p == Path::new(r"C:\Users\x");
+        let folder = PathBuf::from("/Work");
+        let exists = |p: &Path| p == Path::new("/Work") || p == Path::new("/Work/cmd") || p == Path::new("/Users/x");
         // an existing place wins
-        assert_eq!(decide(r"C:\Users\x", &[PathBuf::from(r"C:\Users\x")], &exists), Intent::Place(PathBuf::from(r"C:\Users\x")));
+        assert_eq!(decide("/Users/x", &[PathBuf::from("/Users/x")], &exists), Intent::Place(PathBuf::from("/Users/x")));
         // the same name in the open folder wins over the program of that name
         assert_eq!(decide("cmd", &[PathBuf::from("cmd"), folder.join("cmd")], &exists), Intent::Place(folder.join("cmd")));
         // no such place: a command
@@ -350,15 +350,12 @@ mod tests {
     #[test]
     fn lexical_normalising() {
         let n = |s: &str| normalize_lexical(Path::new(s));
-        assert_eq!(n(r"C:\a\b\.."), PathBuf::from(r"C:\a"));
-        assert_eq!(n(r"C:\a\.\b\..\c"), PathBuf::from(r"C:\a\c"));
-        assert_eq!(n(r"C:\a\..\..\.."), PathBuf::from(r"C:\"));
-        assert_eq!(n(r"..\x"), PathBuf::from(r"..\x"));
-        assert_eq!(n(r"a\..\..\x"), PathBuf::from(r"..\x"));
-        assert_eq!(n(r"a\.."), PathBuf::from("."));
-        assert_eq!(n(r"\\server\share\a\..\b"), PathBuf::from(r"\\server\share\b"));
-        // verbatim paths are literal
-        assert_eq!(n(r"\\?\C:\a\..\b"), PathBuf::from(r"\\?\C:\a\..\b"));
+        assert_eq!(n("/a/b/.."), PathBuf::from("/a"));
+        assert_eq!(n("/a/./b/../c"), PathBuf::from("/a/c"));
+        assert_eq!(n("/a/../../.."), PathBuf::from("/"));
+        assert_eq!(n("../x"), PathBuf::from("../x"));
+        assert_eq!(n("a/../../x"), PathBuf::from("../x"));
+        assert_eq!(n("a/.."), PathBuf::from("."));
     }
 
     #[test]

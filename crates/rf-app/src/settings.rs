@@ -46,11 +46,11 @@ pub enum CopyVerify {
 }
 
 impl CopyVerify {
-    pub fn engine(self) -> rf_win::fastcopy::Verify {
+    pub fn engine(self) -> rf_mac::fastcopy::Verify {
         match self {
-            CopyVerify::Off => rf_win::fastcopy::Verify::Off,
-            CopyVerify::Quick => rf_win::fastcopy::Verify::Quick,
-            CopyVerify::Full => rf_win::fastcopy::Verify::Full,
+            CopyVerify::Off => rf_mac::fastcopy::Verify::Off,
+            CopyVerify::Quick => rf_mac::fastcopy::Verify::Quick,
+            CopyVerify::Full => rf_mac::fastcopy::Verify::Full,
         }
     }
 }
@@ -73,12 +73,24 @@ pub enum TransferProgress {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum SpacePreviewMode {
+    /// macOS native Quick Look.
+    #[default]
+    System,
+    /// Built-in DirectLook previewer.
+    App,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum DatePref {
     /// "5 dakika önce" for recent items.
-    #[default]
     Application,
+    #[default]
     System,
     Universal,
+    Chinese,
+    English,
 }
 
 /// A window's tabs saved under a name, to open again later in a window of their own (issue 41: "a feature to save or load sessions
@@ -143,8 +155,8 @@ pub enum DockMagnify {
 
 impl DockMagnify {
     /// What the dock's magnification takes.
-    pub fn strength(self) -> rf_win::dock::magnify::Strength {
-        use rf_win::dock::magnify::Strength;
+    pub fn strength(self) -> rf_mac::dock::magnify::Strength {
+        use rf_mac::dock::magnify::Strength;
         match self {
             DockMagnify::Off => Strength::Off,
             DockMagnify::Subtle => Strength::Subtle,
@@ -178,11 +190,11 @@ pub enum DockAppsWhere {
 }
 
 impl DockAppsWhere {
-    /// The rule `rf_win::dock::monitors` works with.
-    pub fn rule(self) -> rf_win::dock::monitors::AppsWhere {
+    /// The rule `rf_mac::dock::monitors` works with.
+    pub fn rule(self) -> rf_mac::dock::monitors::AppsWhere {
         match self {
-            DockAppsWhere::All => rf_win::dock::monitors::AppsWhere::Everywhere,
-            DockAppsWhere::Window => rf_win::dock::monitors::AppsWhere::WindowMonitor,
+            DockAppsWhere::All => rf_mac::dock::monitors::AppsWhere::Everywhere,
+            DockAppsWhere::Window => rf_mac::dock::monitors::AppsWhere::WindowMonitor,
         }
     }
 }
@@ -197,7 +209,7 @@ pub enum BackdropPref {
     MicaAlt,
     Acrylic,
     Solid,
-    /// Experimental: the screen behind the window, bent and frosted like glass (rf_win::glass).
+    /// Experimental: the screen behind the window, bent and frosted like glass (rf_mac::glass).
     /// An older version does not know this value and reads the field as the default (Mica);
     /// the other settings are kept (see `parse_lenient`).
     Glass,
@@ -296,6 +308,8 @@ pub struct ColumnPrefs {
     pub size: bool,
     /// Widths (px) of modified, created, type, size; dragged in the header.
     pub widths: [u16; 4],
+    /// Home recent list: name and access widths. Location fills the remaining space.
+    pub recent_widths: [u16; 2],
     /// Files' "File tag", "Git status" and "Sync status" columns. Git shows only inside a
     /// repository, sync only in folders with cloud files.
     pub tags: bool,
@@ -324,6 +338,7 @@ impl Default for ColumnPrefs {
             kind: true,
             size: true,
             widths: [150, 150, 150, 100],
+            recent_widths: [260, 180],
             tags: true,
             git: true,
             sync: true,
@@ -353,8 +368,8 @@ pub enum WebSearch {
 /// setting is Auto: under Auto a card that another program keeps busy (a video render) makes the renderer build a software device and
 /// move the islands to it, which costs seconds of CPU for windows that are a few hundred pixels wide. A user who chose the software
 /// renderer on purpose keeps it.
-pub(crate) fn renderer_mode(pref: RendererPref, dock: bool) -> gpui_windows::hybrid::RendererMode {
-    use gpui_windows::hybrid::RendererMode;
+pub(crate) fn renderer_mode(pref: RendererPref, dock: bool) -> crate::gpui_windows::hybrid::RendererMode {
+    use crate::gpui_windows::hybrid::RendererMode;
     match pref {
         RendererPref::Auto if dock => RendererMode::Gpu,
         RendererPref::Auto => RendererMode::Auto,
@@ -398,6 +413,7 @@ pub struct Settings {
     /// "Clear" on Home's recent items: only items used after this moment are listed (Windows'
     /// own list of recent items is left alone).
     pub recent_cleared_ms: i64,
+    pub recent_access: Vec<(PathBuf, i64, bool)>,
     /// The last searches run with Enter (newest first, ten at most): offered under the empty
     /// search box.
     pub search_history: Vec<String>,
@@ -426,6 +442,11 @@ pub struct Settings {
     pub saved_sessions: Vec<NamedSession>,
     /// User pins. `None` = the default known folders.
     pub pinned: Option<Vec<PathBuf>>,
+    pub quick_access: Option<Vec<PathBuf>>,
+    pub quick_access_labels: std::collections::HashMap<PathBuf, String>,
+    /// Custom display names for Quick Access / pinned folders.
+    #[serde(default)]
+    pub pinned_labels: std::collections::HashMap<PathBuf, String>,
     /// The macOS Applications folder was put at the top of the user's own pins once. A later
     /// removal is kept: the migration never puts it back.
     #[serde(default)]
@@ -436,7 +457,7 @@ pub struct Settings {
     /// Folder aliases: `@name` in the address box (Files' folder aliases).
     pub folder_aliases: std::collections::BTreeMap<String, PathBuf>,
     /// The drives that are not listed (the sidebar, the Home page, the address bar's list of drives), as letters ("V"). A drive
-    /// Explorer hides by its own policy is hidden too, without being named here (`rf_win::drives::visible_drives`). Windows only:
+    /// Explorer hides by its own policy is hidden too, without being named here (`rf_mac::drives::visible_drives`). Windows only:
     /// macOS volumes are mount points, and the hidden-drives card is not shown there.
     pub hidden_drives: Vec<String>,
     /// The accent colour of Brysk as "#RRGGBB"; empty: the system's own accent (Windows' Settings > Appearance, macOS' System
@@ -500,20 +521,23 @@ pub struct Settings {
     pub show_scrollbar: bool,
     pub animations: AnimPref,
     pub backdrop: BackdropPref,
+    /// Acrylic blur intensity (0..=100) for sidebar and top bar.
+    #[serde(default = "default_blur_strength")]
+    pub blur_strength: u8,
     /// Background tint color (0xRRGGBB), `None` = the backdrop as is.
     pub tint: Option<u32>,
     pub background_image: Option<PathBuf>,
     /// 0.05 … 0.6
     pub background_opacity: f32,
     /// HyperGlass look (Settings > Appearance, shown while the backdrop is Glass), each 0..=100; a value outside is cut to that when it is
-    /// used. See `rf_win::glass::LookParams` for what the first four do; the surface value is the app's own two washes over the glass.
+    /// used. See `rf_mac::glass::LookParams` for what the first four do; the surface value is the app's own two washes over the glass.
     pub hg_frost: u8,
     pub hg_tint: u8,
     pub hg_refraction: u8,
     pub hg_saturation: u8,
     pub hg_surface: u8,
     /// Freeze the glass of this app's windows while they are not in front: the last picture stays and nothing is captured or drawn for
-    /// the window until it is in front again or the pointer is over it (`rf_win::glass::set_freeze_when_behind`). Off by default.
+    /// the window until it is in front again or the pointer is over it (`rf_mac::glass::set_freeze_when_behind`). Off by default.
     pub hg_freeze_behind: bool,
     /// UI font family; `None` = Segoe UI Variable / system.
     pub font: Option<String>,
@@ -609,6 +633,16 @@ pub struct Settings {
     /// With nothing typed, HyperSearch lists what was opened lately; off: it shows nothing until something is typed (issue 41:
     /// "Add an option to show/hide recent searches").
     pub quick_search_recent: bool,
+    // ---- MacEverything local engine integration
+    pub mac_everything_enabled: bool,
+    pub mac_everything_port: u16,
+    pub mac_everything_trigram: bool,
+    pub mac_everything_case_sensitive: bool,
+    pub mac_everything_regex: bool,
+    pub mac_everything_whole_word: bool,
+    pub mac_everything_match_filename: bool,
+    pub mac_everything_limit: u32,
+    pub mac_everything_excluded: Vec<String>,
 
     // ---- Dock (dock/: `Brysk --dock`, a separate process; experimental)
     /// The dock runs: started with Brysk and when this is switched on, stopped when it is switched off.
@@ -618,7 +652,7 @@ pub struct Settings {
     /// The city the dock's weather is for. Empty: no weather and no network request.
     pub dock_weather_city: String,
     /// The dock's weather is for the PC's approximate position from Windows' location service (off by default). The order: the position
-    /// when this is on and Windows gives it, else the city above, else no weather (see `rf_win::weather_location`). The position is
+    /// when this is on and Windows gives it, else the city above, else no weather (see `rf_mac::weather_location`). The position is
     /// never stored here or anywhere else.
     pub dock_weather_location: bool,
     /// The dock's logo opens our own Start panel and its search field our own search (on). Off: the old behaviour, the logo sends the
@@ -636,7 +670,7 @@ pub struct Settings {
     /// it sends Win+N.
     pub dock_own_notifications: bool,
     /// The order of the right island's own buttons, as keys ("eject", "security", "network", "volume"); empty: the usual order. A list
-    /// that names only some, or names a key this version does not know, is completed (`rf_win::dock::status_order`).
+    /// that names only some, or names a key this version does not know, is completed (`rf_mac::dock::status_order`).
     pub dock_status_order: Vec<String>,
     /// Which of those buttons the user hid (the same keys); empty: all are shown.
     pub dock_status_hidden: Vec<String>,
@@ -735,8 +769,9 @@ impl Default for Settings {
             sidebar_rail: false,
             sidebar_width: 232.,
             sidebar_hidden: Vec::new(),
-            home_hidden: Vec::new(),
+            home_hidden: vec!["drives".to_string()],
             recent_cleared_ms: 0,
+            recent_access: Vec::new(),
             search_history: Vec::new(),
             toolbar_hidden: Vec::new(),
             toolbar_extra: Vec::new(),
@@ -750,6 +785,9 @@ impl Default for Settings {
             session_active: 0,
             saved_sessions: Vec::new(),
             pinned: None,
+            quick_access: None,
+            quick_access_labels: std::collections::HashMap::new(),
+            pinned_labels: std::collections::HashMap::new(),
             apps_pinned: false,
             home_pinned: false,
             folder_aliases: Default::default(),
@@ -773,7 +811,7 @@ impl Default for Settings {
             show_extensions: true,
             keybindings: Default::default(),
             window: None,
-            date_format: DatePref::Application,
+            date_format: DatePref::System,
             startup: StartupPref::Continue,
             startup_pages: Vec::new(),
             focus_new_tab: false,
@@ -783,7 +821,8 @@ impl Default for Settings {
             smooth_scroll: true,
             show_scrollbar: true,
             animations: AnimPref::System,
-            backdrop: BackdropPref::Mica,
+            backdrop: BackdropPref::Acrylic,
+            blur_strength: 50,
             tint: None,
             background_image: None,
             background_opacity: 0.2,
@@ -816,7 +855,7 @@ impl Default for Settings {
             select_previous_on_up: true,
             decimal_sizes: cfg!(target_os = "macos"),
             size_format_chosen: false,
-            calculate_folder_sizes: false,
+            calculate_folder_sizes: true,
             folder_size_on_disk: false,
             fast_file_ops: true,
             copy_verify: CopyVerify::Off,
@@ -835,12 +874,21 @@ impl Default for Settings {
             ide_button: IdePref::GitRepos,
             ide_path: String::new(),
             show_flatten: false,
-            directlook_enabled: true,
+            directlook_enabled: cfg!(not(target_os = "macos")),
             quick_search: true,
             quick_search_keys: "alt-space".into(),
             web_search: WebSearch::Google,
             quick_search_bookmarks: true,
             quick_search_recent: true,
+            mac_everything_enabled: true,
+            mac_everything_port: crate::maceverything::DEFAULT_PORT,
+            mac_everything_trigram: true,
+            mac_everything_case_sensitive: false,
+            mac_everything_regex: false,
+            mac_everything_whole_word: false,
+            mac_everything_match_filename: false,
+            mac_everything_limit: 60,
+            mac_everything_excluded: crate::maceverything::DEFAULT_EXCLUDED_PATHS.iter().map(|s| (*s).to_string()).collect(),
             dock_enabled: false,
             dock_reserve: true,
             dock_weather_city: String::new(),
@@ -907,7 +955,7 @@ pub fn animations() -> bool {
     match ANIM.load(Ordering::Relaxed) {
         x if x == AnimPref::On as u8 => true,
         x if x == AnimPref::Off as u8 => false,
-        _ => rf_win::sysparams::client_area_animation(),
+        _ => rf_mac::sysparams::client_area_animation(),
     }
 }
 
@@ -917,12 +965,23 @@ pub fn solid_backdrop() -> bool {
     SOLID.load(Ordering::Relaxed) || !materials_available()
 }
 
-/// Whether Windows gives windows a material (Mica, Mica Alt, Acrylic): from Windows 11 22H2 on (`rf_win::osver`, issue 24). Where it
+/// Whether Windows gives windows a material (Mica, Mica Alt, Acrylic): from Windows 11 22H2 on (`rf_mac::osver`, issue 24). Where it
 /// does not, every window is the "Solid" look and every popup paints itself: see `theme::window_material` and `theme::popup_fill`.
 /// `RUSTYFILES_NO_BACKDROP=1` answers "no" on any Windows, to look at that state on a developer's PC. Read once.
 pub fn materials_available() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("RUSTYFILES_NO_BACKDROP").is_none() && rf_win::osver::system_backdrops())
+    *V.get_or_init(|| std::env::var_os("RUSTYFILES_NO_BACKDROP").is_none() && rf_mac::osver::system_backdrops())
+}
+
+fn default_blur_strength() -> u8 {
+    50
+}
+
+static BLUR_STRENGTH: AtomicU8 = AtomicU8::new(50);
+
+/// Acrylic blur strength (0..=100) read by `Palette::for_window`.
+pub fn blur_strength() -> u8 {
+    BLUR_STRENGTH.load(Ordering::Relaxed)
 }
 
 /// How strongly the app's own washes lie over the glass, 0..=100 (Settings > HyperGlass > Surface wash).
@@ -1088,6 +1147,10 @@ impl Settings {
             }
             self.dock_one_switch = true;
         }
+        if self.quick_access.is_none() {
+            self.quick_access = Some(self.pinned.clone().unwrap_or_else(|| rf_mac::known_folders().into_iter().map(|(_, p)| p).collect()));
+            self.quick_access_labels = self.pinned_labels.clone();
+        }
         self.parts_unnamed_in_old_file.clear();
     }
 
@@ -1135,8 +1198,8 @@ impl Settings {
     }
 
     /// The four values the engine takes, cut to 0..=100.
-    pub fn hyperglass_look(&self) -> rf_win::glass::LookParams {
-        rf_win::glass::LookParams {
+    pub fn hyperglass_look(&self) -> rf_mac::glass::LookParams {
+        rf_mac::glass::LookParams {
             frost: f32::from(self.hg_frost.min(100)),
             tint: f32::from(self.hg_tint.min(100)),
             refraction: f32::from(self.hg_refraction.min(100)),
@@ -1158,31 +1221,35 @@ impl Settings {
         sync_name_index(self.name_index, &self.index_excluded);
         crate::i18n::set(self.language);
         crate::aliases::set(self.folder_aliases.clone());
-        rf_win::openrules::set(self.open_rules.clone());
-        rf_win::drives::set_hidden(rf_win::drives::mask_of_letters(&self.hidden_drives));
+        rf_mac::openrules::set(self.open_rules.clone());
+        rf_mac::drives::set_hidden(rf_mac::drives::mask_of_letters(&self.hidden_drives));
         // (a text that is no colour is no colour: Windows' accent)
-        rf_win::accent::set_override(rf_win::accent::parse_hex(&self.accent_color));
+        rf_mac::accent::set_override(rf_mac::accent::parse_hex(&self.accent_color));
         crate::background::sync_tray(if cfg!(target_os = "macos") { self.show_menu_bar_icon } else { self.run_in_background });
         #[cfg(target_os = "macos")]
         if !crate::background::side_process() {
-            rf_win::finder_replace::set_enabled(self.finder_dock_redirect);
+            rf_mac::finder_replace::set_enabled(self.finder_dock_redirect);
         }
+        crate::maceverything::sync_config(self);
         crate::quick_search::sync(self);
         // (the system's own short date and time for the "System" style and older dates, issue 59; set once)
-        rf_core::format::set_system_format(rf_win::datefmt::short_date_time);
-        rf_core::format::set_date_style(match self.date_format {
-            DatePref::Application => rf_core::format::DateStyle::Relative,
-            DatePref::System => rf_core::format::DateStyle::Local,
-            DatePref::Universal => rf_core::format::DateStyle::Universal,
-        });
+        rf_core::format::set_system_format(rf_mac::datefmt::short_date_time);
+        let chinese = match self.date_format {
+            DatePref::Chinese => true,
+            DatePref::English => false,
+            _ => crate::i18n::active().code().starts_with("zh"),
+        };
+        rf_mac::datefmt::set_chinese(chinese);
+        rf_core::format::set_date_style(rf_core::format::DateStyle::Local);
         rf_core::format::set_decimal_sizes(self.decimal_sizes);
         SOLID.store(self.backdrop == BackdropPref::Solid, Ordering::Relaxed);
+        BLUR_STRENGTH.store(self.blur_strength.min(100), Ordering::Relaxed);
         ANIM.store(self.animations as u8, Ordering::Relaxed);
         // HyperGlass: the engine redraws every glass window once when the look changes, and does nothing for the same look again
         HG_SURFACE.store(self.hg_surface.min(100), Ordering::Relaxed);
-        rf_win::glass::set_look(self.hyperglass_look());
-        rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind);
-        gpui_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
+        rf_mac::glass::set_look(self.hyperglass_look());
+        rf_mac::glass::set_freeze_when_behind(self.hg_freeze_behind);
+        crate::gpui_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
         THEME.store(
             match self.theme {
                 ThemePref::System => 0,
@@ -1194,7 +1261,7 @@ impl Settings {
         );
         // An explicit RUSTYFILES_RENDERER env var wins (debugging).
         if std::env::var_os("RUSTYFILES_RENDERER").is_none() {
-            gpui_windows::hybrid::set_mode(renderer_mode(self.renderer, crate::background::DOCK_PROCESS.load(Ordering::Relaxed)));
+            crate::gpui_windows::hybrid::set_mode(renderer_mode(self.renderer, crate::background::DOCK_PROCESS.load(Ordering::Relaxed)));
         }
     }
 
@@ -1259,7 +1326,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 #[cfg(target_os = "macos")]
 pub fn set_finder_dock_redirect(enabled: bool, cx: &mut App) {
     update(cx, |s| s.finder_dock_redirect = enabled);
-    if enabled { rf_win::finder_replace::request_permission(); }
+    if enabled { rf_mac::finder_replace::request_permission(); }
 }
 
 /// Like [`update`] for a control that changes on every step of a drag (a slider): the change is applied and drawn at once, the file is
@@ -1364,7 +1431,7 @@ mod tests {
     #[test]
     fn the_dock_stays_on_the_graphics_card_unless_the_user_chose_the_software_renderer() {
         use super::{RendererPref as P, renderer_mode};
-        use gpui_windows::hybrid::RendererMode as M;
+        use crate::gpui_windows::hybrid::RendererMode as M;
         assert_eq!(renderer_mode(P::Auto, false), M::Auto, "the file manager keeps the automatic switch");
         assert_eq!(renderer_mode(P::Auto, true), M::Gpu, "the dock never builds a software device on its own");
         assert_eq!(renderer_mode(P::Cpu, true), M::Cpu, "a choice made on purpose is kept");
@@ -1447,10 +1514,10 @@ pub fn local_data_dir() -> Option<std::path::PathBuf> {
     if let Some(d) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Some(std::path::PathBuf::from(d));
     }
-    dirs::data_local_dir().map(|d| product_dir(d, "Brysk"))
+    dirs::data_local_dir().map(|d| product_dir(d, "iFinder"))
 }
 
-/// `base/Brysk`, moving a `base/rustyfiles` from before the rename out of the way once.
+/// `base/iFinder`, moving a `base/rustyfiles` from before the rename out of the way once.
 fn product_dir(base: std::path::PathBuf, name: &str) -> std::path::PathBuf {
     if cfg!(all(target_os = "macos", debug_assertions)) {
         return base.join(format!("{name} Debug"));
@@ -1468,13 +1535,12 @@ fn product_dir(base: std::path::PathBuf, name: &str) -> std::path::PathBuf {
     dir
 }
 
-/// `~/Library/Application Support/Brysk` on macOS, `%APPDATA%\Brysk` on Windows, or `RUSTYFILES_CONFIG_DIR` when set (portable use,
-/// tests).
+/// `~/Library/Application Support/iFinder` on macOS, or `RUSTYFILES_CONFIG_DIR` when set.
 pub fn app_dir() -> Option<std::path::PathBuf> {
     if let Some(d) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Some(std::path::PathBuf::from(d));
     }
-    dirs::config_dir().map(|d| product_dir(d, "Brysk"))
+    dirs::config_dir().map(|d| product_dir(d, "iFinder"))
 }
 
 #[cfg(test)]
@@ -1509,7 +1575,7 @@ yeni_alan = 3").unwrap();
     #[test]
     fn hyperglass_defaults_match_the_engine_and_the_shipped_look() {
         let d = Settings::default();
-        let engine = rf_win::glass::LookParams::DEFAULT;
+        let engine = rf_mac::glass::LookParams::DEFAULT;
         assert_eq!(d.hyperglass_look(), engine, "the settings default is the engine's default");
         assert_eq!(super::HG_DEFAULT.map(f32::from)[..4], [engine.frost, engine.tint, engine.refraction, engine.saturation]);
         assert_eq!(d.hg_surface, 50);
@@ -1600,7 +1666,7 @@ fn sync_name_index(on: bool, excluded: &[String]) {
         let changed = e.as_deref() != Some(excluded);
         if changed {
             *e = Some(excluded.to_vec());
-            rf_win::nameindex::set_excluded(&excluded.iter().map(std::path::PathBuf::from).collect::<Vec<_>>());
+            rf_mac::nameindex::set_excluded(&excluded.iter().map(std::path::PathBuf::from).collect::<Vec<_>>());
         }
         changed
     };
@@ -1611,7 +1677,7 @@ fn sync_name_index(on: bool, excluded: &[String]) {
         return;
     }
     if !on {
-        std::thread::spawn(rf_win::indexer::stop);
+        std::thread::spawn(rf_mac::indexer::stop);
         return;
     }
     // macOS: the index is loaded from its cache in about a second, so it can start early.
@@ -1638,9 +1704,9 @@ fn sync_name_index(on: bool, excluded: &[String]) {
         // RUSTYFILES_INDEX_ROOTS="E:\;F:\" picks the roots (testing)
         let roots = match std::env::var("RUSTYFILES_INDEX_ROOTS") {
             Ok(v) => v.split(';').filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect(),
-            Err(_) => rf_win::indexer::local_roots(),
+            Err(_) => rf_mac::indexer::local_roots(),
         };
-        rf_win::indexer::start(roots, dir);
+        rf_mac::indexer::start(roots, dir);
     });
 }
 
@@ -1725,14 +1791,14 @@ dock_own_notifications = 3
     #[test]
     fn the_magnification_is_full_by_default_and_round_trips() {
         use super::DockMagnify;
-        use rf_win::dock::magnify::Strength;
+        use rf_mac::dock::magnify::Strength;
         assert_eq!(Settings::default().dock_magnify, DockMagnify::Full);
         // the user's own programs for a kind of file: none at first, and a list comes back from the file as it was written
         assert!(Settings::default().open_rules.is_empty());
         // the accent: Windows' own until the user writes a colour, and a text that is no colour is none
         assert!(Settings::default().accent_color.is_empty());
         assert_eq!(Settings::parse_lenient("accent_color = '#F7630C'\n").unwrap().accent_color, "#F7630C");
-        assert_eq!(rf_win::accent::parse_hex(&Settings::parse_lenient("accent_color = 'turuncu'\n").unwrap().accent_color), None);
+        assert_eq!(rf_mac::accent::parse_hex(&Settings::parse_lenient("accent_color = 'turuncu'\n").unwrap().accent_color), None);
         let rule = rf_core::openrules::OpenRule { exts: vec!["dll".into(), "sys".into()], programs: vec![r"C:\Araçlar\dnSpy.exe".into()], double_click: false };
         let text = toml::to_string_pretty(&Settings { open_rules: vec![rule.clone()], ..Default::default() }).unwrap();
         assert!(text.contains("[[open_rules]]"), "{text}");
@@ -1762,5 +1828,27 @@ dock_own_notifications = 3
         assert!(!s.dock_enabled);
         assert!(!s.dock_reserve);
         assert!(s.show_hidden);
+    }
+}
+
+#[cfg(test)]
+mod independent_access_tests {
+    #[test]
+    fn migration_copies_once_and_lists_remain_independent() {
+        let path = std::path::PathBuf::from("/example");
+        let mut s = super::Settings::default();
+        s.pinned = Some(vec![path.clone()]);
+        s.apps_pinned = true;
+        s.home_pinned = true;
+        s.pinned_labels.insert(path.clone(), "Example".into());
+        s.migrate();
+        assert_eq!(s.quick_access, Some(vec![path.clone()]));
+        assert_eq!(s.quick_access_labels.get(&path).map(String::as_str), Some("Example"));
+        s.quick_access.as_mut().unwrap().clear();
+        s.quick_access_labels.clear();
+        s.migrate();
+        assert!(s.quick_access.as_ref().unwrap().is_empty());
+        assert_eq!(s.pinned, Some(vec![path.clone()]));
+        assert!(s.pinned_labels.contains_key(&path));
     }
 }

@@ -5,7 +5,7 @@
 //! and what was chosen for the same typed letters before comes first of all ("En iyi eşleşme":
 //! see `Picks`).
 //!
-//! The hotkey is registered by the running Brysk (`rf_win::hotkey`); with "keep running in
+//! The hotkey is registered by the running Brysk (`rf_mac::hotkey`); with "keep running in
 //! the background" on it works while no window is open.
 
 use std::collections::HashMap;
@@ -48,7 +48,7 @@ const APPS_STALE: Duration = Duration::from_secs(300);
 // The hotkey
 
 /// The shortcut held now (None: none) and whether registering it failed.
-static HELD: Mutex<Option<(Option<String>, Option<rf_win::hotkey::HotkeyError>)>> = Mutex::new(None);
+static HELD: Mutex<Option<(Option<String>, Option<rf_mac::hotkey::HotkeyError>)>> = Mutex::new(None);
 
 static NO_HOTKEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -98,7 +98,7 @@ pub fn sync(s: &Settings) {
     if held.as_ref().is_some_and(|(k, e)| *k == want && e.is_none()) {
         return;
     }
-    let r = rf_win::hotkey::set(want.as_deref());
+    let r = rf_mac::hotkey::set(want.as_deref());
     if let Err(e) = &r {
         log::warn!("quick search hotkey {want:?}: {e:?}");
     }
@@ -116,12 +116,12 @@ pub fn release_for_capture() {
     if !hotkey_owner() {
         return;
     }
-    let _ = rf_win::hotkey::set(None);
+    let _ = rf_mac::hotkey::set(None);
     *HELD.lock().unwrap() = Some((None, None));
 }
 
 /// Why the configured hotkey does not work, if it doesn't.
-pub fn problem() -> Option<rf_win::hotkey::HotkeyError> {
+pub fn problem() -> Option<rf_mac::hotkey::HotkeyError> {
     HELD.lock().unwrap().as_ref().and_then(|(_, e)| e.clone())
 }
 
@@ -131,7 +131,7 @@ pub fn init(cx: &mut App) {
         return;
     }
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
-    rf_win::hotkey::set_handler(move || {
+    rf_mac::hotkey::set_handler(move || {
         let _ = tx.unbounded_send(());
     });
     cx.spawn(async move |cx| {
@@ -160,20 +160,20 @@ pub fn init(cx: &mut App) {
 // ---------------------------------------------------------------------------------------------
 // Sources
 
-static APPS: Mutex<Option<(Instant, Arc<Vec<rf_win::apps::App>>)>> = Mutex::new(None);
+static APPS: Mutex<Option<(Instant, Arc<Vec<rf_mac::apps::App>>)>> = Mutex::new(None);
 /// One enumeration at a time (each keystroke's search would start its own).
 static LISTING: Mutex<()> = Mutex::new(());
 
 /// Reads "All apps" from the shell. In the dock process this runs on the one shell thread that pumps messages: a worker thread that
-/// asks the shell becomes an apartment that never pumps, and several of those asking at once hang the shell (see `rf_win::sta::call`).
+/// asks the shell becomes an apartment that never pumps, and several of those asking at once hang the shell (see `rf_mac::sta::call`).
 /// The main app has always asked from its own worker threads and keeps doing so.
 #[cfg(not(target_os = "macos"))]
-fn read_apps() -> anyhow::Result<Vec<rf_win::apps::App>> {
+fn read_apps() -> anyhow::Result<Vec<rf_mac::apps::App>> {
     if crate::background::DOCK_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
         let limit = Duration::from_secs(20);
-        return rf_win::sta::call(limit, rf_win::apps::list).unwrap_or_else(|| anyhow::bail!("the shell did not list the apps in {limit:?}"));
+        return rf_mac::sta::call(limit, rf_mac::apps::list).unwrap_or_else(|| anyhow::bail!("the shell did not list the apps in {limit:?}"));
     }
-    rf_win::apps::list()
+    rf_mac::apps::list()
 }
 
 /// The folders `.app` bundles are installed in on macOS, in the order a copy of the same name
@@ -199,7 +199,7 @@ fn app_folders() -> Vec<PathBuf> {
 /// Office's own folder), one app per bundle: the inside of a bundle is never walked. `out` may
 /// already hold the platform's list; the caller deduplicates.
 #[cfg(target_os = "macos")]
-fn collect_apps(dir: &Path, levels: usize, out: &mut Vec<rf_win::apps::App>) {
+fn collect_apps(dir: &Path, levels: usize, out: &mut Vec<rf_mac::apps::App>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut folders = Vec::new();
     for e in rd.flatten() {
@@ -211,7 +211,7 @@ fn collect_apps(dir: &Path, levels: usize, out: &mut Vec<rf_win::apps::App>) {
         if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("app")) && p.is_dir() {
             let name = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             if !name.trim().is_empty() {
-                out.push(rf_win::apps::App { name, id: p.to_string_lossy().into_owned() });
+                out.push(rf_mac::apps::App { name, id: p.to_string_lossy().into_owned() });
             }
         } else if levels > 1 && e.file_type().is_ok_and(|t| t.is_dir()) {
             folders.push(p);
@@ -224,9 +224,9 @@ fn collect_apps(dir: &Path, levels: usize, out: &mut Vec<rf_win::apps::App>) {
 
 /// One row per app name (a copy in `/Applications` and one in `~/Applications`, or the same
 /// system app reached twice, shows once), sorted by name.
-fn dedupe_apps(apps: Vec<rf_win::apps::App>) -> Vec<rf_win::apps::App> {
+fn dedupe_apps(apps: Vec<rf_mac::apps::App>) -> Vec<rf_mac::apps::App> {
     let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<rf_win::apps::App> = apps.into_iter().filter(|a| !a.name.trim().is_empty() && seen.insert(fold(&a.name))).collect();
+    let mut out: Vec<rf_mac::apps::App> = apps.into_iter().filter(|a| !a.name.trim().is_empty() && seen.insert(fold(&a.name))).collect();
     out.sort_by(|a, b| fold(&a.name).cmp(&fold(&b.name)));
     out
 }
@@ -234,8 +234,8 @@ fn dedupe_apps(apps: Vec<rf_win::apps::App>) -> Vec<rf_win::apps::App> {
 /// macOS: the platform's list of the three usual folders, plus the `.app` bundles vendors keep
 /// one folder down (`/Applications/Adobe…/*.app`); `apps` keeps one row per name.
 #[cfg(target_os = "macos")]
-fn read_apps() -> anyhow::Result<Vec<rf_win::apps::App>> {
-    let mut list = rf_win::apps::list().unwrap_or_default();
+fn read_apps() -> anyhow::Result<Vec<rf_mac::apps::App>> {
+    let mut list = rf_mac::apps::list().unwrap_or_default();
     for dir in app_folders() {
         collect_apps(&dir, 2, &mut list);
     }
@@ -244,7 +244,7 @@ fn read_apps() -> anyhow::Result<Vec<rf_win::apps::App>> {
 
 /// "All apps": cached; a stale list is served while a fresh one is read. Blocks while the very first list is read (a second to
 /// start with): not on the UI thread.
-pub(crate) fn apps() -> Arc<Vec<rf_win::apps::App>> {
+pub(crate) fn apps() -> Arc<Vec<rf_mac::apps::App>> {
     let cached = APPS.lock().unwrap().clone();
     match cached {
         Some((at, list)) => {
@@ -742,7 +742,7 @@ pub enum Target {
     Url { url: String },
     Web { query: String },
     /// A page of Windows' Settings, a setting on one, or a Control Panel task or tool (`settings_rows.rs`): how it is opened, as
-    /// `rf_win::settingscat::Launch` writes it, and its name.
+    /// `rf_mac::settingscat::Launch` writes it, and its name.
     Setting { launch: String, name: String },
 }
 
@@ -791,20 +791,74 @@ pub struct Found {
 }
 
 pub(crate) fn web_url(engine: WebSearch, q: &str) -> String {
-    let enc: String = q
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-            b' ' => "+".to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect();
+    let mut enc = String::with_capacity(q.len() + 16);
+    for b in q.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => enc.push(b as char),
+            b' ' => enc.push('+'),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                enc.push('%');
+                enc.push(HEX[(b >> 4) as usize] as char);
+                enc.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
     match engine {
         WebSearch::Google => format!("https://www.google.com/search?q={enc}"),
         WebSearch::Bing => format!("https://www.bing.com/search?q={enc}"),
         WebSearch::DuckDuckGo => format!("https://duckduckgo.com/?q={enc}"),
         WebSearch::Yandex => format!("https://yandex.com/search/?text={enc}"),
     }
+}
+
+enum WebIntent {
+    DirectUrl(String),
+    Search { engine: WebSearch, query: String },
+}
+
+fn looks_like_domain_url(s: &str) -> bool {
+    if s.contains(char::is_whitespace) || s.starts_with('.') || s.starts_with('/') {
+        return false;
+    }
+    let host = s.split('/').next().unwrap_or(s);
+    if host.contains(':') && !host.starts_with('[') {
+        return host.split_once(':').is_some_and(|(h, p)| h.contains('.') && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    }
+    let Some((_, tld)) = host.rsplit_once('.') else { return false };
+    !tld.is_empty()
+        && tld.len() >= 2
+        && tld.len() <= 12
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+fn parse_web_intent(raw: &str, default_engine: WebSearch) -> WebIntent {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        if !trimmed.contains(char::is_whitespace) {
+            return WebIntent::DirectUrl(trimmed.to_string());
+        }
+    } else if looks_like_domain_url(trimmed) {
+        return WebIntent::DirectUrl(format!("https://{trimmed}"));
+    }
+    for (prefixes, engine) in [
+        (&["g:", "g ", "gg:", "gg ", "google "][..], WebSearch::Google),
+        (&["b:", "b ", "bing "][..], WebSearch::Bing),
+        (&["ddg:", "ddg ", "duck "][..], WebSearch::DuckDuckGo),
+        (&["y:", "y ", "yandex "][..], WebSearch::Yandex),
+    ] {
+        for p in prefixes {
+            if lower.starts_with(p) {
+                let rest = trimmed[p.len()..].trim();
+                if !rest.is_empty() {
+                    return WebIntent::Search { engine, query: rest.to_string() };
+                }
+            }
+        }
+    }
+    WebIntent::Search { engine: default_engine, query: trimmed.to_string() }
 }
 
 pub(crate) fn engine_name(engine: WebSearch) -> &'static str {
@@ -821,19 +875,25 @@ pub(crate) fn file_name(p: &Path) -> String {
 }
 
 /// Searches every source for `query` (blocks: run off the UI thread).
-fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool) -> Found {
+fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, show_recent: bool, is_cancelled: &dyn Fn() -> bool) -> Found {
+    if is_cancelled() {
+        return Found { items: Vec::new(), index_building: false, index_off: false };
+    }
     if fold(query.trim()).is_empty() {
         // nothing typed: what was opened most lately, unless the setting says to show nothing (`quick_search_recent`)
         return Found { items: if show_recent { recent() } else { Vec::new() }, index_building: false, index_off: false };
     }
     let local = search_local(query, engine, with_bookmarks);
-    let files = search_files(query, index_on);
+    if is_cancelled() {
+        return Found { items: Vec::new(), index_building: false, index_off: false };
+    }
+    let files = search_files_with_cancel(query, index_on, is_cancelled);
     Found { items: merge(query, local, files.items), index_building: files.index_building, index_off: files.index_off }
 }
 
 /// Whether the app `id` is among the installed apps. An empty list (not read yet, or the read failed) keeps everything: nothing is
 /// taken away on a guess.
-fn still_installed(id: &str, installed: &[rf_win::apps::App]) -> bool {
+fn still_installed(id: &str, installed: &[rf_mac::apps::App]) -> bool {
     installed.is_empty() || installed.iter().any(|a| a.id.eq_ignore_ascii_case(id))
 }
 
@@ -906,14 +966,23 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
         b.sort_by_key(|i| std::cmp::Reverse(i.score));
         items.extend(b.into_iter().take(MAX_BOOKMARKS));
     }
-    // the web, always last
-    items.push(Item {
-        target: Target::Web { query: query.trim().to_string() },
-        title: query.trim().to_string(),
-        detail: engine_name(engine).to_string(),
-        section: Section::Web,
-        score: 0,
-    });
+    // the web, always last (supports direct URLs and engine bang prefixes like `g:`, `b:`, `ddg:`, `y:`)
+    match parse_web_intent(query, engine) {
+        WebIntent::DirectUrl(url) => items.push(Item {
+            target: Target::Url { url: url.clone() },
+            title: url,
+            detail: t!("Web").to_string(),
+            section: Section::Web,
+            score: 0,
+        }),
+        WebIntent::Search { engine: web_engine, query: web_q } => items.push(Item {
+            target: Target::Web { query: query.trim().to_string() },
+            title: web_q,
+            detail: engine_name(web_engine).to_string(),
+            section: Section::Web,
+            score: 0,
+        }),
+    }
     items
 }
 
@@ -928,37 +997,130 @@ pub(crate) struct FilesFound {
 
 /// Files and folders from the name index, every indexed drive, ranked (blocks: off the UI thread). Needs the index, which only the
 /// main app loads. `query` must not be blank.
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut match_ti) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
-    let q = fold(query.trim());
+    search_files_with_cancel(query, index_on, &|| false)
+}
+
+pub(crate) fn search_files_with_cancel(query: &str, index_on: bool, is_cancelled: &dyn Fn() -> bool) -> FilesFound {
+    let trimmed = query.trim();
+    let q = fold(trimmed);
     let (used, lift) = lifts(query);
+    if !index_on {
+        return FilesFound { items: Vec::new(), index_building: false, index_off: true };
+    }
+    if is_cancelled() {
+        return FilesFound { items: Vec::new(), index_building: false, index_off: false };
+    }
+    let cfg = crate::maceverything::current_config();
+    let excluded = &cfg.excluded_paths;
+    let glob = trimmed.contains(['*', '?']);
+    let matches_history = |name: &str| -> Option<i32> {
+        if glob {
+            glob_matches(trimmed, name).then_some(500)
+        } else {
+            score(name, &q)
+        }
+    };
+
+    // Prefer MacEverything's local HTTP engine when enabled & reachable; fall back to built-in indexer.
+    if let Some(me_hits) = crate::maceverything::search_with_cancel(query, is_cancelled) {
+        let mut seen = std::collections::HashSet::with_capacity(me_hits.len() + 8);
+        let mut f: Vec<Item> = Vec::with_capacity(me_hits.len() + 8);
+        for (idx, hit) in me_hits.into_iter().enumerate() {
+            if idx & 31 == 31 && is_cancelled() {
+                return FilesFound { items: Vec::new(), index_building: false, index_off: false };
+            }
+            let p_str = hit.path.to_string_lossy();
+            if crate::maceverything::is_excluded(&p_str, excluded) || !seen.insert(hit.path.clone()) {
+                continue;
+            }
+            let base = score(&hit.name, &q).unwrap_or(450);
+            let depth = hit.path.components().count() as i32;
+            let dir = hit.is_dir && !rf_core::is_package_name(&hit.name);
+            let target = Target::Path { path: hit.path.clone(), dir };
+            let detail = hit.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+            f.push(Item { score: base - depth * 4 + lift(&target), title: hit.name, detail, section: Section::Files, target });
+        }
+        for (idx, u) in used.values().enumerate() {
+            if idx & 31 == 31 && is_cancelled() {
+                return FilesFound { items: Vec::new(), index_building: false, index_off: false };
+            }
+            if let Target::Path { path, dir: was_dir } = &u.target {
+                let p_str = path.to_string_lossy();
+                if crate::maceverything::is_excluded(&p_str, excluded) || seen.contains(path) {
+                    continue;
+                }
+                let name = file_name(path);
+                if let Some(base) = matches_history(&name) {
+                    seen.insert(path.clone());
+                    let depth = path.components().count() as i32;
+                    let dir = *was_dir && !rf_core::is_package_name(&name);
+                    let target = Target::Path { path: path.clone(), dir };
+                    let detail = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                    f.push(Item { score: base - depth * 4 + lift(&target), title: name, detail, section: Section::Files, target });
+                }
+            }
+        }
+        f.sort_by_key(|i| std::cmp::Reverse(i.score));
+        let limit = cfg.limit as usize;
+        f.truncate(limit.max(MAX_FILES));
+        return FilesFound { items: f, index_building: false, index_off: false };
+    }
     let mut index_building = false;
-    let status = rf_win::indexer::status();
-    // on in Settings but not started yet (it starts a few seconds after Brysk): coming
-    let index_off = !index_on;
+    let status = rf_mac::indexer::status();
+    // on in Settings but not started yet (it starts a few seconds after iFinder): coming
+    let index_off = false;
     if index_on && status.is_empty() {
         index_building = true;
     }
-    // a wildcard query ("*.psd") is the index's glob: its hits all match equally
-    let glob = query.contains(['*', '?']);
-    let mut hits: Vec<(i32, PathBuf)> = Vec::new();
+    let mut hits: Vec<(i32, PathBuf, Option<bool>)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut add = |p: PathBuf, hits: &mut Vec<(i32, PathBuf)>| {
-        if !seen.insert(p.clone()) {
+    let mut add = |p: PathBuf, known_dir: Option<bool>, hits: &mut Vec<(i32, PathBuf, Option<bool>)>| {
+        let p_str = p.to_string_lossy();
+        if crate::maceverything::is_excluded(&p_str, excluded) || !seen.insert(p.clone()) {
             return;
         }
         let s = if glob { Some(500) } else { score(&file_name(&p), &q) };
-        if let Some(s) = s
-            && p.exists()
-        {
+        if let Some(s) = s {
             // a shallower path is likelier what is meant
             let depth = p.components().count() as i32;
-            hits.push((s - depth * 4, p));
+            hits.push((s - depth * 4, p, known_dir));
         }
     };
     for (root, state, _, _) in status {
+        if is_cancelled() {
+            return FilesFound { items: Vec::new(), index_building: false, index_off: false };
+        }
         match state {
-            rf_win::indexer::State::Ready => {}
-            rf_win::indexer::State::Building => {
+            rf_mac::indexer::State::Ready => {}
+            rf_mac::indexer::State::Building => {
                 index_building = true;
                 continue;
             }
@@ -967,38 +1129,40 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         // the best names first, whatever their place in the index (a common fragment matches
         // tens of thousands of files)
         let rank = |name: &str| if glob { Some(500) } else { score(name, &q) };
-        if let Some(found) = rf_win::indexer::search_ranked(query.trim(), &root, false, 60, &rank) {
-            for (_, p) in found {
-                add(p, &mut hits);
+        if let Some(found) = rf_mac::indexer::search_ranked(trimmed, &root, false, 60, &rank) {
+            for (idx, (_, p)) in found.into_iter().enumerate() {
+                if idx & 31 == 31 && is_cancelled() {
+                    return FilesFound { items: Vec::new(), index_building: false, index_off: false };
+                }
+                add(p, None, &mut hits);
             }
         }
     }
-    // what was opened before is always a candidate (the cap above could leave it out); only a
-    // name that matches is looked for on the disk
-    for u in used.values() {
-        if let Target::Path { path, .. } = &u.target
-            && (glob || score(&file_name(path), &q).is_some())
-            && path.exists()
-        {
-            add(path.clone(), &mut hits);
+    for (idx, u) in used.values().enumerate() {
+        if idx & 31 == 31 && is_cancelled() {
+            return FilesFound { items: Vec::new(), index_building: false, index_off: false };
+        }
+        if let Target::Path { path, dir } = &u.target {
+            let p_str = path.to_string_lossy();
+            if crate::maceverything::is_excluded(&p_str, excluded) {
+                continue;
+            }
+            if matches_history(&file_name(path)).is_some() {
+                add(path.clone(), Some(*dir), &mut hits);
+            }
         }
     }
     let mut f: Vec<Item> = hits
         .into_iter()
-        .map(|(s, p)| {
-            let target = Target::Path { path: p.clone(), dir: false };
-            Item { score: s + lift(&target), title: file_name(&p), detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(), section: Section::Files, target }
+        .map(|(s, p, known_dir)| {
+            let name = file_name(&p);
+            let dir = known_dir.unwrap_or(false) && !rf_core::is_package_name(&name);
+            let target = Target::Path { path: p.clone(), dir };
+            Item { score: s + lift(&target), title: name, detail: p.parent().map(|d| d.display().to_string()).unwrap_or_default(), section: Section::Files, target }
         })
         .collect();
     f.sort_by_key(|i| std::cmp::Reverse(i.score));
     f.truncate(MAX_FILES);
-    for i in &mut f {
-        if let Target::Path { path, dir } = &mut i.target {
-            // an .app bundle is searched as a file: Enter launches it instead of opening a folder
-            *dir = std::fs::metadata(&*path).is_ok_and(|m| m.is_dir())
-                && !path.file_name().is_some_and(|n| rf_core::is_package_name(&n.to_string_lossy()));
-        }
-    }
     FilesFound { items: f, index_building, index_off }
 }
 
@@ -1082,7 +1246,7 @@ pub fn toggle(cx: &mut App) {
         }
     };
     // centered on the screen under the pointer, in its upper part (where the eyes are)
-    let work = rf_win::look::win::work_area_at_cursor();
+    let work = rf_mac::look::win::work_area_at_cursor();
     let origin = point(px(work[0] + (work[2] - WIDTH) / 2.), px(work[1] + work[3] * 0.22));
     let max_h = (work[3] * 0.78 - 24.).max(200.);
     let display_id = cx
@@ -1114,11 +1278,11 @@ pub fn toggle(cx: &mut App) {
     if !test { cx.activate(true); }
     match cx.open_window(opts, move |window, cx| {
         let hwnd = crate::look::window::hwnd_of(window);
-        rf_win::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
+        rf_mac::window::set_dark_mode(hwnd, Palette::for_window(window).dark);
         crate::glass::keep_out_of_capture(hwnd);
         // summoned from another app: take the keyboard (the hotkey press allows it)
         if !test {
-            rf_win::window::bring_to_front(hwnd);
+            rf_mac::window::bring_to_front(hwnd);
         }
         cx.new(|cx| QuickSearch::new(images, max_h, glassy, window, cx))
     }) {
@@ -1148,6 +1312,7 @@ pub struct QuickSearch {
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
     _search: Option<Task<()>>,
+    cancel_search: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     _subs: Vec<Subscription>,
 }
 
@@ -1192,6 +1357,7 @@ impl QuickSearch {
             glass,
             _glass_watch: glass_watch,
             _search: None,
+            cancel_search: None,
             _subs: subs,
         };
         this.run_search(cx);
@@ -1199,12 +1365,19 @@ impl QuickSearch {
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.cancel_search.take() {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.cancel_search = Some(cancel.clone());
         self.generation += 1;
         let generation = self.generation;
         let query = self.input.read(cx).value().to_string();
         let s = cx.global::<Settings>();
         let (engine, with_bookmarks, index_on, show_recent) = (s.web_search, s.quick_search_bookmarks, s.name_index, s.quick_search_recent);
-        let work = cx.background_spawn(async move { search(&query, engine, with_bookmarks, index_on, show_recent) });
+        let work = cx.background_spawn(async move {
+            search(&query, engine, with_bookmarks, index_on, show_recent, &|| cancel.load(std::sync::atomic::Ordering::Relaxed))
+        });
         self._search = Some(cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -1235,9 +1408,9 @@ impl QuickSearch {
         let engine = cx.global::<Settings>().web_search;
         match (&item.target, how) {
             (Target::App { id, name }, _) => {
-                let app = rf_win::apps::App { id: id.clone(), name: name.clone() };
+                let app = rf_mac::apps::App { id: id.clone(), name: name.clone() };
                 launch(move || {
-                    if let Err(e) = rf_win::apps::launch(&app) {
+                    if let Err(e) = rf_mac::apps::launch(&app) {
                         log::warn!("quick search: start {}: {e:#}", app.name);
                     }
                 });
@@ -1250,7 +1423,7 @@ impl QuickSearch {
                 });
             }
             (Target::Path { path, .. }, How::Preview) => {
-                rf_win::look::win::allow_any_foreground();
+                rf_mac::look::win::allow_any_foreground();
                 crate::look::ipc::send(crate::look::ipc::Msg::Show(path.clone(), crate::look::ShowOpts::default()), true);
             }
             (Target::Path { path, dir: true }, How::Open) => {
@@ -1264,13 +1437,16 @@ impl QuickSearch {
             (Target::Path { path, dir: false }, How::Open) => {
                 let p = path.clone();
                 launch(move || {
-                    if let Err(e) = rf_win::openrules::open(&p) {
+                    if let Err(e) = rf_mac::openrules::open(&p) {
                         log::warn!("quick search: open {}: {e:#}", p.display());
                     }
                 });
             }
             (Target::Url { url }, _) => open_url(url.clone()),
-            (Target::Web { query }, _) => open_url(web_url(engine, query)),
+            (Target::Web { query }, _) => match parse_web_intent(query, engine) {
+                WebIntent::DirectUrl(url) => open_url(url),
+                WebIntent::Search { engine: web_engine, query: web_q } => open_url(web_url(web_engine, &web_q)),
+            },
             (Target::Setting { launch: what, .. }, _) => {
                 let what = what.clone();
                 launch(move || {
@@ -1300,7 +1476,7 @@ enum How {
 
 fn open_url(url: String) {
     launch(move || {
-        if let Err(e) = rf_win::shell::open(Path::new(&url)) {
+        if let Err(e) = rf_mac::shell::open(Path::new(&url)) {
             log::warn!("quick search: open url: {e:#}");
         }
     });
@@ -1326,7 +1502,7 @@ impl QuickSearch {
     fn icon(&self, item: &Item, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let img = match &item.target {
             Target::App { id, name } => {
-                let parsing = rf_win::apps::App { id: id.clone(), name: name.clone() }.parsing();
+                let parsing = rf_mac::apps::App { id: id.clone(), name: name.clone() }.parsing();
                 self.images.update(cx, |c, cx| c.shell_icon(&parsing, crate::image_cache::ICON_PX, cx))
             }
             Target::Path { path, dir } => {
@@ -1531,8 +1707,8 @@ mod tests {
     // (not `super::*`: gpui's own `test` attribute would come with it)
     use super::{Bookmark, WebSearch, bookmark_files_in, bookmark_roots_in, dedupe_apps, fold, parse_bookmarks, score, score_with, web_url};
 
-    fn app(name: &str) -> rf_win::apps::App {
-        rf_win::apps::App { name: name.into(), id: format!("/Applications/{name}.app") }
+    fn app(name: &str) -> rf_mac::apps::App {
+        rf_mac::apps::App { name: name.into(), id: format!("/Applications/{name}.app") }
     }
 
     #[test]
@@ -1563,9 +1739,16 @@ mod tests {
 
     #[test]
     fn turning_off_recent_items_leaves_an_empty_query_empty() {
-        let found = super::search("   ", WebSearch::Google, true, false, false);
+        let found = super::search("   ", WebSearch::Google, true, false, false, &|| false);
         assert!(found.items.is_empty());
         assert!(!found.index_building && !found.index_off);
+    }
+
+    #[test]
+    fn glob_matches_supports_wildcards_case_insensitively() {
+        assert!(super::glob_matches("*.rs", "main.RS"));
+        assert!(super::glob_matches("foo?bar.*", "fooXbar.txt"));
+        assert!(!super::glob_matches("*.rs", "main.txt"));
     }
 
     #[test]
@@ -1788,7 +1971,7 @@ mod installed_tests {
 
     #[test]
     fn an_app_that_is_gone_is_not_offered_again() {
-        let app = |id: &str| rf_win::apps::App { id: id.into(), name: String::new() };
+        let app = |id: &str| rf_mac::apps::App { id: id.into(), name: String::new() };
         let list = vec![app(r"{6D809377-6AF0-444B-8957-A3773F02200E}\Image-Line\FL Studio 2026\FL64.exe")];
         assert!(!still_installed(r"{6D809377-6AF0-444B-8957-A3773F02200E}\Image-Line\FL Studio 2025\FL64.exe", &list));
         assert!(still_installed(r"{6d809377-6af0-444b-8957-a3773f02200e}\Image-Line\FL Studio 2026\FL64.exe", &list), "letters' case does not matter");

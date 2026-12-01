@@ -20,6 +20,8 @@ pub mod attrs {
     /// Private bit: the package is an application bundle (.app), opened with LaunchServices
     /// instead of browsed.
     pub const APP_BUNDLE: u32 = 0x0200_0000;
+    /// Private bit: a macOS Finder alias file (`kIsAlias` in `com.apple.FinderInfo`).
+    pub const ALIAS: u32 = 0x0400_0000;
 }
 
 /// Directory suffixes macOS presents as packages. The Finder opens them as one item and its
@@ -28,7 +30,7 @@ const PACKAGE_SUFFIXES: &[&str] = &[
     "app", "bundle", "framework", "plugin", "appex", "xpc", "kext", "prefpane", "qlgenerator", "mdimporter", "saver",
     "component", "workflow", "scptd", "rtfd", "textbundle", "photoslibrary", "fcpbundle", "logicx", "band",
     "sparsebundle", "xcarchive", "xcworkspace", "xcodeproj", "playground", "dSYM", "xcframework", "mlpackage",
-    "vst", "vst3", "pages", "numbers", "key", "pkg", "mpkg",
+    "vst", "vst3", "pages", "numbers", "key", "pkg", "mpkg", "epub", "ibooks", "vmwarevm", "pvm",
 ];
 
 /// Whether `name` is a directory macOS presents as a package (.app, .bundle, .framework…).
@@ -116,6 +118,10 @@ impl Entry {
     /// macOS: an application bundle (.app): double-clicking it launches the application.
     pub fn is_app_bundle(&self) -> bool {
         self.is_dir() && self.attrs & attrs::APP_BUNDLE != 0
+    }
+    /// macOS: a Finder alias file (`kIsAlias` in `com.apple.FinderInfo`).
+    pub fn is_alias(&self) -> bool {
+        !self.is_dir() && self.attrs & attrs::ALIAS != 0
     }
     /// Cloud placeholder not present locally (OneDrive "online-only").
     pub fn is_cloud_placeholder(&self) -> bool {

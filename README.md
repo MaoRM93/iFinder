@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/readme/brysk-banner.png" alt="Brysk — a macOS file manager that stays responsive. Built with Rust." width="100%">
+  <img src="docs/readme/ifinder-banner.png" alt="Brysk — a macOS file manager that stays responsive. Built with Rust." width="100%">
 </p>
 
 <p align="center">
@@ -8,11 +8,9 @@
   </a>
 </p>
 
-# Brysk
+# iFinder
 
-Website: [brysk.app](https://brysk.app)
-
-Brysk is a **macOS-only file manager**, written in Rust, with an Explorer-inspired interface
+iFinder is a **macOS-only file manager**, written in Rust, with an Explorer-inspired interface
 and a native macOS core. Based on [rustyfiles](https://github.com/gelenmedya/rustyfiles) by
 Özer Güzel, it has been **extensively reworked and extended for macOS**: a native filesystem
 and file-operation layer, macOS system integration, a rebuilt preview pipeline, and substantial
@@ -125,7 +123,6 @@ Port notes: [`docs/port-macos.md`](docs/port-macos.md). Upstream sync:
 - Name clashes keep both instead of asking replace/skip; nothing is overwritten.
 - Get Info is read-only (no permission or tag editing yet).
 - Finder Services/system-wide default-file-manager registration are not implemented; network locations must be mounted first.
-- Speed test and Folder organizer are Windows-only features and are not part of the macOS build.
 
 ## Credits
 

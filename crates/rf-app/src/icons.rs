@@ -12,6 +12,7 @@ pub enum Category {
     Video,
     Audio,
     Archive,
+    Disc,
     Code,
     Document,
     Spreadsheet,
@@ -39,8 +40,9 @@ pub fn category_for_ext(ext: &str) -> Category {
         "mp4" | "mov" | "mkv" | "avi" | "wmv" | "webm" | "m4v" | "mpg" | "mpeg" | "flv" | "mxf" | "braw"
         | "r3d" | "ts" | "m2ts" | "3gp" | "prproj" | "aep" | "drp" => Video,
         "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" | "aiff" | "aif" | "mid" => Audio,
-        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "cab" | "iso" | "img" | "vhd"
-        | "vhdx" => Archive,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "cab" => Archive,
+        "dmg" | "iso" | "img" | "cdr" | "toast" | "sparseimage" | "sparsebundle" | "udf" | "cue" | "mdf"
+        | "mds" | "nrg" | "vhd" | "vhdx" | "vmdk" | "qcow2" => Disc,
         "rs" | "c" | "h" | "cpp" | "hpp" | "cs" | "js" | "jsx" | "ts_" | "tsx" | "py" | "go" | "java" | "kt"
         | "swift" | "rb" | "php" | "html" | "htm" | "css" | "scss" | "json" | "toml" | "yaml" | "yml"
         | "xml" | "sh" | "ps1" | "bat" | "cmd" | "lua" | "sql" | "vue" | "svelte" | "dart" | "zig" | "jsx_"
@@ -61,7 +63,7 @@ pub fn has_thumbnail(e: &Entry) -> bool {
     }
     matches!(category(e), Category::Image | Category::Video | Category::Pdf)
         || matches!(&*e.ext, "docx" | "pptx" | "xlsx" | "psd" | "blend" | "3mf" | "stl" | "glb")
-        || rf_win::design::is_design_ext(&e.ext)
+        || rf_mac::design::is_design_ext(&e.ext)
 }
 
 pub fn icon_for(cat: Category) -> L {
@@ -72,6 +74,7 @@ pub fn icon_for(cat: Category) -> L {
         Video => L::FileVideoCamera,
         Audio => L::FileMusic,
         Archive => L::FileArchive,
+        Disc => L::Disc3,
         Code => L::FileCode,
         Document => L::FileText,
         Spreadsheet => L::FileSpreadsheet,
@@ -83,6 +86,9 @@ pub fn icon_for(cat: Category) -> L {
 }
 
 pub fn type_label(e: &Entry) -> String {
+    if e.is_alias() {
+        return t!("Kısayol").into();
+    }
     if e.is_app_bundle() {
         return t!("Uygulama").into();
     }

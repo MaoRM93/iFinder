@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "brysk-finder-agent"
+name = "ifinder-finder-agent"
 path = "src/bin/finder_agent.rs"
 
 # The macOS platform layer; rf-win re-exports it on macOS, so `rf-app` keeps saying rf_win::.

@@ -168,7 +168,17 @@ fn entry_of(path: &Path, name: &str) -> Option<Entry> {
     if name.starts_with('.') {
         attrs |= rf_core::entry::attrs::HIDDEN;
     }
+    if !is_dir && !md.file_type().is_symlink() && crate::shell::is_alias_file(path) {
+        attrs |= rf_core::entry::attrs::ALIAS;
+    }
     let mut e = Entry::new(name, if is_dir { EntryKind::Dir } else { EntryKind::File }, md.len(), ms(md.modified().ok()), ms(md.created().ok()), attrs);
+    if is_dir
+        && !e.is_package()
+        && name.rfind('.').is_some_and(|i| i > 0 && i + 1 < name.len())
+        && crate::shell::is_package_dir(path)
+    {
+        e.attrs |= rf_core::entry::attrs::PACKAGE;
+    }
     e.link = md.file_type().is_symlink();
     Some(e)
 }
@@ -227,6 +237,110 @@ pub fn search(q: &SearchQuery, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn 
     }
     stats.hits = hits;
     Ok(stats)
+}
+
+/// Runs a macOS Spotlight query via `mdfind` (supports file content, metadata, and UTI queries).
+pub fn spotlight_search(
+    roots: &[PathBuf],
+    raw_query: &str,
+    max_results: usize,
+    cancelled: &dyn Fn() -> bool,
+    on_batch: &mut dyn FnMut(Vec<SearchHit>),
+) -> anyhow::Result<SearchStats> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("/usr/bin/mdfind");
+    for r in roots {
+        if r.exists() {
+            cmd.arg("-onlyin").arg(r);
+        }
+    }
+    cmd.arg(raw_query).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("mdfind stdout unavailable"))?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut stats = SearchStats::default();
+    let mut batch = Vec::new();
+    let max = max_results.max(1);
+
+    while reader.read_line(&mut line)? > 0 {
+        if cancelled() || stats.hits >= max {
+            let _ = child.kill();
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Some(entry) = entry_of(&p, &name) {
+                batch.push(SearchHit { path: p, entry });
+                stats.hits += 1;
+                stats.entries += 1;
+                if batch.len() >= 128 {
+                    on_batch(std::mem::take(&mut batch));
+                }
+            }
+        }
+        line.clear();
+    }
+    if !batch.is_empty() {
+        on_batch(batch);
+    }
+    let _ = child.wait();
+    Ok(stats)
+}
+
+/// Parses a macOS Finder Smart Folder (`.savedSearch`) plist and executes its Spotlight query.
+pub fn run_saved_search(
+    saved_search: &Path,
+    max_results: usize,
+    cancelled: &dyn Fn() -> bool,
+    on_batch: &mut dyn FnMut(Vec<SearchHit>),
+) -> anyhow::Result<SearchStats> {
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSString};
+
+    let bytes = std::fs::read(saved_search)?;
+    let plist = unsafe {
+        NSPropertyListSerialization::propertyListWithData_options_format_error(
+            &NSData::with_bytes(&bytes),
+            NSPropertyListMutabilityOptions(0),
+            std::ptr::null_mut(),
+        )
+    }
+    .map_err(|e| anyhow::anyhow!("Invalid savedSearch plist: {e}"))?;
+    let dict = plist
+        .downcast::<NSDictionary>()
+        .map_err(|_| anyhow::anyhow!("savedSearch plist is not a dictionary"))?;
+
+    let raw_query = dict
+        .objectForKey(&NSString::from_str("RawQuery"))
+        .and_then(|v| v.downcast::<NSString>().ok())
+        .map(|s| s.to_string())
+        .filter(|q| !q.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("savedSearch has no RawQuery"))?;
+
+    let mut roots = Vec::new();
+    if let Some(criteria) = dict
+        .objectForKey(&NSString::from_str("SearchCriteria"))
+        .and_then(|v| v.downcast::<NSDictionary>().ok())
+    {
+        if let Some(scopes) = criteria
+            .objectForKey(&NSString::from_str("FXScopeArrayOfPaths"))
+            .and_then(|v| v.downcast::<NSArray>().ok())
+        {
+            for i in 0..scopes.count() {
+                if let Ok(s) = scopes.objectAtIndex(i).downcast::<NSString>() {
+                    let text = s.to_string();
+                    if text != "kMDQueryScopeComputer" && text != "kMDQueryScopeNetwork" {
+                        roots.push(PathBuf::from(text));
+                    }
+                }
+            }
+        }
+    }
+    spotlight_search(&roots, &raw_query, max_results, cancelled, on_batch)
 }
 
 #[cfg(test)]

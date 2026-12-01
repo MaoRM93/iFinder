@@ -10,7 +10,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 #[cfg(windows)]
-use gpui_windows::hybrid;
+use crate::gpui_windows::hybrid;
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::select_box::{Choice, select_box};
@@ -81,7 +81,7 @@ fn page_available(page: Page) -> bool {
 
 /// The quiet pill next to an experimental page's name in the page list (the same for every such page).
 fn experimental_pill(p: &Palette) -> Div {
-    div().px(px(6.)).py(px(1.)).rounded_full().border_1().border_color(p.border).text_size(px(10.)).text_color(p.text_secondary).child(t!("Deneysel"))
+    div().px(px(6.)).py(px(1.)).rounded_full().bg(p.hover).text_size(px(10.)).text_color(p.text_secondary).child(t!("Deneysel"))
 }
 
 /// Which page is shown and which expanders are open (kept while the app runs).
@@ -102,6 +102,8 @@ struct Ui {
     reveal: Option<SettingReveal>,
     reveal_gen: u64,
     reveal_pending: bool,
+    exp_anim: std::collections::HashMap<&'static str, u64>,
+    exp_gen: u64,
 }
 impl Global for Ui {}
 
@@ -119,7 +121,7 @@ pub(crate) fn nav_is_strip(pane_w: f32) -> bool {
 
 fn ui(cx: &mut App) -> &mut Ui {
     if !cx.has_global::<Ui>() {
-        cx.set_global(Ui { page: Page::General, open: HashSet::new(), search: None, hg_focus: Vec::new(), pane_w: 0.0, scroll_gen: 0, scroll: ScrollHandle::new(), reveal: None, reveal_gen: 0, reveal_pending: false });
+        cx.set_global(Ui { page: Page::General, open: HashSet::new(), search: None, hg_focus: Vec::new(), pane_w: 0.0, scroll_gen: 0, scroll: ScrollHandle::new(), reveal: None, reveal_gen: 0, reveal_pending: false, exp_anim: std::collections::HashMap::new(), exp_gen: 0 });
     }
     cx.global_mut::<Ui>()
 }
@@ -330,8 +332,6 @@ pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<Sha
         .items_center()
         .rounded(theme::RADIUS_SM)
         .bg(p.hover)
-        .border_1()
-        .border_color(p.border)
         .text_sm()
         .cursor_pointer()
         // Tab reaches the button, Enter / Space presses it
@@ -408,7 +408,7 @@ pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<
 }
 
 pub(crate) fn shell(p: &Palette) -> Div {
-    v_flex().w_full().rounded(theme::RADIUS).bg(p.hover).border_1().border_color(p.border)
+    v_flex().w_full().rounded(theme::RADIUS).bg(p.hover)
 }
 
 /// One setting row.
@@ -432,8 +432,13 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
         .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(px(14.)))
         .on_click(move |_, window, cx| {
             let u = ui(cx);
-            if !u.open.remove(key) {
+            if u.open.remove(key) {
+                u.exp_anim.remove(key);
+            } else {
                 u.open.insert(key);
+                u.exp_gen = u.exp_gen.wrapping_add(1);
+                let g = u.exp_gen;
+                u.exp_anim.insert(key, g);
             }
             window.refresh();
         });
@@ -449,7 +454,27 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
     } else {
         None
     };
-    shell(p).child(body).when_some(kids.filter(|_| open), |d, kids| d.child(div().h(px(1.)).bg(p.divider)).child(v_flex().py_1().children(kids))).into_any_element()
+    let anim_gen = if open && crate::settings::animations() {
+        ui(cx).exp_anim.get(key).copied()
+    } else {
+        None
+    };
+    shell(p)
+        .child(body)
+        .when_some(kids.filter(|_| open), |d, kids| {
+            let content = v_flex().py_1().children(kids);
+            match anim_gen {
+                Some(g) => d.child(
+                    content.with_animation(
+                        ("exp-open", g as usize),
+                        Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t).mt(px(-6. * (1. - t))),
+                    ),
+                ),
+                None => d.child(content),
+            }
+        })
+        .into_any_element()
 }
 
 /// A child row inside an expander (no icon, indented like Files).
@@ -499,6 +524,10 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 
 /// `lens_owner`: this page owns the window's settings lens (see `FolderView::lens_owner`); only then is the selected entry glass.
 pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool) -> AnyElement {
+    // Settings controls keep focus/selection accents without neutral outline boxes.
+    let mut settings_palette = p.clone();
+    settings_palette.border = transparent_black();
+    let p = &settings_palette;
     use gpui_kit::component::input::{Input, InputState};
     let page = ui(cx).page;
     let s = cx.global::<Settings>().clone();
@@ -528,8 +557,6 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool) 
                 .items_center()
                 .rounded(theme::RADIUS_SM)
                 .bg(p.hover)
-                .border_1()
-                .border_color(p.border)
                 .child(Icon::new(L::Search).size(px(14.)).flex_shrink_0().text_color(p.text_secondary))
                 .child(Input::new(&search).appearance(false).cleanable(true)),
         );
@@ -538,6 +565,23 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool) 
     // reports the row's place on every paint instead. The page is only built for the active tab; the workspace names the one pane that
     // owns the lens and takes the lens out when no pane does.
     let lens = lens_owner && crate::glass::shown(crate::look::window::hwnd_of(window));
+    thread_local! {
+        static NAV_PILL: std::cell::Cell<(Option<usize>, f32, u64)> = const { std::cell::Cell::new((None, 0.0, 0)) };
+    }
+    let active_ix = PAGES.iter().copied().filter(|(pg, _, _)| page_available(*pg)).position(|(pg, _, _)| pg == page);
+    let (pill_delta, pill_serial) = NAV_PILL.with(|cell| {
+        let (last, mut delta, mut serial) = cell.get();
+        if last != active_ix {
+            delta = match (last, active_ix) {
+                (Some(old), Some(new)) if (old as isize - new as isize).abs() <= 20 => (old as f32 - new as f32) * 38.0,
+                _ => 0.0,
+            };
+            serial = serial.wrapping_add(1);
+            cell.set((active_ix, delta, serial));
+        }
+        (delta, serial)
+    });
+    let anim_on = crate::settings::animations();
     for (i, (pg, icon, label)) in PAGES.iter().copied().filter(|(pg, _, _)| page_available(*pg)).enumerate() {
         let on = pg == page;
         nav = nav.child(
@@ -554,7 +598,14 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool) 
                 .relative()
                 .rounded(theme::RADIUS_SM)
                 .text_sm()
-                .when(on && !lens, |d| d.bg(p.selection).child(theme::selection_pill(p)))
+                .when(on && !lens, |d| {
+                    let pill = if anim_on {
+                        theme::selection_pill_fluent(p, ("set-pill", pill_serial), pill_delta)
+                    } else {
+                        theme::selection_pill(p).into_any_element()
+                    };
+                    d.bg(p.selection).child(pill)
+                })
                 .when(on && lens && crate::glass::lens_phase(crate::look::window::hwnd_of(window), crate::glass::SLOT_SETTINGS) != crate::glass::LensPhase::Rest, |d| {
                     d.child(crate::glass::lens_stand_in(p.dark, 36.))
                 })
@@ -684,8 +735,8 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
     let waiting = crate::keymap_editor::capturing(cx).as_deref() == Some(capture);
     let shown: SharedString = if waiting { t!("Tuşlara basın…").into() } else { crate::keymap_editor::pretty_hotkey(&s.quick_search_keys).into() };
     let keys_desc = match crate::quick_search::problem() {
-        Some(rf_win::hotkey::HotkeyError::Taken) if s.quick_search => t!("Bu kısayolu başka bir uygulama kullanıyor (ChatGPT, Gemini, PowerToys…): başka bir kısayol seçin"),
-        Some(rf_win::hotkey::HotkeyError::Invalid) if s.quick_search => {
+        Some(rf_mac::hotkey::HotkeyError::Taken) if s.quick_search => t!("Bu kısayolu başka bir uygulama kullanıyor (ChatGPT, Gemini, PowerToys…): başka bir kısayol seçin"),
+        Some(rf_mac::hotkey::HotkeyError::Invalid) if s.quick_search => {
             if cfg!(target_os = "macos") {
                 t!("Bu kısayol kullanılamıyor: Ctrl, Alt, Shift ya da Cmd ile bir tuş seçin")
             } else {
@@ -754,6 +805,148 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
             Some(t!("Kapalıyken HyperSearch bir şey yazılana kadar boş açılır")),
             sw("qs-recent", p, s.quick_search_recent, |s, v| s.quick_search_recent = v),
         ),
+        section(p, "MacEverything 设置"),
+        card(
+            p,
+            L::Search,
+            "启用 MacEverything 本地搜索引擎",
+            Some("优先通过 MacEverything (127.0.0.1:19860) 执行本地文件检索；未运行时自动回退到内置索引"),
+            sw("me-enabled", p, s.mac_everything_enabled, |s, v| s.mac_everything_enabled = v),
+        ),
+        card(
+            p,
+            L::Zap,
+            "Trigram 三元组索引加速",
+            Some("启用 MacEverything 三元组倒排索引以加速子串与多词查询"),
+            sw("me-trigram", p, s.mac_everything_trigram, |s, v| s.mac_everything_trigram = v),
+        ),
+        card(
+            p,
+            L::ListFilter,
+            "最大返回结果数",
+            None,
+            dropdown(
+                "me-limit",
+                p,
+                s.mac_everything_limit,
+                vec![(30, "30".into()), (60, "60".into()), (100, "100".into()), (200, "200".into())],
+                |s, v| s.mac_everything_limit = v,
+            ),
+        ),
+        {
+            let pp = *p;
+            let (case_s, regex_s, ww_s, wfn_s) = (
+                s.mac_everything_case_sensitive,
+                s.mac_everything_regex,
+                s.mac_everything_whole_word,
+                s.mac_everything_match_filename,
+            );
+            expander(
+                "me-options",
+                p,
+                L::SlidersHorizontal,
+                "默认搜索匹配选项",
+                Some("为 MacEverything 查询自动附加匹配前缀（case: / regex: / ww: / wfn:）"),
+                None,
+                move || {
+                    vec![
+                        sub(&pp, "区分大小写 (case:)", None, switch("me-case", &pp, case_s, move |_, cx| {
+                            settings::update(cx, |s| s.mac_everything_case_sensitive = !case_s)
+                        })),
+                        sub(&pp, "正则表达式 (regex:)", None, switch("me-regex", &pp, regex_s, move |_, cx| {
+                            settings::update(cx, |s| {
+                                s.mac_everything_regex = !regex_s;
+                                if s.mac_everything_regex {
+                                    s.mac_everything_whole_word = false;
+                                    s.mac_everything_match_filename = false;
+                                }
+                            })
+                        })),
+                        sub(&pp, "全词匹配 (ww:)", None, switch("me-ww", &pp, ww_s, move |_, cx| {
+                            settings::update(cx, |s| {
+                                s.mac_everything_whole_word = !ww_s;
+                                if s.mac_everything_whole_word {
+                                    s.mac_everything_regex = false;
+                                    s.mac_everything_match_filename = false;
+                                }
+                            })
+                        })),
+                        sub(&pp, "仅匹配文件名 (wfn:)", None, switch("me-wfn", &pp, wfn_s, move |_, cx| {
+                            settings::update(cx, |s| {
+                                s.mac_everything_match_filename = !wfn_s;
+                                if s.mac_everything_match_filename {
+                                    s.mac_everything_regex = false;
+                                    s.mac_everything_whole_word = false;
+                                }
+                            })
+                        })),
+                    ]
+                },
+                cx,
+            )
+        },
+        {
+            let pp = *p;
+            let excluded = s.mac_everything_excluded.clone();
+            const PRESETS: [(&str, &str); 10] = [
+                ("/System", "系统核心"),
+                ("/Library", "系统资源库"),
+                ("/usr", "Unix 工具"),
+                ("/bin", "系统命令"),
+                ("/sbin", "系统管理命令"),
+                ("/private/etc", "系统配置"),
+                ("/private/var", "系统运行数据"),
+                ("/private/tmp", "临时文件"),
+                ("/opt", "可选软件包"),
+                ("/cores", "核心转储"),
+            ];
+            expander(
+                "me-scope",
+                p,
+                L::FolderMinus,
+                "不检索的目录",
+                Some("勾选后，这些目录不会出现在 MacEverything 本地搜索结果中"),
+                None,
+                move || {
+                    PRESETS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (dir, title))| {
+                            let on = excluded.iter().any(|x| x == dir);
+                            let d = (*dir).to_string();
+                            sub(
+                                &pp,
+                                &format!("{title} ({dir})"),
+                                None,
+                                switch(("me-excl", i), &pp, on, move |_, cx| {
+                                    let d = d.clone();
+                                    settings::update(cx, move |s| {
+                                        if on {
+                                            s.mac_everything_excluded.retain(|x| x != &d);
+                                        } else if !s.mac_everything_excluded.contains(&d) {
+                                            s.mac_everything_excluded.push(d);
+                                        }
+                                    });
+                                }),
+                            )
+                        })
+                        .collect()
+                },
+                cx,
+            )
+        },
+        card(
+            p,
+            L::RefreshCw,
+            "重建 MacEverything 索引",
+            Some("向本地 MacEverything 服务发送重建全盘索引请求"),
+            button("me-rebuild", p, "重建索引", |_, cx| {
+                cx.background_spawn(async {
+                    let _ = crate::maceverything::rebuild_index();
+                })
+                .detach();
+            }),
+        ),
     ]
 }
 
@@ -778,19 +971,19 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::CalendarClock,
             t!("Tarih biçimi"),
-            Some(if cfg!(target_os = "macos") {
-                t!("Uygulama: yakın zamanlar \"5 dakika önce\", eskileri sistemin biçiminde; Sistem: her zaman sistemin tarih ve saat biçimi; Evrensel: 2026-11-05 13:45")
-            } else {
-                t!("Uygulama: yakın zamanlar \"5 dakika önce\", eskileri Windows'un biçiminde; Sistem: her zaman Windows'un tarih ve saat biçimi; Evrensel: 2026-11-05 13:45")
-            }),
+            None,
             dropdown(
                 "datefmt",
                 p,
-                s.date_format,
+                match s.date_format {
+                    DatePref::Chinese => DatePref::Chinese,
+                    DatePref::English => DatePref::English,
+                    _ if crate::i18n::active().code().starts_with("zh") => DatePref::Chinese,
+                    _ => DatePref::English,
+                },
                 vec![
-                    (DatePref::Application, t!("Uygulama").into()),
-                    (DatePref::System, t!("Sistem").into()),
-                    (DatePref::Universal, t!("Evrensel").into()),
+                    (DatePref::Chinese, "yyyy年mm月dd日 hh:mm".into()),
+                    (DatePref::English, "dd/mm, yyyy hh:mm".into()),
                 ],
                 |s, v| s.date_format = v,
             ),
@@ -922,10 +1115,32 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
 #[cfg(target_os = "macos")]
 fn macos_cards(p: &Palette, s: &Settings) -> Vec<AnyElement> {
     use crate::i18n::tx;
-    use rf_win::finder_replace::{self, Status};
+    use rf_mac::finder_replace::{self, Status};
     let enabled = s.finder_dock_redirect;
+    let fda_granted = rf_mac::has_full_disk_access();
+    let fda_desc = if fda_granted {
+        tx("已授予", "Granted")
+    } else {
+        tx("未授予", "Not granted")
+    };
     let mut cards = vec![
         section(p, "macOS"),
+        card(
+            p,
+            L::ShieldCheck,
+            tx("Tam Disk Erişimi", "Full Disk Access"),
+            Some(fda_desc),
+            button(
+                "full-disk-access",
+                p,
+                if fda_granted {
+                    tx("Tam Disk Erişimi ayarları", "Full Disk Access settings")
+                } else {
+                    tx("Tam Disk Erişimi ver", "Grant Full Disk Access")
+                },
+                |_, _| rf_mac::open_full_disk_access_settings(),
+            ),
+        ),
         if cfg!(debug_assertions) {
             card(p, L::FolderOpen, tx("Finder Dock tümleştirmesi", "Finder Dock integration"),
                 Some(tx("Finder Dock tümleştirmesi, kararlı Brysk uygulaması tarafından yönetilir.", "Finder Dock integration is handled by the release app.")),
@@ -996,11 +1211,11 @@ pub(crate) fn drive_letter(path: &std::path::Path) -> Option<char> {
 /// Hides a drive from the lists of places, or shows it again: the setting's letters, each once, in order.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn set_drive_hidden(s: &mut Settings, letter: char, hide: bool) {
-    let mut mask = rf_win::drives::mask_of_letters(&s.hidden_drives);
-    if let Some(bit) = rf_win::drives::letter_bit(letter) {
+    let mut mask = rf_mac::drives::mask_of_letters(&s.hidden_drives);
+    if let Some(bit) = rf_mac::drives::letter_bit(letter) {
         if hide { mask |= bit } else { mask &= !bit }
     }
-    s.hidden_drives = rf_win::drives::letters_of_mask(mask).into_iter().map(String::from).collect();
+    s.hidden_drives = rf_mac::drives::letters_of_mask(mask).into_iter().map(String::from).collect();
 }
 
 /// Which drives are listed: a button per drive letter that is there now (and per letter the setting names, there or not), pressed
@@ -1008,12 +1223,12 @@ pub(crate) fn set_drive_hidden(s: &mut Settings, letter: char, hide: bool) {
 /// follow, so the card would be an empty row of switches that change nothing.
 #[cfg(windows)]
 fn hidden_drives_card(p: &Palette, s: &Settings) -> AnyElement {
-    let hidden = rf_win::drives::mask_of_letters(&s.hidden_drives);
-    let by_explorer = rf_win::drives::policy_hidden();
-    let present = rf_win::drives::drive_mask();
+    let hidden = rf_mac::drives::mask_of_letters(&s.hidden_drives);
+    let by_explorer = rf_mac::drives::policy_hidden();
+    let present = rf_mac::drives::drive_mask();
     let mut row = h_flex().flex_wrap().gap_2().items_center().justify_end();
-    for (i, letter) in rf_win::drives::letters_of_mask(present | hidden).into_iter().enumerate() {
-        let bit = rf_win::drives::letter_bit(letter).unwrap_or(0);
+    for (i, letter) in rf_mac::drives::letters_of_mask(present | hidden).into_iter().enumerate() {
+        let bit = rf_mac::drives::letter_bit(letter).unwrap_or(0);
         let (off, forced) = (hidden & bit != 0, by_explorer & bit != 0);
         row = row.child(
             h_flex()
@@ -1049,12 +1264,12 @@ pub(crate) const ACCENT_CHOICES: [u32; 9] = [0x0078D4, 0x8764B8, 0xE3008C, 0xE81
 
 /// What the accent setting holds after the user wrote a colour of their own: the colour as it is kept, or what to tell them.
 pub(crate) fn accent_answer(text: &str) -> Result<String, String> {
-    rf_win::accent::parse_hex(text).map(rf_win::accent::to_hex).ok_or_else(|| t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string())
+    rf_mac::accent::parse_hex(text).map(rf_mac::accent::to_hex).ok_or_else(|| t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string())
 }
 
 /// The accent colour: Windows' own, one of a few, or any colour written as #RRGGBB.
 fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
-    let current = rf_win::accent::parse_hex(&s.accent_color);
+    let current = rf_mac::accent::parse_hex(&s.accent_color);
     let chip = |id: &'static str, label: &'static str, on: bool, p: &Palette| {
         div()
             .id(id)
@@ -1084,7 +1299,7 @@ fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
                 .border_2()
                 .border_color(if on { p.text } else { gpui_kit::transparent_black() })
                 .cursor_pointer()
-                .on_click(move |_, _, cx| settings::update(cx, move |s| s.accent_color = rf_win::accent::to_hex(c))),
+                .on_click(move |_, _, cx| settings::update(cx, move |s| s.accent_color = rf_mac::accent::to_hex(c))),
         );
     }
     let custom = current.is_some_and(|c| !ACCENT_CHOICES.contains(&c));
@@ -1120,45 +1335,35 @@ fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
 }
 
 fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
-    // On a Windows without materials (before Windows 11 22H2, issue 24) the windows are "Solid" whatever was chosen, and that is the
-    // one choice shown: a list of four materials that all look the same would be a lie.
     let choices = if crate::settings::materials_available() {
         vec![
-            (BackdropPref::Mica, "Mica".into()),
-            (BackdropPref::MicaAlt, "Mica Alt".into()),
             (BackdropPref::Acrylic, t!("Akrilik").into()),
             (BackdropPref::Solid, t!("Düz").into()),
-            // a product name: only the "(experimental)" is translated
-            (BackdropPref::Glass, t!("HyperGlass (deneysel)").into()),
         ]
     } else {
         vec![(BackdropPref::Solid, t!("Düz").into())]
     };
-    let control = dropdown("backdrop", p, s.backdrop_in_use(), choices, |s, v| s.backdrop = v);
-    let mut notes: Vec<String> = Vec::new();
-    if s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced() {
-        notes.push(t!("Pencerenin arkasındaki görüntüyü gerçek cam gibi büker ve buzlar. Ekranı canlı izleyip her değişiklikte yeniden çizdiği için Mica'dan daha fazla ekran kartı ve pil kullanır.").to_string());
-        // Only where the windows really are hidden from screenshots: with a capture session (Windows 11 24H2 and the border-free capture
-        // permission) they are not, and the line would be untrue. Before the engine has chosen (no window has glass yet) the mode is
-        // Off and the line is left out; the page is drawn again once the glass is on the window.
-        if rf_win::glass::capture_mode() == rf_win::glass::CaptureMode::Affinity {
-            notes.push(t!("Bu Windows sürümünde ya da ekran görüntüsü kenarlığı izni kapalıyken Brysk pencereleri ekran görüntülerinde, kayıtlarda ve ekran paylaşımında görünmez.").to_string());
-        }
-        if let Some(why) = crate::glass::failure() {
-            notes.push(t!("Cam başlatılamadı: {reason}. Mica kullanılıyor.").replace("{reason}", &why));
-        }
-    }
-    shell(p)
-        // (the line about Mica is left out where Windows has no Mica to choose)
-        .child(card_body(
-            p,
-            L::Layers,
-            t!("Arka plan malzemesi").into(),
-            crate::settings::materials_available().then(|| t!("Mica masaüstü renginden ton alır; Mica Alt daha renklidir.").into()),
-            Some(control),
-        ))
-        .children(notes.into_iter().map(|n| div().pl(px(56.)).pr_4().pb_3().text_xs().text_color(p.text_secondary).child(n)))
-        .into_any_element()
+    let current = match s.backdrop_in_use() {
+        BackdropPref::Solid => BackdropPref::Solid,
+        _ => BackdropPref::Acrylic,
+    };
+    let control = dropdown("backdrop", p, current, choices, |s, v| s.backdrop = v);
+    card(p, L::Layers, t!("Arka plan malzemesi"), None, control)
+}
+
+fn blur_strength_card(p: &Palette, s: &Settings) -> AnyElement {
+    let strength = s.blur_strength.min(100);
+    let ctrl = h_flex()
+        .gap_2()
+        .items_center()
+        .child(button("blur-dec", p, "−", move |_, cx| {
+            settings::update(cx, |s| s.blur_strength = s.blur_strength.saturating_sub(10));
+        }))
+        .child(div().w(px(44.)).text_center().text_sm().child(format!("{strength}%")))
+        .child(button("blur-inc", p, "+", move |_, cx| {
+            settings::update(cx, |s| s.blur_strength = (s.blur_strength.saturating_add(10)).min(100));
+        }));
+    card(p, L::SlidersHorizontal, crate::i18n::tx("Bulanıklık yoğunluğu", "Blur strength"), None, ctrl.into_any_element())
 }
 
 // ---------------------------------------------------------------- HyperGlass settings
@@ -1376,8 +1581,6 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
                     .size(px(THUMB))
                     .rounded_full()
                     .bg(p.card_bg)
-                    .border_1()
-                    .border_color(p.border)
                     .child(div().m(px(4.)).size(px(8.)).rounded_full().bg(p.accent)),
             ),
         )
@@ -1494,7 +1697,6 @@ fn hyperglass_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
     ));
     shell(p)
         .child(card_body(p, L::Sparkles, t!("HyperGlass ayarları").into(), Some(t!("Cam görünümünü ayarlayın. Değişiklikler açık tüm pencerelerde hemen görünür.").into()), Some(reset)))
-        .child(div().h(px(1.)).bg(p.divider))
         .child(v_flex().py_1().children(rows))
         .into_any_element()
 }
@@ -1546,20 +1748,15 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             sw("scrollbar", p, s.show_scrollbar, |s, v| s.show_scrollbar = v),
         ),
     ];
-    // (the material card is Windows 11's Mica/Acrylic; macOS windows are solid)
-    if cfg!(windows) {
-        v.insert(1, backdrop_card(p, s));
-    }
-    // HyperGlass is the Windows capture engine (`rf-win::glass`); the macOS layer has no lens to tune, so the card
-    // would be five sliders that change nothing.
-    if cfg!(windows) && (s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced()) {
-        v.insert(2, hyperglass_card(p, s, cx));
+    v.insert(1, backdrop_card(p, s));
+    if s.backdrop_in_use() != BackdropPref::Solid && crate::settings::materials_available() {
+        v.insert(2, blur_strength_card(p, s));
     }
     // tint swatches
     let tint = s.tint;
     let pp = *p;
     let swatch_now: AnyElement = match tint {
-        Some(c) => div().size(px(20.)).rounded(px(4.)).bg(rgb(c)).border_1().border_color(p.border).into_any_element(),
+        Some(c) => div().size(px(20.)).rounded(px(4.)).bg(rgb(c)).into_any_element(),
         None => div().text_sm().text_color(p.text_secondary).child(t!("Varsayılan")).into_any_element(),
     };
     v.push(expander(
@@ -1586,8 +1783,6 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                             .w_full()
                             .h(px(44.))
                             .rounded(theme::RADIUS_SM)
-                            .border_1()
-                            .border_color(pp.border)
                             .when_some(color, |d, c| d.bg(hsla_alpha(c, 0.55)))
                             .when(color.is_none(), |d| d.bg(pp.content_bg)),
                     )
@@ -1796,7 +1991,6 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             let sections: &[(&str, &str, &str)] = &[
                 ("quick", "hm-quick", "Hızlı Erişim"),
                 ("drives", "hm-drives", "Birimler"),
-                ("tags", "hm-tags", "Etiketler"),
                 ("recent", "hm-recent", "Son kullanılanlar"),
             ];
             #[cfg(not(target_os = "macos"))]
@@ -1830,42 +2024,47 @@ fn hsla_alpha(c: u32, a: f32) -> Hsla {
 /// Installed UI-friendly fonts (curated, only those present). The Windows list is the Fluent set; the macOS one is the system
 /// faces and the same widespread app fonts, so the menu is not a row of Windows-only names that are never installed.
 fn font_choices(cx: &App) -> Vec<String> {
-    let all: HashSet<String> = cx.text_system().all_font_names().into_iter().collect();
-    #[cfg(not(target_os = "macos"))]
-    const CURATED: [&str; 14] = [
-        "Segoe UI Variable Text",
-        "Segoe UI",
-        "Inter",
-        "Aptos",
-        "Calibri",
-        "Arial",
-        "Verdana",
-        "Tahoma",
-        "Roboto",
-        "Open Sans",
-        "Noto Sans",
-        "Source Sans 3",
-        "Cascadia Code",
-        "Consolas",
-    ];
-    #[cfg(target_os = "macos")]
-    const CURATED: [&str; 14] = [
-        "Helvetica Neue",
-        "Helvetica",
-        "SF Pro Text",
-        "SF Pro Display",
-        "Inter",
-        "Aptos",
-        "Arial",
-        "Roboto",
-        "Open Sans",
-        "Noto Sans",
-        "Source Sans 3",
-        "SF Mono",
-        "Menlo",
-        "Monaco",
-    ];
-    CURATED.iter().filter(|f| all.contains(**f)).map(|f| f.to_string()).collect()
+    static FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let all: HashSet<String> = cx.text_system().all_font_names().into_iter().collect();
+            #[cfg(not(target_os = "macos"))]
+            const CURATED: [&str; 14] = [
+                "Segoe UI Variable Text",
+                "Segoe UI",
+                "Inter",
+                "Aptos",
+                "Calibri",
+                "Arial",
+                "Verdana",
+                "Tahoma",
+                "Roboto",
+                "Open Sans",
+                "Noto Sans",
+                "Source Sans 3",
+                "Cascadia Code",
+                "Consolas",
+            ];
+            #[cfg(target_os = "macos")]
+            const CURATED: [&str; 14] = [
+                "Helvetica Neue",
+                "Helvetica",
+                "SF Pro Text",
+                "SF Pro Display",
+                "Inter",
+                "Aptos",
+                "Arial",
+                "Roboto",
+                "Open Sans",
+                "Noto Sans",
+                "Source Sans 3",
+                "SF Mono",
+                "Menlo",
+                "Monaco",
+            ];
+            CURATED.iter().filter(|f| all.contains(**f)).map(|f| f.to_string()).collect()
+        })
+        .clone()
 }
 
 fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
@@ -2323,8 +2522,7 @@ fn actions(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                                 .px_2()
                                 .py_0p5()
                                 .rounded(px(4.))
-                                .border_1()
-                                .border_color(p.border)
+                                .bg(p.hover)
                                 .text_xs()
                                 .text_color(if clash.is_some() && !waiting {
                                     p.danger
@@ -2368,7 +2566,6 @@ fn actions(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 Some(t!("Değiştirmek için bir komuta tıklayıp yeni tuşlara basın (Esc: vazgeç). ↺ varsayılana döndürür.").into()),
                 None,
             ))
-            .child(div().h(px(1.)).bg(p.divider))
             .child(grid)
             .into_any_element(),
     ]
@@ -2437,7 +2634,6 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 Some(t!("Renkli etiketlerle dosyaları klasörlerden bağımsız gruplayın. Renge tıklayarak değiştirin.").into()),
                 Some(button("tag-new", p, t!("Yeni etiket"), |window, cx| tag_name_dialog(None, window, cx))),
             ))
-            .child(div().h(px(1.)).bg(p.divider))
             .child(list)
             .into_any_element(),
     ]
@@ -2483,15 +2679,15 @@ fn tag_name_dialog(existing: Option<(u32, String)>, window: &mut Window, cx: &mu
 }
 
 fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
-    // The editors that are installed (`rf_win::editors`): each is a button that chooses it, and "automatic" is the first of them.
+    // The editors that are installed (`rf_mac::editors`): each is a button that chooses it, and "automatic" is the first of them.
     // Looking for them asks the disk (the registry on Windows, /Applications here), so it runs on another thread and the page is
     // drawn again when the list is another one; while the page is open it is repeated now and then (an editor installed meanwhile
     // shows up). "Automatic" uses the first one, or `code` on the PATH when none is installed.
     static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let (editors, fresh) = rf_win::editors::peek();
+    let (editors, fresh) = rf_mac::editors::peek();
     if !fresh && !LOOKING.swap(true, std::sync::atomic::Ordering::Relaxed) {
         cx.spawn(async move |cx| {
-            let changed = cx.background_executor().spawn(async { rf_win::editors::refresh() }).await;
+            let changed = cx.background_executor().spawn(async { rf_mac::editors::refresh() }).await;
             LOOKING.store(false, std::sync::atomic::Ordering::Relaxed);
             if changed {
                 let _ = cx.update(|cx| cx.refresh_windows());
@@ -2506,7 +2702,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             None => t!("VS Code (otomatik)").to_string(),
         }
     } else {
-        match rf_win::editors::name_of(&editors, std::path::Path::new(&s.ide_path)) {
+        match rf_mac::editors::name_of(&editors, std::path::Path::new(&s.ide_path)) {
             // (one of the installed editors: its name says it; its path beside it broke over three lines)
             Some(name) => name.to_string(),
             None => s.ide_path.clone(),
@@ -2610,7 +2806,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             move |_, cx| {
                 look_update(cx, |s| s.look_system_wide = !on);
                 if let Some(exe) = crate::look::ipc::exe() {
-                    if let Err(e) = rf_win::dialogs::set_start_with_windows_as("DirectLook", &exe, &["--background"], !on) {
+                    if let Err(e) = rf_mac::dialogs::set_start_with_windows_as("DirectLook", &exe, &["--background"], !on) {
                         log::warn!("DirectLook start with Windows: {e}");
                     }
                 }
@@ -2801,7 +2997,7 @@ mod ext_tests {
 
 fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
     #[cfg(windows)]
-    let start_on = rf_win::dialogs::starts_with_windows();
+    let start_on = rf_mac::dialogs::starts_with_windows();
     // (the hybrid renderer and its counters are the Windows fork of GPUI; macOS always draws on Metal)
     #[cfg(windows)]
     let live = {
@@ -2827,7 +3023,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
     let dialogs_on = crate::FILE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed);
     // (only looks: the copy is made when the switch is turned on)
     #[cfg(windows)]
-    let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_win::dialog_reg::DLL_NAME).exists());
+    let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_mac::dialog_reg::DLL_NAME).exists());
     // while Brysk is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page)
     #[cfg(windows)]
@@ -2838,8 +3034,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             t!("Arşivleri Brysk ile aç"),
             Some(t!("Zip, 7z, rar, tar için varsayılan uygulama Windows'ta seçilir. Açılan sayfada Brysk'ı varsayılan yapın.")),
             button("dfm-arch", p, t!("Varsayılan uygulamalar"), |_, _| {
-                let page = format!("ms-settings:defaultapps?registeredAppUser={}", rf_win::default_fm::APP_NAME);
-                if let Err(e) = rf_win::shell::open(std::path::Path::new(&page)) {
+                let page = format!("ms-settings:defaultapps?registeredAppUser={}", rf_mac::default_fm::APP_NAME);
+                if let Err(e) = rf_mac::shell::open(std::path::Path::new(&page)) {
                     log::warn!("default apps page: {e:#}");
                 }
             }),
@@ -2855,7 +3051,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
                     #[cfg(windows)]
                     let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
                     #[cfg(not(windows))]
-                    if let Err(e) = rf_win::shell::open(&path) {
+                    if let Err(e) = rf_mac::shell::open(&path) {
                         log::warn!("open settings.toml: {e:#}");
                     }
                 });
@@ -2869,7 +3065,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             None,
             switch("start-win", p, start_on, move |window, _| {
                 if let Ok(exe) = std::env::current_exe() {
-                    if let Err(e) = rf_win::dialogs::set_start_with_windows(&exe, !start_on) {
+                    if let Err(e) = rf_mac::dialogs::set_start_with_windows(&exe, !start_on) {
                         log::warn!("start with Windows: {e}");
                     }
                 }
@@ -2887,7 +3083,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             }),
             sw("background", p, s.run_in_background, |s, v| s.run_in_background = v),
         ),
-        // (notification delivery is `rf_win::tray::notify`: a no-op on macOS until UNUserNotificationCenter is wired, so the switch would
+        // (notification delivery is `rf_mac::tray::notify`: a no-op on macOS until UNUserNotificationCenter is wired, so the switch would
         // promise a notification that never comes)
         #[cfg(windows)]
         card(
@@ -2992,12 +3188,12 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             switch("dfm", p, dfm_on, move |window, _| {
                 let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
                 std::thread::spawn(move || {
-                    let classes = rf_win::default_fm::CLASSES;
-                    let r = if dfm_on { rf_win::default_fm::disable(classes) } else { rf_win::default_fm::enable(&exe, classes) };
+                    let classes = rf_mac::default_fm::CLASSES;
+                    let r = if dfm_on { rf_mac::default_fm::disable(classes) } else { rf_mac::default_fm::enable(&exe, classes) };
                     if let Err(e) = r {
                         log::warn!("default file manager: {e:#}");
                     }
-                    crate::DEFAULT_FM.store(rf_win::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
+                    crate::DEFAULT_FM.store(rf_mac::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
                 });
                 window.refresh();
             }),
@@ -3021,16 +3217,16 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
                 return;
             }
             std::thread::spawn(move || {
-                let classes = rf_win::dialog_reg::CLASSES;
+                let classes = rf_mac::dialog_reg::CLASSES;
                 let r = match (dialogs_on, crate::dialog_dll()) {
-                    (true, _) => rf_win::dialog_reg::disable(classes),
-                    (false, Some(dll)) => rf_win::dialog_reg::enable(&dll, classes),
+                    (true, _) => rf_mac::dialog_reg::disable(classes),
+                    (false, Some(dll)) => rf_mac::dialog_reg::enable(&dll, classes),
                     (false, None) => Ok(()),
                 };
                 if let Err(e) = r {
                     log::warn!("file dialogs: {e:#}");
                 }
-                crate::FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
+                crate::FILE_DIALOGS.store(rf_mac::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
             });
             window.refresh();
         }),
@@ -3067,13 +3263,14 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
 
 fn open_url(url: &'static str) {
     std::thread::spawn(move || {
-        let _ = rf_win::shell::open(std::path::Path::new(url));
+        let _ = rf_mac::shell::open(std::path::Path::new(url));
     });
 }
 
 /// The upstream project and licence, always shown in About → Open source.
 const UPSTREAM_URL: &str = "https://github.com/gelenmedya/rustyfiles";
-const NOTICE_URL: &str = "https://github.com/rexmont/brysk/blob/macos/NOTICE";
+const BRYSK_URL: &str = "https://github.com/rexmont/brysk";
+const NOTICE_URL: &str = "https://github.com/MaoRM93/iFinder/blob/main/NOTICE";
 
 /// The attribution notices travel beside LICENSE in every packaged build.
 fn bundled_notice_path() -> Option<std::path::PathBuf> {
@@ -3093,7 +3290,7 @@ fn open_bundled_notices() {
         let target = bundled_notice_path()
             .filter(|p| p.is_file())
             .unwrap_or_else(|| std::path::PathBuf::from(NOTICE_URL));
-        if let Err(e) = rf_win::shell::open(&target) {
+        if let Err(e) = rf_mac::shell::open(&target) {
             log::warn!("open licence: {e:#}");
         }
     });
@@ -3234,19 +3431,10 @@ pub(crate) fn check_updates_now(cx: &mut App) {
     .detach();
 }
 
-#[cfg(not(target_os = "macos"))]
-const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
-#[cfg(target_os = "macos")]
-const REPO_URL: &str = "https://github.com/rexmont/brysk";
-const SITE_URL: &str = "https://github.com/rexmont/brysk";
-#[cfg(not(target_os = "macos"))]
-const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
-#[cfg(target_os = "macos")]
-const ISSUES_URL: &str = "https://github.com/rexmont/brysk/issues/new";
-#[cfg(not(target_os = "macos"))]
-const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
-#[cfg(target_os = "macos")]
-const RELEASES_URL: &str = "https://github.com/rexmont/brysk/releases";
+const REPO_URL: &str = "https://github.com/MaoRM93/iFinder";
+const SITE_URL: &str = "https://github.com/MaoRM93/iFinder";
+const ISSUES_URL: &str = "https://github.com/MaoRM93/iFinder/issues/new";
+const RELEASES_URL: &str = "https://github.com/MaoRM93/iFinder/releases";
 
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version_full();
@@ -3257,9 +3445,9 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         card(
             p,
             L::FolderOpen,
-            "Brysk",
+            "iFinder",
             Some(&version),
-            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("Brysk {ver}")))),
+            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("iFinder {ver}")))),
         ),
         update_card(p, &s),
         #[cfg(target_os = "macos")]
@@ -3268,52 +3456,23 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             L::RefreshCw,
             crate::i18n::tx("Güncellemeleri kendiliğinden denetle", "Check for updates automatically"),
             Some(crate::i18n::tx("Güncelleme varsa başlık çubuğunda bir düğme gösterilir. Kurulumu siz başlatırsınız.", "Shows a title-bar button when an update is available. You choose when to install.")),
-            sw("auto-check-upd", p, rf_win::updater::automatic_checks(), |_, on| rf_win::updater::set_automatic_checks(on)),
-        ),
-        #[cfg(windows)]
-        card(
-            p,
-            L::Download,
-            t!("Güncellemeleri kendiliğinden indir"),
-            Some(t!("Arka planda denetlenir ve indirilir; bir sonraki açılışta uygulanır.")),
-            sw("auto-upd", p, s.auto_update, |s, v| s.auto_update = v),
-        ),
-        #[cfg(windows)]
-        card(
-            p,
-            L::Sparkles,
-            t!("Beta sürümlerini de al"),
-            Some(if crate::installer::is_beta(env!("CARGO_PKG_VERSION")) && !s.beta_updates {
-                t!("Bu kopya bir beta sürümüdür: anahtar kapalıyken de sonraki betaları alır, kararlı sürüm çıkınca ona geçer.")
-            } else {
-                t!("Yayınlanmadan önce denenen sürümler: yenilikler erken gelir, hatalar da olabilir. Kapalıyken yalnızca kararlı sürümler indirilir.")
-            }),
-            sw("beta-upd", p, s.beta_updates, |s, v| s.beta_updates = v),
+            sw("auto-check-upd", p, rf_mac::updater::automatic_checks(), |_, on| rf_mac::updater::set_automatic_checks(on)),
         ),
         section(p, "GitHub"),
-        link_row(p, "gh-star", L::Star, t!("GitHub'da yıldız ver"), Some(t!("Brysk işinize yarıyorsa başkalarının da bulmasına yardım eder.")), |_, _| open_url(REPO_URL)),
-        link_row(p, "coffee", L::Coffee, t!("Geliştiriciye bir kahve ısmarla"), Some(t!("Brysk'ı tek başıma geliştiriyorum; her destek, devam etmeme yardım eder.")), |_, _| open_url(crate::installer::DONATE)),
+        link_row(p, "site", L::Globe, crate::i18n::tx("Proje sayfası", "Project page"), Some("github.com/MaoRM93/iFinder"), |_, _| open_url(SITE_URL)),
         link_row(p, "gh-issue", L::MessageSquare, t!("Hata bildir ya da öneride bulun"), None, |_, _| open_url(ISSUES_URL)),
         link_row(p, "gh-notes", L::ScrollText, t!("Sürüm notları"), None, |_, _| open_url(RELEASES_URL)),
-        section(p, t!("Topluluk")),
-        link_row(p, "site", L::Globe, crate::i18n::tx("Proje sayfası", "Project page"), Some("github.com/rexmont/brysk"), |_, _| open_url(SITE_URL)),
-        div()
-            .px_1()
-            .text_xs()
-            .text_color(p.text_secondary)
-            .child(crate::i18n::tx("Rust ve GPUI ile yazılmış bir dosya yöneticisi.", "A file manager built with Rust and GPUI."))
-            .into_any_element(),
         section(p, t!("Yardım ve destek")),
         link_row(p, "open-log", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), settings::app_dir().map(|d| d.display().to_string()).as_deref(), |_, _| {
             if let Some(d) = settings::app_dir() {
                 std::thread::spawn(move || {
-                    if let Err(e) = rf_win::shell::open(&d) {
+                    if let Err(e) = rf_mac::shell::open(&d) {
                         log::warn!("open settings folder: {e:#}");
                     }
                 });
             }
         }),
-        section(p, t!("Açık kaynak")),
+        section(p, crate::i18n::tx("Teşekkürler", "Credits")),
         link_row(
             p,
             "upstream",
@@ -3321,16 +3480,27 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             "rustyfiles (MIT)",
             Some(crate::i18n::tx(
                 "Brysk'ın temeli: Özer Güzel'in rustyfiles projesi. MIT lisansı.",
-                "The upstream project Brysk is based on, by Özer Güzel. MIT licensed.",
+                "Original upstream project by Özer Güzel. MIT licensed.",
             )),
             |_, _| open_url(UPSTREAM_URL),
+        ),
+        link_row(
+            p,
+            "brysk-source",
+            L::Globe,
+            "Brysk (MIT)",
+            Some(crate::i18n::tx(
+                "macOS uyarlaması: rexmont/brysk. MIT lisansı.",
+                "macOS port by rexmont/brysk. MIT licensed.",
+            )),
+            |_, _| open_url(BRYSK_URL),
         ),
         link_row(
             p,
             "finder-replace-source",
             L::Globe,
             "finder-replace (MIT)",
-            Some(crate::i18n::tx("Finder Dock tıklama yönlendirmesi için Mikhail Khrustik'in çalışmasından Rust'a uyarlanmıştır. Tam MIT bildirimi uygulamayla gelir.", "Finder Dock-click integration adapted into Rust from Mikhail Khrustik's work. The full MIT notice is bundled with Brysk.")),
+            Some(crate::i18n::tx("Finder Dock tıklama yönlendirmesi için Mikhail Khrustik'in çalışmasından Rust'a uyarlanmıştır. Tam MIT bildirimi uygulamayla gelir.", "Finder Dock-click integration adapted into Rust from Mikhail Khrustik's work. The full MIT notice is bundled with iFinder.")),
             |_, _| open_url("https://github.com/mishamyrt/finder-replace"),
         ),
         link_row(
@@ -3427,8 +3597,8 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
         PickTarget::Export => 2,
         PickTarget::Import => 3,
     };
-    rf_win::sta::run(move |owner| {
-        use rf_win::dialogs::{Pick, pick};
+    rf_mac::sta::run(move |owner| {
+        use rf_mac::dialogs::{Pick, pick};
         fn f(v: &[(String, String)]) -> Vec<(&str, &str)> {
             v.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
         }
@@ -3480,7 +3650,7 @@ fn name_index_status() -> String {
         t!("Yerel sürücülerdeki dosya adları bir dizinde tutulur: alt klasörlerde arama milisaniyeler sürer. Dizin arka planda hazırlanır ve güncel tutulur.")
     };
     let mut s = intro.to_string();
-    let parts: Vec<String> = rf_win::indexer::status()
+    let parts: Vec<String> = rf_mac::indexer::status()
         .into_iter()
         .map(|(root, state, live, mem)| {
             // (a root is "C:\" on Windows and "/" or "/Volumes/X" here: trim a separator, but never the root's only one)
@@ -3488,9 +3658,9 @@ fn name_index_status() -> String {
             let trimmed = full.trim_end_matches(['\\', '/']);
             let r = if trimmed.is_empty() { full.to_string() } else { trimmed.to_string() };
             match state {
-                rf_win::indexer::State::Building => format!("{r} {}", t!("hazırlanıyor…")),
-                rf_win::indexer::State::Failed => format!("{r} {}", t!("dizinlenemedi")),
-                rf_win::indexer::State::Ready => {
+                rf_mac::indexer::State::Building => format!("{r} {}", t!("hazırlanıyor…")),
+                rf_mac::indexer::State::Failed => format!("{r} {}", t!("dizinlenemedi")),
+                rf_mac::indexer::State::Ready => {
                     t!("{root} {n} öğe, {mb} MB").replace("{root}", &r).replace("{n}", &(live as u64).to_string()).replace("{mb}", &(mem >> 20).to_string())
                 }
             }
@@ -3531,7 +3701,7 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                 ),
         );
     }
-    let defaults = rf_win::nameindex::default_excluded_names().join(", ");
+    let defaults = rf_mac::nameindex::default_excluded_names().join(", ");
     shell(p)
         .child(
             h_flex()
@@ -3564,7 +3734,7 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                     };
                     #[cfg(not(windows))]
                     let owner = 0isize;
-                    if let Some(dir) = rf_win::dialogs::pick(owner, t!("Dizine alınmayacak klasör"), rf_win::dialogs::Pick::Folder) {
+                    if let Some(dir) = rf_mac::dialogs::pick(owner, t!("Dizine alınmayacak klasör"), rf_mac::dialogs::Pick::Folder) {
                         let full = dir.to_string_lossy();
                         let trimmed = full.trim_end_matches(['\\', '/']);
                         let d = if trimmed.is_empty() { full.to_string() } else { trimmed.to_string() };
@@ -3576,7 +3746,7 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                     }
                 })),
         )
-        .when(!s.index_excluded.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list))
+        .when(!s.index_excluded.is_empty(), |d| d.child(list))
         .into_any_element()
 }
 

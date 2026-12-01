@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use rf_core::navtree::{Change, DirItem, ListFailure, LoadRequest, NavTree, NodeId, RootKind, RootSpec, Row, RowKind, SLOW_LOAD_MS, TreeFilter, TreeKey, norm, scroll_goal, visible_range};
-use rf_win::DriveKind;
-use rf_win::listing::ListError;
-use rf_win::watch::DirWatch;
+use rf_mac::DriveKind;
+use rf_mac::listing::ListError;
+use rf_mac::watch::DirWatch;
 
 use super::*;
 
@@ -79,7 +79,7 @@ impl Slide {
     fn at(&self, now: Instant) -> (f32, bool) {
         let Some(since) = self.since else { return (self.to, false) };
         let x = now.saturating_duration_since(since).as_secs_f32() * 1000.0 / SLIDE_MS;
-        if x >= 1.0 { (self.to, false) } else { (self.from + (self.to - self.from) * rf_win::dock::spring::curve_with(x, 0.0), true) }
+        if x >= 1.0 { (self.to, false) } else { (self.from + (self.to - self.from) * rf_mac::dock::spring::curve_with(x, 0.0), true) }
     }
 
     /// Sends it to `to`: from where it is at this moment (a slide that is turned around does not jump), or at once.
@@ -178,6 +178,8 @@ pub struct SidebarTree {
     pending_watch: HashSet<String>,
     wanted: HashSet<String>,
     tx: mpsc::UnboundedSender<Msg>,
+    expand_anim: Option<(PathBuf, u64)>,
+    expand_gen: u64,
     _rx_task: gpui_kit::Task<()>,
     _subs: Vec<gpui_kit::Subscription>,
 }
@@ -198,7 +200,7 @@ pub struct Holder {
 /// The folders of a folder, on a worker thread.
 fn list_folders(path: &Path) -> Result<Vec<DirItem>, ListFailure> {
     let mut out = Vec::new();
-    let r = rf_win::list_dir(path, 4096, &|| false, &mut |batch| {
+    let r = rf_mac::list_dir(path, 4096, &|| false, &mut |batch| {
         out.extend(batch.iter().filter(|e| e.is_dir() && !e.is_package()).map(dir_item));
     });
     match r {
@@ -214,7 +216,7 @@ fn read_changes(dir: &Path, names: Vec<String>) -> Result<Vec<Change>, ListError
     names
         .into_iter()
         .map(|n| {
-            rf_win::stat_entry(dir, &n).map(|e| match e {
+            rf_mac::stat_entry(dir, &n).map(|e| match e {
                 Some(e) if e.is_dir() && !e.is_package() => Change { name: e.name.to_string(), item: Some(dir_item(&e)) },
                 _ => Change { name: n, item: None },
             })
@@ -228,7 +230,7 @@ fn dir_item(e: &rf_core::Entry) -> DirItem {
         label: e.label.as_deref().map(str::to_string),
         hidden: e.is_hidden(),
         system: e.is_system(),
-        own_icon: rf_win::thumbs::folder_has_own_icon(e.attrs),
+        own_icon: rf_mac::thumbs::folder_has_own_icon(e.attrs),
     }
 }
 
@@ -278,6 +280,8 @@ impl SidebarTree {
             pending_watch: HashSet::new(),
             wanted: HashSet::new(),
             tx,
+            expand_anim: None,
+            expand_gen: 0,
             _rx_task: task,
             _subs: vec![sub],
         };
@@ -399,7 +403,7 @@ impl SidebarTree {
             // Opening the directory handle can block (an offline share): not on the UI thread.
             let setup = cx.background_spawn(async move {
                 let dir = path.clone();
-                rf_win::watch::watch_dir_changes(&path, Duration::from_millis(250), move |ch| {
+                rf_mac::watch::watch_dir_changes(&path, Duration::from_millis(250), move |ch| {
                     // read on the watcher's own thread: which names are folders now
                     let msg = if ch.rescan || ch.names.is_empty() {
                         Msg::Rescan(dir.clone())
@@ -455,7 +459,15 @@ impl SidebarTree {
     }
 
     fn toggle(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        let was_open = self.model.rows().iter().any(|r| r.id == id && self.model.info(r, self.now()).expanded);
+        let target_path = (!was_open).then(|| self.model.path_of(id).map(Path::to_path_buf)).flatten();
         let reqs = self.model.toggle(id, self.now());
+        if let Some(p) = target_path {
+            self.expand_gen = self.expand_gen.wrapping_add(1);
+            self.expand_anim = Some((p, self.expand_gen));
+        } else {
+            self.expand_anim = None;
+        }
         self.model.set_cursor(id);
         self.start_loads(reqs, cx);
         self.after_change(cx);
@@ -697,7 +709,10 @@ impl SidebarTree {
         let drop_dir = info.path.to_path_buf();
         let (drop_bg, drop_border) = (p.selection, p.accent);
         let full_name = deep.then(|| SharedString::from(crate::rtl::display_text(&info.label)));
-        h_flex()
+        let is_just_expanded = crate::settings::animations()
+            && self.expand_anim.as_ref().is_some_and(|(parent, _)| info.path.parent() == Some(parent.as_path()));
+        let exp_gen = self.expand_anim.as_ref().map_or(0, |(_, g)| *g);
+        let row_el = h_flex()
             .id(("tree-row", id as usize))
             .h(px(ROW_H))
             .w_full()
@@ -740,8 +755,8 @@ impl SidebarTree {
                     })),
             )
             .child(match own_icon {
-                Some(picture) => img(picture).size(px(16.)).flex_shrink_0().into_any_element(),
-                None => Icon::new(Self::row_icon(root, expanded)).size(px(16.)).text_color(icon_color).flex_shrink_0().into_any_element(),
+                Some(picture) => img(picture).size(px(18.)).flex_shrink_0().into_any_element(),
+                None => Icon::new(Self::row_icon(root, expanded)).size(px(18.)).text_color(icon_color).flex_shrink_0().into_any_element(),
             })
             .child(
                 div()
@@ -756,7 +771,8 @@ impl SidebarTree {
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 this.click_row(id, ev.modifiers().control, cx);
-            }))
+            }));
+        let row_el = row_el
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -780,8 +796,19 @@ impl SidebarTree {
             // files and folders dropped here go into this folder, exactly as on any other sidebar row
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg).border_1().border_color(drop_border))
             .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(drop_dir.clone()))
-            .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, drop_dir.clone(), cx))
-            .into_any_element()
+            .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, drop_dir.clone(), cx));
+        if is_just_expanded {
+            let anim_id = (exp_gen as usize).wrapping_mul(1_000_003).wrapping_add(id as usize);
+            row_el
+                .with_animation(
+                    ("tree-open", anim_id),
+                    Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                    move |el, t| el.opacity(t).pl(px(pad - 6. * (1. - t))),
+                )
+                .into_any_element()
+        } else {
+            row_el.into_any_element()
+        }
     }
 }
 
@@ -1100,7 +1127,7 @@ mod tests {
         assert_eq!(tree.watch_set(), std::slice::from_ref(&d));
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         let dir = d.clone();
-        let w = rf_win::watch::watch_dir_changes(&d, Duration::from_millis(100), move |ch| {
+        let w = rf_mac::watch::watch_dir_changes(&d, Duration::from_millis(100), move |ch| {
             let msg = if ch.rescan || ch.names.is_empty() {
                 Msg::Rescan(dir.clone())
             } else {

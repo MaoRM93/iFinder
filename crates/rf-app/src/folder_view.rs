@@ -233,7 +233,7 @@ pub enum FolderEvent {
     BulkRename(Vec<PathBuf>),
     AddToShelf(Vec<PathBuf>),
     /// Dual pane: copy/move the items into the other pane's folder.
-    ToOtherPane(rf_win::fileops::Transfer, Vec<PathBuf>),
+    ToOtherPane(rf_mac::fileops::Transfer, Vec<PathBuf>),
     /// Dual pane: show a folder in the other pane.
     OpenInOtherPane(Location),
     OpenInNewWindow(Location),
@@ -262,6 +262,8 @@ struct Cols {
 /// Drag payload of a details-header column edge.
 #[derive(Clone)]
 struct ColumnResize;
+#[derive(Clone, Copy)]
+struct RecentColumnResize(usize, Pixels, u16);
 struct ColumnGhost;
 impl Render for ColumnGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -350,7 +352,7 @@ enum Msg {
     /// Search hits: entries plus their parent folders.
     Hits(Vec<Entry>, Vec<Arc<std::path::Path>>),
     /// Shell folder items (a phone, Network…): entries plus what the shell knows about each.
-    Shell(Vec<Entry>, Vec<rf_win::shellfolder::ShellChild>),
+    Shell(Vec<Entry>, Vec<rf_mac::shellfolder::ShellChild>),
     /// The shell's own name for the folder being listed.
     ShellName(String),
     Done(Result<usize, String>),
@@ -361,16 +363,16 @@ enum Msg {
 pub(crate) enum DirSize {
     /// Being measured: bytes counted so far.
     Partial(u64),
-    Done(rf_win::foldersize::FolderSize),
+    Done(rf_mac::foldersize::FolderSize),
 }
 
-impl From<rf_win::foldersize::SizeState> for DirSize {
-    fn from(s: rf_win::foldersize::SizeState) -> Self {
+impl From<rf_mac::foldersize::SizeState> for DirSize {
+    fn from(s: rf_mac::foldersize::SizeState) -> Self {
         match s {
-            rf_win::foldersize::SizeState::Partial(b) => DirSize::Partial(b),
+            rf_mac::foldersize::SizeState::Partial(b) => DirSize::Partial(b),
             // a size remembered from the last run stands in until the new measurement ends; the
             // fresh value then replaces it without any marking
-            rf_win::foldersize::SizeState::Provisional(s) | rf_win::foldersize::SizeState::Done(s) => DirSize::Done(s),
+            rf_mac::foldersize::SizeState::Provisional(s) | rf_mac::foldersize::SizeState::Done(s) => DirSize::Done(s),
         }
     }
 }
@@ -386,7 +388,7 @@ impl DirSize {
     }
 
     /// The size to show and sort by; without a known cluster size the logical size stands in.
-    fn bytes(s: rf_win::foldersize::FolderSize, on_disk: bool) -> u64 {
+    fn bytes(s: rf_mac::foldersize::FolderSize, on_disk: bool) -> u64 {
         if on_disk { s.allocated.unwrap_or(s.bytes) } else { s.bytes }
     }
 }
@@ -424,7 +426,7 @@ pub struct FolderView {
     /// Search mode only: parent folder of each entry (aligned with `entries`).
     parents: Vec<Arc<std::path::Path>>,
     /// Shell folders only: what the shell knows about each entry (aligned with `entries`).
-    pub(crate) shell_items: Vec<rf_win::shellfolder::ShellChild>,
+    pub(crate) shell_items: Vec<rf_mac::shellfolder::ShellChild>,
     /// Shell folders only: the shell's name for the folder (when the location carries none).
     shell_title: Option<String>,
     visible: Vec<u32>,
@@ -486,6 +488,9 @@ pub struct FolderView {
     picking: bool,
     /// A recent item of the Home page pressed with the left button, and where: moved far enough, it is dragged out (`drag_paths_out`).
     home_press: Option<(PathBuf, Point<Pixels>)>,
+    recent_resize: Option<RecentColumnResize>,
+    recent_widths: [Option<u16>; 2],
+    recent_save_gen: [u64; 2],
     /// Ctrl and the wheel turned so far toward the next size step (a touchpad turns in small pixel steps).
     zoom_acc: f32,
     /// The mouse went down on an item's name (set by the name label, read by the row).
@@ -504,16 +509,16 @@ pub struct FolderView {
     space_hold: Option<Instant>,
     /// When the current soft reload (watcher) started (for the live trace).
     soft_started: Instant,
-    _watch: Option<rf_win::watch::DirWatch>,
+    _watch: Option<rf_mac::watch::DirWatch>,
     _watch_task: Option<Task<()>>,
     pub renaming: Option<(u32, Entity<gpui_kit::component::input::InputState>)>,
     recycle: Option<Entity<crate::recycle_view::RecycleView>>,
     /// The disk usage page of this tab (kept while the tab stays on that folder).
     disk_usage: Option<Entity<crate::disk_usage::DiskUsageView>>,
     /// Git status of the repository containing this folder (if any).
-    pub git: Option<Arc<rf_win::git::GitStatus>>,
+    pub git: Option<Arc<rf_mac::git::GitStatus>>,
     /// Last commit per child of the current folder (commit columns), keyed by name.
-    git_commits: Option<Arc<std::collections::HashMap<String, rf_win::git::Commit>>>,
+    git_commits: Option<Arc<std::collections::HashMap<String, rf_mac::git::Commit>>>,
     /// Columns view: listings of ancestor / next folders (sorted, filtered).
     column_cache: std::collections::HashMap<PathBuf, Arc<Vec<Entry>>>,
     column_pending: HashSet<PathBuf>,
@@ -524,7 +529,7 @@ pub struct FolderView {
     adaptive_pending: bool,
     /// Requested this frame; started together as one batch.
     size_queue: Vec<PathBuf>,
-    size_batches: Vec<(Arc<rf_win::foldersize::SizeBatch>, Vec<PathBuf>)>,
+    size_batches: Vec<(Arc<rf_mac::foldersize::SizeBatch>, Vec<PathBuf>)>,
     size_polling: bool,
     col_scroll: ScrollHandle,
     col_key: Option<(PathBuf, Option<PathBuf>)>,
@@ -663,6 +668,9 @@ impl FolderView {
             pending_rename: false,
             picking: false,
             home_press: None,
+            recent_resize: None,
+            recent_widths: [None; 2],
+            recent_save_gen: [0; 2],
             zoom_acc: 0.0,
             name_hit: false,
             slow_click: None,
@@ -751,8 +759,8 @@ impl FolderView {
             Location::Shell { .. } => L::Usb,
             Location::DiskUsage(_) => L::ChartPie,
             #[cfg(target_os = "macos")]
-            Location::Path(p) if rf_win::KnownFolder::Profile.path_unchecked().as_ref() == Some(p) => L::House,
-            Location::Path(p) if rf_win::network::server_root(p).is_some() => L::Server,
+            Location::Path(p) if rf_mac::KnownFolder::Profile.path_unchecked().as_ref() == Some(p) => L::House,
+            Location::Path(p) if rf_mac::network::server_root(p).is_some() => L::Server,
             // the archive itself or a folder inside it (name check only: no disk access here, not even for a `.001` name)
             Location::Path(p) if crate::archive_view::is_browsable_path_by_name(p) => L::FileArchive,
             Location::Path(p) => {
@@ -842,7 +850,7 @@ impl FolderView {
         let d2 = dir.clone();
         let work = cx.background_spawn(async move {
             let mut v = Vec::new();
-            let _ = rf_win::list_dir(&d2, 4096, &|| false, &mut |b| v.extend(b));
+            let _ = rf_mac::list_dir(&d2, 4096, &|| false, &mut |b| v.extend(b));
             v.retain(|e| shown.accepts(e));
             let spec = SortSpec::default();
             v.sort_by(|a, b| spec.compare(a, b));
@@ -861,6 +869,7 @@ impl FolderView {
 
     fn render_col_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = Palette::for_window(window);
+        let checkboxes = cx.global::<crate::settings::Settings>().show_checkboxes;
         let mut out = Vec::with_capacity(range.len());
         for vi in range {
             let Some(&ei) = self.visible.get(vi) else { break };
@@ -872,6 +881,7 @@ impl FolderView {
             out.push(
                 h_flex()
                     .id(("crow", vi))
+                    .group("crowgrp")
                     .w_full()
                     .h(px(28.))
                     .px_2()
@@ -880,14 +890,43 @@ impl FolderView {
                     .rounded(theme::RADIUS_SM)
                     .text_sm()
                     .relative()
-                    .when(selected, |d| d.bg(p.selection).child(theme::selection_pill(&p)))
+                    .when(selected, |d| d.bg(p.selection))
                     .when(!selected, |d| d.hover(|s| s.bg(p.hover)))
+                    .when(checkboxes, |d| {
+                        d.child(
+                            div()
+                                .id(("cchk", vi))
+                                .size(px(16.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .border_1()
+                                .when(selected, |d| d.bg(p.accent).border_color(p.accent))
+                                .when(!selected, |d| d.border_color(p.text_tertiary).invisible().group_hover("crowgrp", |s| s.visible()))
+                                .when(selected, |d| d.child(Icon::new(L::Check).size(px(11.)).text_color(p.accent_text)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let Some(&ei) = this.visible.get(vi) else { return };
+                                        if !this.selected.remove(&ei) {
+                                            this.selected.insert(ei);
+                                        }
+                                        this.cursor = Some(vi);
+                                        this.anchor = Some(vi);
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    })
                     .child(link_marked(
                         match &shell_icon {
-                            Some(im) => img(im.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
-                            None => Icon::new(icons::icon_for(cat)).size(px(16.)).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+                            Some(im) => img(im.clone()).size(px(22.)).flex_shrink_0().into_any_element(),
+                            None => Icon::new(icons::icon_for(cat)).size(px(22.)).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
                         },
-                        px(16.),
+                        px(20.),
                         e.link,
                     ))
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true)).child(crate::rtl::display_text(&e.name)))
@@ -987,7 +1026,7 @@ impl FolderView {
         self.column_cache.clear();
         // F5 measures folder sizes afresh (deep changes don't move a folder's own date)
         if let Some(p) = self.location().path() {
-            rf_win::foldersize::shared_cache().invalidate(p);
+            rf_mac::foldersize::shared_cache().invalidate(p);
         }
         if matches!(self.location(), Location::Home) {
             self.places.update(cx, |p, cx| p.refresh(cx));
@@ -1037,8 +1076,8 @@ impl FolderView {
         let commits = Self::commit_cols_on(cx);
         let d = dir.clone();
         let work = cx.background_spawn(async move {
-            let root = rf_win::git::repo_root(&d)?;
-            let st = match rf_win::git::status(&root) {
+            let root = rf_mac::git::repo_root(&d)?;
+            let st = match rf_mac::git::status(&root) {
                 Ok(st) => {
                     log::debug!("git: {} ({} changed)", root.display(), st.files.len());
                     Arc::new(st)
@@ -1069,14 +1108,14 @@ impl FolderView {
                                     .filter(|n| n != ".git")
                                     .filter(|n| {
                                         !matches!(
-                                            rf_win::git::state_for_child(&st, &dir, n),
-                                            Some(rf_win::git::FileState::Untracked | rf_win::git::FileState::Ignored)
+                                            rf_mac::git::state_for_child(&st, &dir, n),
+                                            Some(rf_mac::git::FileState::Untracked | rf_mac::git::FileState::Ignored)
                                         )
                                     })
                                     .collect()
                             })
                             .unwrap_or_default();
-                        Arc::new(rf_win::git::last_commits_of_children(&root, &dir, &names, 5_000))
+                        Arc::new(rf_mac::git::last_commits_of_children(&root, &dir, &names, 5_000))
                     })
                 })
             }) else {
@@ -1127,8 +1166,8 @@ impl FolderView {
             let label = cx
                 .background_spawn(async move {
                     // (this also fills the Windows label cache the breadcrumb asks about)
-                    let _found = rf_win::localized::warm(paths);
-                    rf_win::localized::label_if_known(&for_worker)
+                    let _found = rf_mac::localized::warm(paths);
+                    rf_mac::localized::label_if_known(&for_worker)
                 })
                 .await;
             let _ = this.update(cx, move |v, cx| {
@@ -1164,7 +1203,7 @@ impl FolderView {
             return;
         }
         let Some(path) = self.location().path().map(|p| p.to_path_buf()) else { return };
-        if rf_win::ftp::is_ftp(&path) {
+        if rf_mac::ftp::is_ftp(&path) {
             return; // no change notifications over FTP; F5 refreshes
         }
         let (tx, mut rx) = mpsc::unbounded::<Option<Vec<(String, Option<Entry>)>>>();
@@ -1175,11 +1214,11 @@ impl FolderView {
         // Opening the directory handle can block (offline network share): do it off the UI thread.
         let setup = cx.background_spawn(async move {
             let dir = path.clone();
-            rf_win::watch::watch_dir_changes(&path, std::time::Duration::from_millis(150), move |ch| {
+            rf_mac::watch::watch_dir_changes(&path, std::time::Duration::from_millis(150), move |ch| {
                 // the changed names read from the disk here, on the watcher's own thread (in
                 // order, off the UI thread); None: list the whole folder again
                 let patch = (patchable && !ch.rescan && !ch.names.is_empty())
-                    .then(|| ch.names.into_iter().map(|n| rf_win::stat_entry(&dir, &n).map(|e| (n, e))).collect::<Result<Vec<_>, _>>().ok())
+                    .then(|| ch.names.into_iter().map(|n| rf_mac::stat_entry(&dir, &n).map(|e| (n, e))).collect::<Result<Vec<_>, _>>().ok())
                     .flatten();
                 let _ = tx.unbounded_send(patch);
             })
@@ -1290,7 +1329,7 @@ impl FolderView {
             std::thread::Builder::new()
                 .name("rf-library".into())
                 .spawn(move || {
-                    let Some(lib) = rf_win::libraries::load(&file) else {
+                    let Some(lib) = rf_mac::libraries::load(&file) else {
                         let _ = tx.unbounded_send(Msg::Done(Err("Kütüphane açılamadı".into())));
                         return;
                     };
@@ -1298,7 +1337,7 @@ impl FolderView {
                     let mut last_err = None;
                     for dir in &lib.folders {
                         let parent: Arc<std::path::Path> = dir.as_path().into();
-                        let r = rf_win::list_dir(dir, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
+                        let r = rf_mac::list_dir(dir, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
                             let ps = vec![parent.clone(); b.len()];
                             let _ = tx.unbounded_send(Msg::Hits(b, ps));
                         });
@@ -1330,7 +1369,7 @@ impl FolderView {
             std::thread::Builder::new()
                 .name("rf-shell-list".into())
                 .spawn(move || {
-                    use rf_win::shellfolder as sf;
+                    use rf_mac::shellfolder as sf;
                     if let Some(n) = sf::display_name(&parsing) {
                         let _ = tx.unbounded_send(Msg::ShellName(n));
                     }
@@ -1410,12 +1449,12 @@ impl FolderView {
         let generation = self.generation;
         let cancel = self.cancel.clone();
         let (tx, mut rx) = mpsc::unbounded::<Msg>();
-        if rf_win::ftp::is_ftp(&path) {
+        if rf_mac::ftp::is_ftp(&path) {
             let url = path.to_string_lossy().into_owned();
             std::thread::Builder::new()
                 .name("rf-ftp".into())
                 .spawn(move || {
-                    let r = rf_win::ftp::list(&url).map(|es| {
+                    let r = rf_mac::ftp::list(&url).map(|es| {
                         let n = es.len();
                         let _ = tx.unbounded_send(Msg::Batch(es));
                         n
@@ -1426,11 +1465,11 @@ impl FolderView {
                 let _ = tx.unbounded_send(Msg::Done(r.map_err(|e| e.to_string())));
                 })
                 .ok();
-        } else if let Some(server) = rf_win::network::server_root(&path) {
+        } else if let Some(server) = rf_mac::network::server_root(&path) {
             std::thread::Builder::new()
                 .name("rf-shares".into())
                 .spawn(move || {
-                    let r = rf_win::network::shares(&server).map(|list| {
+                    let r = rf_mac::network::shares(&server).map(|list| {
                         let es: Vec<Entry> = list
                             .iter()
                             .map(|s| Entry::new(&s.name, rf_core::EntryKind::Dir, 0, 0, 0, 0x10))
@@ -1493,7 +1532,7 @@ impl FolderView {
                     let mut seen: Option<std::collections::HashSet<String>> = None;
                     let mut found = 0usize;
                     let t_index = std::time::Instant::now();
-                    if let Some(paths) = rf_win::indexer::search(&query, &root, include_hidden, 50_000) {
+                    if let Some(paths) = rf_mac::indexer::search(&query, &root, include_hidden, 50_000) {
                         let looked_up = t_index.elapsed();
                         found = send_index_hits(&paths, &tx, &cancel);
                         log::info!("search: the index answered \"{query}\" in {} with {} hits ({looked_up:?} to find, {:?} with details)", root.display(), found, t_index.elapsed());
@@ -1501,10 +1540,10 @@ impl FolderView {
                     }
                     // 2. Windows Search (names + contents + AQS) where the folder is indexed: with
                     //    our index, only what it adds (matches inside files)
-                    if use_index && !glob && rf_win::wsearch::is_indexed(&root) {
+                    if use_index && !glob && rf_mac::wsearch::is_indexed(&root) {
                         let tx2 = tx.clone();
                         let seen2 = seen.as_ref();
-                        let r = rf_win::wsearch::search(&root, &query, 50_000, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
+                        let r = rf_mac::wsearch::search(&root, &query, 50_000, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
                             let mut es = Vec::with_capacity(hits.len());
                             let mut ps = Vec::with_capacity(hits.len());
                             for h in hits {
@@ -1529,14 +1568,12 @@ impl FolderView {
                             Err(e) => log::warn!("Windows Search failed: {e:#}"),
                         }
                     }
-                    if seen.is_some() {
+                    if seen.is_some() && found > 0 {
                         let _ = tx.unbounded_send(Msg::Done(Ok(found)));
                         return;
                     }
-                    // 3. walking the disk
-                    let q = rf_win::search::SearchQuery { root, pattern: query, include_hidden, max_results: 50_000 };
                     let tx2 = tx.clone();
-                    let r = rf_win::search::search(&q, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
+                    let mut on_hits = |hits: Vec<rf_mac::search::SearchHit>| {
                         let mut es = Vec::with_capacity(hits.len());
                         let mut ps = Vec::with_capacity(hits.len());
                         for h in hits {
@@ -1545,7 +1582,17 @@ impl FolderView {
                             es.push(h.entry);
                         }
                         let _ = tx2.unbounded_send(Msg::Hits(es, ps));
-                    });
+                    };
+                    let r = if root.extension().is_some_and(|e| e.eq_ignore_ascii_case("savedsearch")) {
+                        rf_mac::search::run_saved_search(&root, 50_000, &|| cancel.load(Ordering::Relaxed), &mut on_hits)
+                    } else if let Some(spot) = query.strip_prefix("content:") {
+                        let raw = format!("kMDItemTextContent == \"*{}*\"cd", spot.trim().replace('"', "\\\""));
+                        rf_mac::search::spotlight_search(&[root], &raw, 50_000, &|| cancel.load(Ordering::Relaxed), &mut on_hits)
+                    } else {
+                        // 3. walking the disk
+                        let q = rf_mac::search::SearchQuery { root, pattern: query, include_hidden, max_results: 50_000 };
+                        rf_mac::search::search(&q, &|| cancel.load(Ordering::Relaxed), &mut on_hits)
+                    };
                     let _ = tx.unbounded_send(Msg::Done(r.map(|s| s.hits as usize).map_err(|e| e.to_string())));
                 })
                 .ok();
@@ -1555,7 +1602,7 @@ impl FolderView {
             .name("rf-list".into())
             .spawn(move || {
                 #[cfg(target_os = "macos")]
-                if let Some(target) = rf_win::listing::directory_redirect(&path) {
+                if let Some(target) = rf_mac::listing::directory_redirect(&path) {
                     let _ = tx.unbounded_send(Msg::Redirect(target));
                     return;
                 }
@@ -1579,7 +1626,7 @@ impl FolderView {
                                 None => format!("{e:#}"),
                             }),
                     },
-                    None => rf_win::list_dir(&path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
+                    None => rf_mac::list_dir(&path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
                         all.extend(b.iter().cloned());
                         let _ = tx2.unbounded_send(Msg::Batch(b));
                     })
@@ -2210,7 +2257,7 @@ fn known_kind(p: &std::path::Path) -> Option<KnownKind> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        use rf_win::known::KnownFolder;
+        use rf_mac::known::KnownFolder;
         static PATHS: std::sync::OnceLock<Vec<(std::path::PathBuf, KnownKind)>> = std::sync::OnceLock::new();
         let paths = PATHS.get_or_init(|| {
             [(KnownFolder::Pictures, KnownKind::Pictures), (KnownFolder::Videos, KnownKind::Pictures), (KnownFolder::Downloads, KnownKind::Downloads)]
@@ -2689,7 +2736,7 @@ impl FolderView {
         // Settings → "Open items with a single click"
         let single = match cx.global::<crate::settings::Settings>().single_click {
             crate::settings::ClickPref::Never => false,
-            crate::settings::ClickPref::Folders => self.entries[ei as usize].is_dir(),
+            crate::settings::ClickPref::Folders => self.entries[ei as usize].is_dir() && !self.entries[ei as usize].is_package(),
             crate::settings::ClickPref::Always => true,
         };
         // A second click opens only what the first click of the pair was made on (`completes_double`). Otherwise it is a click like
@@ -2742,7 +2789,7 @@ impl FolderView {
         self.slow_click_serial += 1;
         let serial = self.slow_click_serial;
         self.slow_click = Some((ei, serial));
-        let wait = std::time::Duration::from_millis(rf_win::input::double_click_ms());
+        let wait = std::time::Duration::from_millis(rf_mac::input::double_click_ms());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |v, cx| {
@@ -3087,7 +3134,7 @@ impl FolderView {
         if dirs.is_empty() {
             return;
         }
-        self.size_batches.push((rf_win::foldersize::SizeBatch::start(dirs.clone()), dirs));
+        self.size_batches.push((rf_mac::foldersize::SizeBatch::start(dirs.clone()), dirs));
         if self.size_polling {
             return;
         }
@@ -3307,7 +3354,7 @@ impl FolderView {
             if !self.picking {
                 let parsing = child.parsing;
                 std::thread::spawn(move || {
-                    if let Err(e) = rf_win::shellfolder::open(&parsing) {
+                    if let Err(e) = rf_mac::shellfolder::open(&parsing) {
                         log::warn!("open {parsing}: {e:#}");
                     }
                 });
@@ -3323,7 +3370,7 @@ impl FolderView {
     }
 
     /// The selected items of a shell folder, in list order.
-    pub(crate) fn selection_shell(&self) -> Vec<rf_win::shellfolder::ShellChild> {
+    pub(crate) fn selection_shell(&self) -> Vec<rf_mac::shellfolder::ShellChild> {
         let mut v: Vec<u32> = self.selected.iter().copied().collect();
         v.sort_unstable();
         v.into_iter().filter_map(|i| self.shell_items.get(i as usize).cloned()).collect()
@@ -3371,6 +3418,37 @@ impl FolderView {
         } else if self.picking {
             cx.emit(FolderEvent::Picked(vec![path]));
         } else {
+            #[cfg(target_os = "macos")]
+            if !e.is_dir() && rf_mac::shell::is_alias_file(&path) {
+                let p = path.clone();
+                let resolved = cx.background_spawn(async move {
+                    rf_mac::shell::resolve_alias(&p).map(|target| {
+                        let is_dir = std::fs::metadata(&target).is_ok_and(|m| m.is_dir())
+                            && !target.file_name().is_some_and(|n| rf_core::is_package_name(&n.to_string_lossy()));
+                        (target, is_dir)
+                    })
+                });
+                let location = self.location().clone();
+                cx.spawn(async move |this, cx| {
+                    let res = resolved.await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.location() != &location {
+                            return;
+                        }
+                        if let Some((target, true)) = res {
+                            if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
+                                cx.emit(FolderEvent::OpenInNewTab(Location::Path(target)));
+                            } else {
+                                v.navigate(Location::Path(target), cx);
+                            }
+                        } else {
+                            open_in_background(path, cx);
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
             open_in_background(path, cx);
         }
     }
@@ -3557,6 +3635,7 @@ impl FolderView {
             };
             d
         };
+        let checkboxes = cx.global::<crate::settings::Settings>().show_checkboxes;
         h_flex()
             .h(px(30.))
             .pl(px(10.))
@@ -3579,10 +3658,10 @@ impl FolderView {
             }))
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<prop_cols::PropResize>, _, cx| this.props_drag_move(e, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.show_header_menu(ev.position, window, cx)))
-            .child(col("h-name", t!("Ad"), SortKey::Name, None, false, cx))
+            .child(col("h-name", t!("Ad"), SortKey::Name, None, false, cx).when(checkboxes, |d| d.pl(px(32.))))
             .children(show_tags.then(|| self.sortx_header("h-tags", t!("Dosya etiketi"), w[4], SortKey::Tag, p, cx).child(handle(4, cx))))
             .children(show_git.then(|| plain("h-git", t!("Git durumu"), w[5]).child(handle(5, cx))))
-            .children(show_sync.then(|| self.sortx_header("h-sync", t!("Eşitleme durumu"), w[6], SortKey::Sync, p, cx).child(handle(6, cx))))
+            .children(show_sync.then(|| self.sortx_header("h-sync", t!("Eşitle"), w[6], SortKey::Sync, p, cx).child(handle(6, cx))))
             .children(vis.commit[0].then(|| plain("h-gmsg", t!("Son commit mesajı"), w[7]).child(handle(7, cx))))
             .children(vis.commit[1].then(|| plain("h-gauth", t!("Commit yazarı"), w[8]).child(handle(8, cx))))
             .children(vis.commit[2].then(|| plain("h-gdate", t!("Commit tarihi"), w[9]).child(handle(9, cx))))
@@ -3746,7 +3825,7 @@ impl FolderView {
                 .parent_of(ei)
                 .map(|d| d.to_path_buf())
                 .and_then(|d| self.images.update(cx, |c, cx| c.icon(&d, e, cx)));
-            let git_state = self.git.as_ref().and_then(|g| rf_win::git::state_for_child(g, self.parent_of(ei)?, &e.name));
+            let git_state = self.git.as_ref().and_then(|g| rf_mac::git::state_for_child(g, self.parent_of(ei)?, &e.name));
             let git_cell = col_git.then(|| {
                 let (label, color) = match git_state {
                     Some(st) => (git_label(st), git_style(st).1),
@@ -3756,7 +3835,7 @@ impl FolderView {
             });
             let git_badge = (!col_git).then_some(()).and(self.git.as_ref()).and_then(|g| {
                 let dir = self.parent_of(ei)?;
-                let st = rf_win::git::state_for_child(g, dir, &e.name)?;
+                let st = rf_mac::git::state_for_child(g, dir, &e.name)?;
                 let (letter, color) = git_style(st);
                 Some(
                     div()
@@ -3838,15 +3917,15 @@ impl FolderView {
                     (Some(L::CircleCheck), p.text_tertiary, t!("Bu cihazda kullanılabilir"))
                 };
                 h_flex()
+                    .id(("sync", vi))
                     .w(px(cw[6]))
                     .flex_shrink_0()
                     .px_2()
-                    .gap_1()
                     .items_center()
+                    .justify_center()
                     .overflow_hidden()
-                    .text_color(p.text_secondary)
                     .children(icon.map(|ic| Icon::new(ic).size(px(14.)).text_color(color)))
-                    .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label))
+                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(w, cx))
             });
             let cloud_badge = if col_sync { None } else {
                 const PINNED: u32 = 0x80000;
@@ -3906,7 +3985,7 @@ impl FolderView {
                 .items_center()
                 .text_sm()
                 .relative()
-                .when(selected, |d| d.bg(p.selection).child(theme::selection_pill(&p)))
+                .when(selected, |d| d.bg(p.selection))
                 .when(!selected, |d| d.hover(|s| s.bg(p.hover)))
                 .when(is_cursor && selected && self.selected.len() > 1, |d| {
                     d.border_1().border_color(p.selection_border)
@@ -3984,14 +4063,14 @@ impl FolderView {
                         })
                         .child(link_marked(
                             match &shell_icon {
-                                Some(im) => img(im.clone()).size(px(16.)).flex_shrink_0().into_any_element(),
+                                Some(im) => img(im.clone()).size(px(22.)).flex_shrink_0().into_any_element(),
                                 None => Icon::new(icons::icon_for(cat))
-                                    .size(px(16.))
+                                    .size(px(22.))
                                     .flex_shrink_0()
                                     .text_color(theme::kind_color(cat, p.dark))
                                     .into_any_element(),
                             },
-                            px(16.),
+                            px(22.),
                             e.link,
                         ))
                         .child(name_el)
@@ -4098,8 +4177,25 @@ impl FolderView {
         } else if count == 0 && self.loading && self.load_started.elapsed() >= SLOW_LOAD {
             empty_state(p, L::LoaderCircle, t!("Yükleniyor…").to_string(), "").into_any_element()
         } else if count == 0 && !self.loading {
-            let msg = if self.filter.query.is_empty() { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
-            empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
+            if let Location::Search { root, query } = self.location().clone() {
+                let full_disk = root == std::path::Path::new("/");
+                v_flex()
+                    .flex_1().size_full().items_center().justify_center().gap_2()
+                    .child(Icon::new(L::Search).size(px(40.)).text_color(p.text_tertiary))
+                    .child(div().text_color(p.text_secondary).child(crate::i18n::tx("未找到相关文件", "No matching files found")))
+                    .when(!full_disk, |d| d.child(
+                        div().id("expand-search-all-disks").mt_2().px_3().py_1()
+                            .rounded(theme::RADIUS_SM).text_sm().text_color(p.accent)
+                            .cursor_pointer().hover(|s| s.bg(p.hover))
+                            .child(crate::i18n::tx("扩展到全盘搜索 ↗", "Search all disks ↗"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(Location::Search { root: PathBuf::from("/"), query: query.clone() }, cx);
+                            }))
+                    )).into_any_element()
+            } else {
+                let msg = if self.filter.query.is_empty() { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
+                empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
+            }
         } else if self.view_mode == ViewMode::Columns {
             self.render_columns(p, cx)
         } else if self.view_mode == ViewMode::Grid {
@@ -4272,16 +4368,24 @@ impl FolderView {
 
     fn render_home(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let places = self.places.read(cx);
-        let pinned = places.pinned.clone();
+        let prefs = cx.global::<crate::settings::Settings>();
+        let known = rf_mac::known_folders();
+        let pinned: Vec<places::Pinned> = prefs.quick_access.clone().unwrap_or_default().into_iter().map(|path| {
+            let title = prefs.quick_access_labels.get(&path).cloned().unwrap_or_else(|| {
+                known.iter().find(|(_, p)| p == &path).map(|(k, _)| places::known_title(*k, &path))
+                    .unwrap_or_else(|| rf_core::history::display_name(&path))
+            });
+            places::Pinned { title, path, icon: L::Folder }
+        }).collect();
         let drives = places.drives.clone();
         let devices = places.devices.clone();
         let network = places.network.clone();
-        let (hidden, cleared) = {
+        let (hidden, _cleared) = {
             let s = cx.global::<crate::settings::Settings>();
             (s.home_hidden.clone(), s.recent_cleared_ms)
         };
         let shown = |k: &str| !hidden.iter().any(|h| h == k);
-        let recent: Vec<places::Recent> = places.recent.iter().filter(|r| r.used_ms > cleared).cloned().collect();
+        let recent = places::merged_recent(&places.recent, cx.global::<crate::settings::Settings>());
         // every tag with how many items carry it
         let tags: Vec<(u32, String, u32, usize)> = {
             let store = &cx.global::<crate::tags::Tags>().0;
@@ -4307,10 +4411,90 @@ impl FolderView {
         let mut pinned_grid = div().grid().grid_cols(tile_cols(avail, 140., 220., 12.)).gap_3();
         for (i, f) in pinned.into_iter().enumerate() {
             let path = f.path.clone();
+            let path_edit = f.path.clone();
+            let path_del = f.path.clone();
+            let cur_title = f.title.clone();
+            let act_btn = |id: (&'static str, usize), ic: L, tip: &'static str| {
+                div()
+                    .id(id)
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme::RADIUS_SM)
+                    .text_color(p.text_secondary)
+                    .hover(|s| s.bg(p.pressed).text_color(p.text))
+                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+                    .child(Icon::new(ic).size(px(12.)))
+            };
+            let actions = h_flex()
+                .gap_0p5()
+                .invisible()
+                .group_hover("pin-card", |s| s.visible())
+                .child(act_btn(("pin-edit", i), L::Pencil, crate::i18n::tx("Yeniden adlandır", "Rename")).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let path_edit = path_edit.clone();
+                    let cur_title = cur_title.clone();
+                    crate::prompt::show(
+                        crate::i18n::tx("Yeniden adlandır", "Rename"),
+                        None,
+                        Some((cur_title, String::new())),
+                        vec![
+                            crate::prompt::Button::cancel(),
+                            crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, move |text, _, cx| {
+                                let name = text.unwrap_or_default().trim().to_string();
+                                crate::settings::update(cx, |s| {
+                                    if name.is_empty() {
+                                        s.quick_access_labels.remove(&path_edit);
+                                    } else {
+                                        s.quick_access_labels.insert(path_edit.clone(), name);
+                                    }
+                                });
+                                Ok(())
+                            }),
+                        ],
+                        window,
+                        cx,
+                    );
+                }))
+                .child(act_btn(("pin-del", i), L::X, t!("Kaldır")).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let path_del = path_del.clone();
+                    crate::settings::update(cx, |s| {
+                        let list = s.quick_access.get_or_insert_with(|| rf_mac::known_folders().into_iter().map(|(_, p)| p).collect());
+                        list.retain(|p| *p != path_del);
+                        s.quick_access_labels.remove(&path_del);
+                    });
+                }));
+            let win11_kind: &'static str = win11_kind_for_path(&f.path);
+            let win11_img = {
+                static WIN11_ICONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, Option<std::sync::Arc<RenderImage>>>>> =
+                    std::sync::OnceLock::new();
+                let map = WIN11_ICONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                let mut guard = map.lock().unwrap();
+                guard
+                    .entry(win11_kind)
+                    .or_insert_with(|| {
+                        rf_mac::file_icons::win11_quick_icon(win11_kind).and_then(|b| crate::image_cache::to_render_image(&b))
+                    })
+                    .clone()
+            };
+            let card_icon = match win11_img {
+                Some(im) => img(im).size(px(30.)).flex_shrink_0().into_any_element(),
+                None => Icon::new(f.icon).size(px(28.)).text_color(p.accent).into_any_element(),
+            };
             pinned_grid = pinned_grid.child(
                 card(("pin", i).into())
-                    .child(Icon::new(f.icon).size(px(28.)).text_color(p.accent))
-                    .child(div().text_sm().child(f.title))
+                    .group("pin-card")
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_start()
+                            .child(card_icon)
+                            .child(actions),
+                    )
+                    .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(f.title))
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Path(path.clone()), cx))),
             );
         }
@@ -4387,61 +4571,95 @@ impl FolderView {
             );
         }
 
-        let mut tag_grid = div().grid().grid_cols(tile_cols(avail, 140., 220., 12.)).gap_3();
-        let has_tags = !tags.is_empty() && shown("tags");
-        for (id, name, color, count) in tags {
-            tag_grid = tag_grid.child(
-                card(("home-tag", id as usize).into())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().size(px(10.)).flex_shrink_0().rounded_full().bg(crate::tags::color(color)))
-                            .child(div().flex_1().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::i18n::td(&name))),
-                    )
-                    .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::items(count)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Tag(id), cx))),
-            );
-        }
-
-        let mut network_grid = div().grid().grid_cols(tile_cols(avail, 240., 340., 12.)).gap_3();
-        let has_network = !network.is_empty() && shown("network");
-        for (i, (name, target)) in network.into_iter().enumerate() {
-            let shown_target = target.to_string_lossy().into_owned();
-            network_grid = network_grid.child(
-                card(("home-net", i).into())
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(Icon::new(L::Network).size(px(28.)).text_color(p.text_secondary))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::rtl::display_text(&name)))
-                                    .child(div().text_xs().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown_target)),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Path(target.clone()), cx))),
-            );
-        }
-
+        let _ = tags;
         let has_recent = !recent.is_empty() && shown("recent");
+        let need_recent_fda = recent.is_empty() && shown("recent") && !rf_mac::has_full_disk_access();
         let has_devices = has_devices && shown("devices");
-        let mut recent_list = v_flex().gap_0p5().max_w(px(900.));
+        let mut widths = cx.global::<crate::settings::Settings>().columns.recent_widths;
+        for (width, live) in widths.iter_mut().zip(self.recent_widths) {
+            *width = live.unwrap_or(*width);
+        }
+        let [name_width, access_width] = widths.map(|w| px(w.clamp(72, 600) as f32));
+        let handle = |ix: usize, cx: &mut Context<Self>| {
+            div()
+                .id(("recent-column-resize", ix))
+                .absolute()
+                .left(px(-10.))
+                .top_0()
+                .w(px(8.))
+                .h_full()
+                .cursor_col_resize()
+                .child(div().mx_auto().w(px(1.)).h_full().bg(p.divider))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.recent_resize = Some(RecentColumnResize(ix, event.position.x, widths[ix].clamp(72, 600)));
+                }))
+                .on_drag(RecentColumnResize(ix, px(0.), 0), |_, _, _, cx| cx.new(|_| ColumnGhost))
+        };
+        let mut recent_list = v_flex().gap_1().w_full().max_w(px(1000.));
+        if !recent.is_empty() {
+            recent_list = recent_list.child(
+                h_flex()
+                    .h(px(28.))
+                    .px_2()
+                    .gap_3()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .border_b_1()
+                    .border_color(p.divider)
+                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<RecentColumnResize>, _, cx| {
+                        let Some(RecentColumnResize(ix, start, width)) = this.recent_resize else { return };
+                        let delta = f32::from(event.event.position.x - start);
+                        let delta = if ix == 0 { delta } else { -delta };
+                        let width = (f32::from(width) + delta).round().clamp(72., 600.) as u16;
+                        this.recent_widths[ix] = Some(width);
+                        this.recent_save_gen[ix] += 1;
+                        let generation = this.recent_save_gen[ix];
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.recent_save_gen[ix] == generation {
+                                    crate::settings::update(cx, |s| s.columns.recent_widths[ix] = width);
+                                    this.recent_widths[ix] = None;
+                                    cx.notify();
+                                }
+                            });
+                        }).detach();
+                        cx.notify();
+                    }))
+                    .child(div().w(px(20.)).flex_shrink_0())
+                    .child(div().w(name_width).flex_shrink_0().child(t!("Ad")))
+                    .child(div().flex_1().min_w_0().relative().child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(t!("Konum"))).child(handle(0, cx)))
+                    .child(div().w(access_width).flex_shrink_0().relative().text_right().child(t!("Erişim")).child(handle(1, cx))),
+            );
+        }
         for (i, r) in recent.into_iter().enumerate() {
             let e = rf_core::Entry::new(&r.name, if r.is_dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File }, 0, 0, 0, 0);
             let cat = icons::category(&e);
-            let parent = r.target.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let shell_icon = r.target.parent().and_then(|dir| {
+                let dir = dir.to_path_buf();
+                self.images.update(cx, |c, cx| c.icon(&dir, &e, cx))
+            });
+            let parent = r.target.parent().map(|path| {
+                if let Some(home) = dirs::home_dir() {
+                    let root = home.join("Library/Mobile Documents/com~apple~CloudDocs");
+                    if let Ok(rest) = path.strip_prefix(&root) {
+                        return if rest.as_os_str().is_empty() { "iCloud 云盘".into() }
+                            else { format!("iCloud 云盘/{}", rest.display()) };
+                    }
+                }
+                path.to_string_lossy().into_owned()
+            }).unwrap_or_default();
             let target = r.target.clone();
             let is_dir = r.is_dir;
             // folders under their Explorer name (Downloads → İndirilenler)
-            let shown: String = if is_dir { rf_win::localized::label_if_known(&target).map_or_else(|| r.name.clone(), |l| l.to_string()) } else { r.name.clone() };
+            let shown: String = if is_dir { rf_mac::localized::label_if_known(&target).map_or_else(|| r.name.clone(), |l| l.to_string()) } else { r.name.clone() };
             recent_list = recent_list.child(
                 h_flex()
                     .id(("recent", i))
-                    .h(theme::ROW_H)
+                    .h(px(34.))
                     .px_2()
                     .gap_3()
                     .items_center()
@@ -4449,8 +4667,11 @@ impl FolderView {
                     .text_sm()
                     .hover(|s| s.bg(p.hover))
                     .cursor_pointer()
-                    .child(Icon::new(icons::icon_for(cat)).size(px(16.)).text_color(theme::kind_color(cat, p.dark)))
-                    .child(div().w(px(260.)).flex_shrink_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown))
+                    .child(match shell_icon {
+                        Some(im) => img(im).size(px(20.)).flex_shrink_0().into_any_element(),
+                        None => Icon::new(icons::icon_for(cat)).size(px(20.)).flex_shrink_0().text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+                    })
+                    .child(div().w(name_width).flex_shrink_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown))
                     .child(
                         div()
                             .flex_1()
@@ -4461,7 +4682,17 @@ impl FolderView {
                             .text_color(p.text_tertiary)
                             .child(parent),
                     )
-                    .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(format::datetime(r.used_ms)))
+                    .child(
+                        div()
+                            .w(access_width)
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_right()
+                            .text_color(p.text_secondary)
+                            .child(format::datetime(r.used_ms)),
+                    )
                     // Recent items use the same drag threshold and payload as file rows.
                     .on_mouse_down(MouseButton::Left, {
                         let target = target.clone();
@@ -4529,45 +4760,98 @@ impl FolderView {
                 v_flex()
                     .p_6()
                     .gap_4()
-                    .when(shown("quick"), |d| d.child(section(t!("Hızlı Erişim"))).child(pinned_grid).child(div().h_2()))
-                    .when(shown("drives"), |d| d.child(section(if cfg!(target_os = "macos") { t!("Birimler") } else { t!("Sürücüler") })).child(drive_grid))
-                    .when(has_devices, |d| d.child(div().h_2()).child(section(t!("Cihazlar"))).child(device_grid))
-                    .when(has_network, |d| d.child(div().h_2()).child(section(t!("Ağ konumları"))).child(network_grid))
-                    .when(has_tags, |d| d.child(div().h_2()).child(section(t!("Etiketler"))).child(tag_grid))
-                    .when(has_recent, |d| {
-                        d.child(div().h_2())
-                            .child(
-                                h_flex().max_w(px(900.)).justify_between().items_center().child(section(t!("Son kullanılanlar"))).child(
-                                    div()
-                                        .id("recent-clear")
+                    .when(shown("quick"), |d| {
+                        d.child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(section(t!("Hızlı Erişim")))
+                                .child(
+                                    h_flex()
+                                        .id("pin-add")
+                                        .gap_1()
                                         .px_2()
                                         .py_0p5()
+                                        .items_center()
                                         .rounded(theme::RADIUS_SM)
                                         .text_xs()
                                         .text_color(p.text_secondary)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(p.hover).text_color(p.text))
-                                        .tooltip(|w, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(if cfg!(target_os = "macos") {
-                                                t!("Listeyi boşaltır; sistemin son kullanılanlar listesine dokunulmaz")
-                                            } else {
-                                                t!("Listeyi boşaltır; Windows'un kendi son kullanılanlar listesine dokunulmaz")
+                                        .child(Icon::new(L::Plus).size(px(12.)))
+                                        .child(crate::i18n::tx("Ekle", "Add"))
+                                        .on_click(|_, _, cx| {
+                                            let pick = cx.background_spawn(async {
+                                                rf_mac::dialogs::pick(0, "Quick Access", rf_mac::dialogs::Pick::Folder)
+                                            });
+                                            cx.spawn(async move |cx| {
+                                                if let Some(folder) = pick.await {
+                                                    let _ = cx.update(|cx| {
+                                                        crate::settings::update(cx, |s| {
+                                                            let list = s.quick_access.get_or_insert_with(|| rf_mac::known_folders().into_iter().map(|(_, p)| p).collect());
+                                                            if !list.contains(&folder) {
+                                                                list.push(folder);
+                                                            }
+                                                        });
+                                                    });
+                                                }
                                             })
-                                            .build(w, cx)
-                                        })
-                                        .child(t!("Temizle"))
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-                                            crate::settings::update(cx, |s| s.recent_cleared_ms = now);
-                                            cx.notify();
-                                        })),
+                                            .detach();
+                                        }),
                                 ),
+                        )
+                        .child(pinned_grid)
+                    })
+                    .when(shown("drives"), |d| d.child(div().mt_2().child(section(if cfg!(target_os = "macos") { t!("Birimler") } else { t!("Sürücüler") }))).child(drive_grid))
+                    .when(has_devices, |d| d.child(div().mt_2().child(section(t!("Cihazlar")))).child(device_grid))
+                    .when(need_recent_fda, |d| {
+                        d.child(div().mt_2().child(section(t!("Son kullanılanlar"))))
+                            .child(
+                                h_flex()
+                                    .id("recent-fda")
+                                    .px_3()
+                                    .py_2()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(theme::RADIUS)
+                                    .bg(p.tile_bg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.tile_hover))
+                                    .child(Icon::new(L::ShieldCheck).size(px(16.)).text_color(p.accent))
+                                    .child(div().text_sm().child(crate::i18n::tx("Tam Disk Erişimi ver", "Grant Full Disk Access")))
+                                    .on_click(|_, _, _| rf_mac::open_full_disk_access_settings()),
+                            )
+                    })
+                    .when(has_recent, |d| {
+                        d.child(
+                                h_flex().mt_2().max_w(px(900.)).items_center().child(section(t!("Son kullanılanlar"))),
                             )
                             .child(recent_list)
                     }),
             )
             .into_any_element()
     }
+}
+
+pub(crate) fn win11_kind_for_path(path: &std::path::Path) -> &'static str {
+    static KNOWN: std::sync::OnceLock<Vec<(PathBuf, &'static str)>> = std::sync::OnceLock::new();
+    let list = KNOWN.get_or_init(|| {
+        let mut v = Vec::with_capacity(10);
+        v.push((PathBuf::from("/Applications"), "apps"));
+        if let Some(h) = dirs::home_dir() {
+            v.push((h.join("Applications"), "apps"));
+            v.push((h, "home"));
+        }
+        v.push((PathBuf::from("/"), "computer"));
+        if let Some(d) = dirs::desktop_dir() { v.push((d, "desktop")); }
+        if let Some(d) = dirs::download_dir() { v.push((d, "downloads")); }
+        if let Some(d) = dirs::document_dir() { v.push((d, "documents")); }
+        if let Some(d) = dirs::picture_dir() { v.push((d, "pictures")); }
+        if let Some(d) = dirs::audio_dir() { v.push((d, "music")); }
+        if let Some(d) = dirs::video_dir() { v.push((d, "videos")); }
+        v
+    });
+    list.iter().find(|(p, _)| p == path).map_or("folder", |(_, k)| *k)
 }
 
 /// Columns for a row of equal cards: as many as fit at `min` width, but enough that none is
@@ -4662,8 +4946,8 @@ mod tile_tests {
 }
 
 /// Files' "Git status" column text.
-fn git_label(s: rf_win::git::FileState) -> &'static str {
-    use rf_win::git::FileState::*;
+fn git_label(s: rf_mac::git::FileState) -> &'static str {
+    use rf_mac::git::FileState::*;
     match s {
         Modified => t!("Değiştirildi"),
         Added => t!("Eklendi"),
@@ -4675,8 +4959,8 @@ fn git_label(s: rf_win::git::FileState) -> &'static str {
     }
 }
 
-fn git_style(s: rf_win::git::FileState) -> (&'static str, Hsla) {
-    use rf_win::git::FileState::*;
+fn git_style(s: rf_mac::git::FileState) -> (&'static str, Hsla) {
+    use rf_mac::git::FileState::*;
     let c = |x: u32| -> Hsla { rgb(x).into() };
     match s {
         Modified => ("M", c(0xFF9F0A)),
@@ -4909,20 +5193,21 @@ mod gutter_tests {
 }
 
 pub(crate) fn open_in_background(path: PathBuf, cx: &mut App) {
+    crate::places::record_access(&path, false, cx);
     // (the name test first: it costs nothing, and `exists` on a place that has to wake up holds the UI thread)
-    if !rf_win::ftp::is_ftp(&path) && crate::nav_touch::may_hold_archive(&path) && !path.exists() && crate::archive_view::split(&path).is_some() {
+    if !rf_mac::ftp::is_ftp(&path) && crate::nav_touch::may_hold_archive(&path) && !path.exists() && crate::archive_view::split(&path).is_some() {
         // an item inside an archive: extract just it (Status Center), open the real file
         crate::archive_view::open_items(cx, vec![path]);
         return;
     }
     std::thread::spawn(move || {
         // FTP: download to a temp copy, then open that
-        let path = if rf_win::ftp::is_ftp(&path) {
+        let path = if rf_mac::ftp::is_ftp(&path) {
             let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
             let dir = std::env::temp_dir().join("Brysk-ftp");
             let _ = std::fs::create_dir_all(&dir);
             let local = dir.join(name);
-            if let Err(e) = rf_win::ftp::download(&path.to_string_lossy(), &local) {
+            if let Err(e) = rf_mac::ftp::download(&path.to_string_lossy(), &local) {
                 log::warn!("ftp download {path:?}: {e}");
                 return;
             }
@@ -4931,7 +5216,7 @@ pub(crate) fn open_in_background(path: PathBuf, cx: &mut App) {
             path
         };
         // (with the user's own program for the file's type when there is one: Settings > File types)
-        if let Err(e) = rf_win::openrules::open(&path) {
+        if let Err(e) = rf_mac::openrules::open(&path) {
             log::warn!("open {path:?}: {e}");
         }
     });
@@ -5075,15 +5360,15 @@ impl Render for FolderView {
             }))
             .on_action(cx.listener(|this, _: &Properties, _, cx| this.properties(cx)))
             .on_action(cx.listener(|this, _: &OpenWith, _, _| this.open_with()))
-            .on_action(cx.listener(|this, _: &CopyItems, window, cx| this.copy_to_clipboard(rf_win::fileops::Transfer::Copy, window, cx)))
-            .on_action(cx.listener(|this, _: &CutItems, window, cx| this.copy_to_clipboard(rf_win::fileops::Transfer::Move, window, cx)))
+            .on_action(cx.listener(|this, _: &CopyItems, window, cx| this.copy_to_clipboard(rf_mac::fileops::Transfer::Copy, window, cx)))
+            .on_action(cx.listener(|this, _: &CutItems, window, cx| this.copy_to_clipboard(rf_mac::fileops::Transfer::Move, window, cx)))
             .on_action(cx.listener(|this, _: &PasteItems, window, cx| this.paste(window, cx)))
             .on_action(cx.listener(|this, _: &PasteIntoSelected, window, cx| this.paste_into_selected(window, cx)))
             .on_action(cx.listener(|this, _: &MoveHere, _, cx| this.move_here(cx)))
             .on_action(cx.listener(|this, _: &DuplicateItems, _, cx| this.duplicate_items(cx)))
             .on_action(cx.listener(|this, _: &RevealInFinder, _, _| {
                 #[cfg(target_os = "macos")]
-                for path in this.selection_paths() { std::thread::spawn(move || { let _ = rf_win::shell::reveal(&path); }); }
+                for path in this.selection_paths() { std::thread::spawn(move || { let _ = rf_mac::shell::reveal(&path); }); }
                 #[cfg(not(target_os = "macos"))]
                 let _ = this;
             }))
@@ -5206,7 +5491,7 @@ mod double_click_tests {
 #[cfg(test)]
 mod known_kind_tests {
     use super::{KnownKind, known_kind};
-    use rf_win::known::KnownFolder;
+    use rf_mac::known::KnownFolder;
 
     #[test]
     fn pictures_and_downloads_are_recognised() {
@@ -5327,7 +5612,7 @@ impl FolderView {
 }
 
 /// Tells Windows which effect to show under the pointer ("Move to", "Copy to") for files dragged over a drop target whose folder is
-/// `dir`: what the drop will do there (`rf_win::dnd::default_transfer`: the same drive moves, another drive copies). Every drop target
+/// `dir`: what the drop will do there (`rf_mac::dnd::default_transfer`: the same drive moves, another drive copies). Every drop target
 /// says it for its own folder (issue 54: dragging from W: onto the tree's D: row said "Move" and copied: the tree said nothing, and
 /// the list's last word, W: onto W:, stayed).
 pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path) {
@@ -5335,11 +5620,11 @@ pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path) {
     { let _ = (paths, dir); }
     #[cfg(not(target_os = "macos"))]
     {
-    let t = rf_win::dnd::default_transfer(paths, dir, false, false);
+    let t = rf_mac::dnd::default_transfer(paths, dir, false, false);
     log::debug!("drag over {}: {t:?} ({} item(s), the first {:?})", dir.display(), paths.len(), paths.first());
-    gpui_windows::dnd_hint::set(match t {
-        rf_win::fileops::Transfer::Move => gpui_windows::dnd_hint::MOVE,
-        rf_win::fileops::Transfer::Copy => gpui_windows::dnd_hint::COPY,
+    crate::gpui_windows::dnd_hint::set(match t {
+        rf_mac::fileops::Transfer::Move => crate::gpui_windows::dnd_hint::MOVE,
+        rf_mac::fileops::Transfer::Copy => crate::gpui_windows::dnd_hint::COPY,
     });
     }
 }

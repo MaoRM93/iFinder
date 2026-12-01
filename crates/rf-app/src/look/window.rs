@@ -44,7 +44,7 @@ pub(crate) fn hwnd_of(window: &Window) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-        // `rf_win::window`/`look::win` on macOS take the NSView pointer and reach its NSWindow.
+        // `rf_mac::window`/`look::win` on macOS take the NSView pointer and reach its NSWindow.
         Ok(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr() as isize,
         _ => 0,
     }
@@ -69,7 +69,7 @@ pub struct LookWindow {
     /// Her yüklemede artar: içerik geçiş animasyonu yeniden başlar.
     load_gen: u64,
     /// Otomatik yeniden yükleme: dosyanın klasörü izlenir.
-    _watch: Option<rf_win::watch::DirWatch>,
+    _watch: Option<rf_mac::watch::DirWatch>,
     _watch_task: Option<Task<()>>,
     focus: FocusHandle,
     _hide: Option<Task<()>>,
@@ -233,7 +233,7 @@ impl LookWindow {
         self.viewer.cleanup();
         self._loading = None;
         self.busy = false;
-        if cfg!(target_os = "macos") || rf_win::drives::slow_to_read(&self.path) {
+        if cfg!(target_os = "macos") || rf_mac::drives::slow_to_read(&self.path) {
             self.load_in_background(resize, window, cx);
             return;
         }
@@ -277,7 +277,7 @@ impl LookWindow {
             let b = window.bounds();
             let cur = (f32::from(b.size.width), f32::from(b.size.height));
             // (a size the user dragged to is recorded by the bounds observer, see `new`)
-            let w = rf_win::look::win::work_area_of(self.hwnd);
+            let w = rf_mac::look::win::work_area_of(self.hwnd);
             let work = Rect { x: w[0], y: w[1], w: w[2], h: w[3] };
             let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
             let old = Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: cur.0, h: cur.1 };
@@ -288,7 +288,7 @@ impl LookWindow {
             // borrowed"); the window then grows but the content stays at the old size. A task runs
             // after the update, when the size change reaches GPUI normally.
             let (hwnd, rect, scale) = (self.hwnd, [r.x, r.y, r.w, r.h], window.scale_factor());
-            cx.spawn(async move |_, _| rf_win::look::win::set_rect(hwnd, rect, scale)).detach();
+            cx.spawn(async move |_, _| rf_mac::look::win::set_rect(hwnd, rect, scale)).detach();
             self.programmatic = size;
         }
         self.title = prepared.title.into();
@@ -311,7 +311,7 @@ impl LookWindow {
         let Some(dir) = self.path.parent().map(|d| d.to_path_buf()) else { return };
         let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
-        let Ok(w) = rf_win::watch::watch_dir(&dir, Duration::from_millis(300), move || {
+        let Ok(w) = rf_mac::watch::watch_dir(&dir, Duration::from_millis(300), move || {
             let _ = tx.unbounded_send(());
         }) else {
             return;
@@ -349,7 +349,7 @@ impl LookWindow {
 
     pub(crate) fn set_topmost(&mut self, on: bool, cx: &mut Context<Self>) {
         self.topmost = on;
-        rf_win::look::win::set_topmost(self.hwnd, on);
+        rf_mac::look::win::set_topmost(self.hwnd, on);
         cx.notify();
     }
 
@@ -374,7 +374,7 @@ impl LookWindow {
             let mut away = BarAway::default();
             loop {
                 cx.background_executor().timer(BAR_WATCH).await;
-                let over = rf_win::look::win::pointer_in_top_strip(hwnd, strip);
+                let over = rf_mac::look::win::pointer_in_top_strip(hwnd, strip);
                 let go_on = this.update(cx, |v, cx| {
                     if !v.chrome_shown {
                         return false;
@@ -395,15 +395,15 @@ impl LookWindow {
 
     fn open_file(&self) {
         let p = self.path.clone();
-        rf_win::sta::run(move |_| {
+        rf_mac::sta::run(move |_| {
             crate::open_rules_page::follow_file();
-            if let Err(e) = rf_win::openrules::open(&p) {
+            if let Err(e) = rf_mac::openrules::open(&p) {
                 log::warn!("look open: {e:#}");
             }
         });
     }
 
-    /// The native share sheet for the shown file, over DirectLook's window (`rf_win::share`, issue 48).
+    /// The native share sheet for the shown file, over DirectLook's window (`rf_mac::share`, issue 48).
     fn share(&self, window: &Window, cx: &mut App) {
         let hwnd = hwnd_of(window);
         let anchor = self.share_anchor.get().map(|b| [b.origin.x.into(), b.origin.y.into(), b.size.width.into(), b.size.height.into()]);
@@ -412,8 +412,8 @@ impl LookWindow {
 
     fn open_with(&self) {
         let p = self.path.clone();
-        rf_win::sta::run(move |_| {
-            if let Err(e) = rf_win::shell::open_with(&p) {
+        rf_mac::sta::run(move |_| {
+            if let Err(e) = rf_mac::shell::open_with(&p) {
                 log::warn!("look open with: {e:#}");
             }
         });
@@ -429,8 +429,8 @@ impl LookWindow {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         }
-        rf_win::sta::run(move |owner| {
-            if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
+        rf_mac::sta::run(move |owner| {
+            if let Err(e) = rf_mac::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("look drag: {e:#}");
             }
         });
@@ -513,6 +513,8 @@ impl LookWindow {
                     .id("look-bar")
                     .flex_1()
                     .min_w_0()
+                    .pl_3()
+                    .pr_2()
                     .gap_2()
                     .items_center()
                     .justify_between()

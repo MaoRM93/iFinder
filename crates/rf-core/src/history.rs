@@ -178,7 +178,14 @@ fn unc_share_root(p: &Path) -> Option<PathBuf> {
 pub fn display_name(p: &Path) -> String {
     match p.file_name() {
         Some(n) => redact_credentials(&n.to_string_lossy()),
-        None => redact_credentials(p.to_string_lossy().trim_end_matches(['\\', '/'])),
+        None => {
+            let s = p.to_string_lossy();
+            if s == "/" {
+                "/".to_string()
+            } else {
+                redact_credentials(s.trim_end_matches(['\\', '/']))
+            }
+        }
     }
 }
 
@@ -379,9 +386,8 @@ mod tests {
     #[test]
     fn non_ascii_paths_do_not_panic() {
         let up = |s: &str| Location::Path(PathBuf::from(s)).parent();
-        assert_eq!(up(r"C:\Öğrenci\x"), Some(Location::Path(PathBuf::from(r"C:\Öğrenci"))));
-        assert_eq!(up(r"C:\aaç"), Some(Location::Path(PathBuf::from(r"C:\"))));
-        assert_eq!(up(r"\\wsl.localhost\Ubuntu"), Some(Location::Home));
+        assert_eq!(up("/Öğrenci/x"), Some(Location::Path(PathBuf::from("/Öğrenci"))));
+        assert_eq!(up("/aaç"), Some(Location::Path(PathBuf::from("/"))));
         assert_eq!(up("ftp://host"), Some(Location::Home));
     }
 
@@ -391,15 +397,6 @@ mod tests {
         assert_eq!(redact_credentials("ftp://u@h/x"), "ftp://u@h/x");
         assert_eq!(redact_credentials("u:pw@h"), "u@h");
         assert_eq!(redact_credentials(r"C:\a@b:c"), r"C:\a@b:c");
-    }
-
-    #[test]
-    fn unc_up() {
-        let up = |s: &str| Location::Path(PathBuf::from(s)).parent();
-        assert_eq!(up(r"\\nas\share"), Some(Location::Path(PathBuf::from(r"\\nas"))));
-        assert_eq!(up(r"\\nas\share\"), Some(Location::Path(PathBuf::from(r"\\nas"))));
-        assert_eq!(up(r"\\nas\share\dir"), Some(Location::Path(PathBuf::from(r"\\nas\share\"))));
-        assert_eq!(up(r"C:\x"), Some(Location::Path(PathBuf::from(r"C:\"))));
     }
 
     #[test]
@@ -418,12 +415,12 @@ mod tests {
 
     #[test]
     fn parent_of_root_is_home() {
-        assert_eq!(Location::Path("C:\\".into()).parent(), Some(Location::Home));
+        assert_eq!(Location::Path("/".into()).parent(), Some(Location::Home));
         assert_eq!(
-            Location::Path("C:\\Users".into()).parent(),
-            Some(Location::Path("C:\\".into()))
+            Location::Path("/Users".into()).parent(),
+            Some(Location::Path("/".into()))
         );
-        assert_eq!(display_name(Path::new("C:\\")), "C:");
+        assert_eq!(display_name(Path::new("/")), "/");
     }
 
     #[test]
@@ -659,15 +656,15 @@ mod came_from_tests {
 
     #[test]
     fn the_folder_one_came_out_of_is_named_in_the_folder_it_is_in() {
-        assert_eq!(came_from(&at(r"C:\A\B"), &at(r"C:\A")), Some("B".to_string()));
-        assert_eq!(came_from(&at(r"C:\A\B\"), &at(r"c:\a\")), Some("B".to_string()), "however the two are spelled");
-        assert_eq!(came_from(&at(r"C:\A"), &at(r"C:\")), Some("A".to_string()), "out of a folder in a drive's root");
+        assert_eq!(came_from(&at("/A/B"), &at("/A")), Some("B".to_string()));
+        assert_eq!(came_from(&at("/A/B/"), &at("/a/")), Some("B".to_string()), "however the two are spelled");
+        assert_eq!(came_from(&at("/A"), &at("/")), Some("A".to_string()), "out of a folder in root");
         // back to another place: nothing to select
-        assert_eq!(came_from(&at(r"C:\A\B"), &at(r"C:\X")), None);
-        assert_eq!(came_from(&at(r"C:\A\B\C"), &at(r"C:\A")), None, "two levels up is not the folder it is in");
-        assert_eq!(came_from(&at(r"C:\A"), &at(r"C:\A\B")), None, "forward into a folder");
-        assert_eq!(came_from(&at(r"C:\A\B"), &Location::Home), None);
-        assert_eq!(came_from(&Location::Home, &at(r"C:\A")), None);
-        assert_eq!(came_from(&at(r"C:\"), &at(r"C:\")), None, "a drive's root has no name");
+        assert_eq!(came_from(&at("/A/B"), &at("/X")), None);
+        assert_eq!(came_from(&at("/A/B/C"), &at("/A")), None, "two levels up is not the folder it is in");
+        assert_eq!(came_from(&at("/A"), &at("/A/B")), None, "forward into a folder");
+        assert_eq!(came_from(&at("/A/B"), &Location::Home), None);
+        assert_eq!(came_from(&Location::Home, &at("/A")), None);
+        assert_eq!(came_from(&at("/"), &at("/")), None, "root has no name");
     }
 }

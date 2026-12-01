@@ -1,14 +1,8 @@
 #!/bin/sh
-# Builds Brysk for macOS: the binaries, the Info.plist, and an ad-hoc signature
-# (replace `-` with a Developer ID to ship it). A debug build by default; releases go
-# through scripts/package-macos.sh.
-#
-#   scripts/build-macos.sh            # debug → target/Brysk Debug.app (isolated from release)
+# Builds iFinder for macOS: the binaries, Info.plist, icon, and signature.
+#   scripts/build-macos.sh            # debug → target/iFinder Debug.app
 #   PROFILE=release scripts/build-macos.sh
 #   CODESIGN_ID="Developer ID Application: …" scripts/build-macos.sh
-#
-# An ad-hoc build runs from anywhere, but Gatekeeper will not accept a downloaded copy; a
-# notarised build is the packaging milestone that follows.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -18,103 +12,103 @@ case "$PROFILE" in
     release) CARGO_PROFILE=release; PROFILE_DIR=release ;;
     *) CARGO_PROFILE="$PROFILE"; PROFILE_DIR="$PROFILE" ;;
 esac
-APP="target/Brysk Debug.app"
+
+FULL_VERSION="$(tr -d '[:space:]' < packaging/macos/VERSION)"
+BUILD_NUM="${FULL_VERSION##*.}"
+
+APP="target/iFinder Debug.app"
 if [ "$PROFILE_DIR" != debug ]; then
-    APP="target/$PROFILE_DIR/Brysk.app"
+    APP="target/$PROFILE_DIR/iFinder.app"
 fi
+APP="${IFINDER_APP_OUTPUT:-$APP}"
 BIN="target/$PROFILE_DIR"
 UNIVERSAL="${UNIVERSAL:-0}"
 ./scripts/prepare-sparkle.sh
 
 if [ "$UNIVERSAL" = "1" ]; then
-    # One .app for Apple silicon and Intel. Rust needs the second target once:
-    #   rustup target add x86_64-apple-darwin
     for target in aarch64-apple-darwin x86_64-apple-darwin; do
-        cargo build --profile "$CARGO_PROFILE" --target "$target" -p rf-app -p rf-mac --bin brysk --bin directlook --bin brysk-finder-agent
+        cargo build --profile "$CARGO_PROFILE" --target "$target" -p rf-app -p rf-mac --bin ifinder --bin directlook --bin ifinder-finder-agent
     done
     mkdir -p "$BIN"
-    lipo -create -output "$BIN/brysk" "target/aarch64-apple-darwin/$PROFILE_DIR/brysk" "target/x86_64-apple-darwin/$PROFILE_DIR/brysk"
+    lipo -create -output "$BIN/ifinder" "target/aarch64-apple-darwin/$PROFILE_DIR/ifinder" "target/x86_64-apple-darwin/$PROFILE_DIR/ifinder"
     lipo -create -output "$BIN/directlook" "target/aarch64-apple-darwin/$PROFILE_DIR/directlook" "target/x86_64-apple-darwin/$PROFILE_DIR/directlook"
-    lipo -create -output "$BIN/brysk-finder-agent" "target/aarch64-apple-darwin/$PROFILE_DIR/brysk-finder-agent" "target/x86_64-apple-darwin/$PROFILE_DIR/brysk-finder-agent"
+    lipo -create -output "$BIN/ifinder-finder-agent" "target/aarch64-apple-darwin/$PROFILE_DIR/ifinder-finder-agent" "target/x86_64-apple-darwin/$PROFILE_DIR/ifinder-finder-agent"
 else
-    cargo build --profile "$CARGO_PROFILE" -p rf-app -p rf-mac --bin brysk --bin directlook --bin brysk-finder-agent
+    cargo build --profile "$CARGO_PROFILE" -p rf-app -p rf-mac --bin ifinder --bin directlook --bin ifinder-finder-agent
 fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-# MIT: the copyright and permission notice travel with the binary.
 cp LICENSE NOTICE "$APP/Contents/Resources/"
 cp packaging/macos/Sparkle-LICENSE "$APP/Contents/Resources/"
 mkdir -p "$APP/Contents/Frameworks"
 ditto target/sparkle/Sparkle.framework "$APP/Contents/Frameworks/Sparkle.framework"
+xattr -cr "$APP"
 ./scripts/sign-sparkle.sh "$APP"
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
-cp "$BIN/brysk" "$APP/Contents/MacOS/brysk"
+cp "$BIN/ifinder" "$APP/Contents/MacOS/ifinder"
 if [ "$PROFILE_DIR" != debug ]; then
-    cp "$BIN/brysk-finder-agent" "$APP/Contents/MacOS/brysk-finder-agent"
+    cp "$BIN/ifinder-finder-agent" "$APP/Contents/MacOS/ifinder-finder-agent"
     mkdir -p "$APP/Contents/Library/LaunchAgents"
-    cp packaging/macos/com.rexmont.brysk.finder-agent.plist "$APP/Contents/Library/LaunchAgents/"
+    cp packaging/macos/com.ifinder.app.finder-agent.plist "$APP/Contents/Library/LaunchAgents/"
 fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-# DirectLook is an app of its own (a nested agent bundle): run as a bare binary inside
-# Brysk.app, LaunchServices registers it as Brysk and `open Brysk.app` then
-# activates the invisible helper instead of starting the file manager.
 HELPER="$APP/Contents/Helpers/DirectLook.app"
 mkdir -p "$HELPER/Contents/MacOS" "$HELPER/Contents/Resources"
 cp packaging/macos/DirectLook-Info.plist "$HELPER/Contents/Info.plist"
 cp "$BIN/directlook" "$HELPER/Contents/MacOS/directlook"
-# The nested bundle is distributed as its own app, so it carries its own notice too.
 cp LICENSE NOTICE "$HELPER/Contents/Resources/"
 
+for PLIST in "$APP/Contents/Info.plist" "$HELPER/Contents/Info.plist"; do
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $FULL_VERSION" "$PLIST"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$PLIST"
+done
+
 if [ "$PROFILE_DIR" = debug ]; then
-    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.rexmont.brysk.debug" "$APP/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleName Brysk Debug" "$APP/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Brysk Debug" "$APP/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.ifinder.app.debug" "$APP/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName iFinder Debug" "$APP/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName iFinder Debug" "$APP/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :SUEnableAutomaticChecks false" "$APP/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.rexmont.brysk.debug.directlook" "$HELPER/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.ifinder.app.debug.directlook" "$HELPER/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleName DirectLook Debug" "$HELPER/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName DirectLook Debug" "$HELPER/Contents/Info.plist"
 fi
 
-# The icon is optional: `packaging/macos/Brysk.icns` when it exists.
-if [ -f packaging/macos/Brysk.icns ]; then
+if [ -f packaging/macos/iFinder.icns ]; then
     for BUNDLE in "$APP" "$HELPER"; do
-        cp packaging/macos/Brysk.icns "$BUNDLE/Contents/Resources/Brysk.icns"
-        /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string Brysk" "$BUNDLE/Contents/Info.plist"
+        cp packaging/macos/iFinder.icns "$BUNDLE/Contents/Resources/iFinder.icns"
+        /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string iFinder" "$BUNDLE/Contents/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile iFinder" "$BUNDLE/Contents/Info.plist"
     done
 fi
 
-# A native background layer avoids the legacy icon's inset tile in modern macOS lists.
-# Keep the existing ICNS for older systems and builds with only Command Line Tools.
-if [ -d packaging/macos/Brysk.icon ] && xcrun --find actool >/dev/null 2>&1 &&
-    xcrun actool --version --output-format human-readable-text | awk '/^short-bundle-version:/ { found = ($2 + 0 >= 26) } END { exit !found }'; then
-    ICON_BUILD=$(mktemp -d)
-    trap 'rm -rf "$ICON_BUILD"' EXIT
-    xcrun actool packaging/macos/Brysk.icon --compile "$ICON_BUILD" --platform macosx \
-        --minimum-deployment-target 13.0 --app-icon Brysk \
-        --output-partial-info-plist "$ICON_BUILD/icon-info.plist" --output-format human-readable-text
-    for BUNDLE in "$APP" "$HELPER"; do
-        cp "$ICON_BUILD/Assets.car" "$BUNDLE/Contents/Resources/Assets.car"
-        /usr/libexec/PlistBuddy -c "Add :CFBundleIconName string Brysk" "$BUNDLE/Contents/Info.plist"
-    done
+if [ -z "${CODESIGN_ID:-}" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q '"iFinder Local Signing"'; then
+    CODESIGN_ID="iFinder Local Signing"
 fi
 
-# Mach-O binaries only; the ad-hoc identity is enough for local use.
 if [ -n "${CODESIGN_ID:-}" ]; then
-    # A Developer ID build: hardened runtime, which notarisation requires.
-    SIGN_FLAGS="--force --options runtime --timestamp"
+    case "$CODESIGN_ID" in
+    "Developer ID Application:"*)
+        SIGN_FLAGS="--force --options runtime --timestamp" ;;
+    *) SIGN_FLAGS="--force" ;;
+    esac
 else
+    if [ "$PROFILE_DIR" != debug ]; then
+        echo "Release builds require a persistent CODESIGN_ID to preserve macOS privacy permissions." >&2
+        exit 2
+    fi
     SIGN_FLAGS="--force"
 fi
+xattr -cr "$APP"
 # shellcheck disable=SC2086
 codesign $SIGN_FLAGS --sign "${CODESIGN_ID:--}" "$APP/Contents/Helpers/DirectLook.app"
 if [ "$PROFILE_DIR" != debug ]; then
     # shellcheck disable=SC2086
-    codesign $SIGN_FLAGS --sign "${CODESIGN_ID:--}" --identifier com.rexmont.brysk.finder-agent "$APP/Contents/MacOS/brysk-finder-agent"
+    codesign $SIGN_FLAGS --sign "${CODESIGN_ID:--}" --identifier com.ifinder.app.finder-agent "$APP/Contents/MacOS/ifinder-finder-agent"
 fi
 # shellcheck disable=SC2086
 codesign $SIGN_FLAGS --sign "${CODESIGN_ID:--}" "$APP"
 
-echo "built $APP"
+echo "built $APP (version $FULL_VERSION)"
 echo "run: open \"$APP\" --args /Users/you"

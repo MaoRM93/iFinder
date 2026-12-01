@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use futures::channel::oneshot;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
-use rf_win::ctxmenu::MenuOutcome;
-use rf_win::fileops::{self, Transfer};
+use rf_mac::ctxmenu::MenuOutcome;
+use rf_mac::fileops::{self, Transfer};
 
 use crate::folder_view::FolderView;
-use rf_win::ctxmenu::ExtraItem;
+use rf_mac::ctxmenu::ExtraItem;
 
 const MENU_NEW_TAB: u32 = 1;
 const MENU_PIN: u32 = 2;
@@ -226,8 +226,8 @@ impl FolderView {
             return;
         }
         // OpenClipboard can wait on other apps: never on the UI thread.
-        rf_win::sta::run(move |owner| {
-            if let Err(e) = rf_win::clipboard::set_files(owner, &paths, kind) {
+        rf_mac::sta::run(move |owner| {
+            if let Err(e) = rf_mac::clipboard::set_files(owner, &paths, kind) {
                 log::warn!("clipboard: {e:#}");
             }
         });
@@ -257,7 +257,7 @@ impl FolderView {
         let paths: Vec<PathBuf> = self
             .selection_paths()
             .into_iter()
-            .filter(|p| rf_win::rotate::can_rotate(p) && crate::archive_view::split(p).is_none())
+            .filter(|p| rf_mac::rotate::can_rotate(p) && crate::archive_view::split(p).is_none())
             .collect();
         if paths.is_empty() {
             return;
@@ -265,7 +265,7 @@ impl FolderView {
         let task = cx.background_spawn(async move {
             let mut errors = Vec::new();
             for p in &paths {
-                if let Err(e) = rf_win::rotate::rotate(p, clockwise) {
+                if let Err(e) = rf_mac::rotate::rotate(p, clockwise) {
                     errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
                 }
             }
@@ -319,12 +319,12 @@ impl FolderView {
             return;
         }
         let Some(dir) = self.current_dir() else { return };
-        if rf_win::ftp::is_ftp(&dir) {
+        if rf_mac::ftp::is_ftp(&dir) {
             return;
         }
         let (tx, rx) = oneshot::channel();
-        rf_win::sta::run(move |owner| {
-            let _ = tx.send(rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
+        rf_mac::sta::run(move |owner| {
+            let _ = tx.send(rf_mac::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
         });
         cx.spawn(async move |this, cx| {
             let Ok(Some((paths, _))) = rx.await else { return };
@@ -333,8 +333,8 @@ impl FolderView {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Kısayol".into());
                     let (base, ext) = shortcut_name(&name, false);
                     // never overwrite: the platform's unique name ("x (2).lnk" / "x bağlantısı 2")
-                    let link = rf_win::fileops::unique_name(&dir, &base, ext);
-                    if let Err(e) = rf_win::shortcut::create(&link, &p) {
+                    let link = rf_mac::fileops::unique_name(&dir, &base, ext);
+                    if let Err(e) = rf_mac::shortcut::create(&link, &p) {
                         log::warn!("shortcut {link:?}: {e:#}");
                     }
                 }
@@ -366,17 +366,17 @@ impl FolderView {
     fn paste_to_kind(&mut self, dir: PathBuf, force: Option<Transfer>, cx: &mut Context<Self>) {
         // GetClipboardData can block on a slow source app (delayed rendering).
         let (tx, rx) = oneshot::channel();
-        rf_win::sta::run(move |owner| {
-            let _ = tx.send(rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
+        rf_mac::sta::run(move |owner| {
+            let _ = tx.send(rf_mac::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
         });
-        if rf_win::ftp::is_ftp(&dir) {
+        if rf_mac::ftp::is_ftp(&dir) {
             // FTP: upload the clipboard files (folders are skipped), then refresh
             let url = dir.to_string_lossy().into_owned();
             cx.spawn(async move |this, cx| {
                 if let Ok(Some((paths, _))) = rx.await {
                     let work = cx.background_spawn(async move {
                         for p in paths.iter().filter(|p| p.is_file()) {
-                            if let Err(e) = rf_win::ftp::upload(p, &url) {
+                            if let Err(e) = rf_mac::ftp::upload(p, &url) {
                                 log::warn!("ftp upload {p:?}: {e}");
                             }
                         }
@@ -391,8 +391,8 @@ impl FolderView {
         cx.spawn(async move |this, cx| {
             let clip = rx.await.ok().flatten();
             // No files with paths: files that live only in the program that copied them (a remote desktop session, a tool that
-            // carries the clipboard between PCs) are pasted from that program's own data (`rf_win::vfiles`).
-            if clip.is_none() && !rf_win::vfiles::clipboard_has() {
+            // carries the clipboard between PCs) are pasted from that program's own data (`rf_mac::vfiles`).
+            if clip.is_none() && !rf_mac::vfiles::clipboard_has() {
                 return;
             }
             let _ = cx.update(|cx| {
@@ -734,7 +734,7 @@ impl FolderView {
             vec![
                 item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")),
                 item(MENU_NEW_TEXT, t!("Yeni metin belgesi")),
-                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: rf_win::clipboard::can_paste() },
+                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: rf_mac::clipboard::can_paste() },
                 item(MENU_TERMINAL, t!("Terminalde aç")),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
             ]
@@ -780,13 +780,13 @@ impl FolderView {
         let paste_dir_ui = dir.clone();
         let (tx, rx) = oneshot::channel::<(MenuOutcome, Option<(Vec<PathBuf>, Transfer)>)>();
         // Read Shift here: the shell thread has its own input state.
-        let extended = rf_win::input::shift_down();
-        rf_win::sta::run(move |owner| {
-            let pt = rf_win::input::cursor_pos();
+        let extended = rf_mac::input::shift_down();
+        rf_mac::sta::run(move |owner| {
+            let pt = rf_mac::input::cursor_pos();
             let r = if background {
-                rf_win::ctxmenu::show_for_background(owner, &dir, pt, extended, &extra)
+                rf_mac::ctxmenu::show_for_background(owner, &dir, pt, extended, &extra)
             } else {
-                rf_win::ctxmenu::show_for_items(owner, &items, pt, extended, &extra)
+                rf_mac::ctxmenu::show_for_items(owner, &items, pt, extended, &extra)
             };
             let r = r.unwrap_or_else(|e| {
                 log::warn!("context menu: {e:#}");
@@ -794,7 +794,7 @@ impl FolderView {
             });
             // Read the clipboard right here on the shell thread; the UI starts the transfer.
             let clip = if r == MenuOutcome::Custom(MENU_PASTE) {
-                rf_win::clipboard::get_files(owner).ok().flatten()
+                rf_mac::clipboard::get_files(owner).ok().flatten()
             } else {
                 None
             };
@@ -806,7 +806,7 @@ impl FolderView {
                 MenuOutcome::Custom(MENU_PASTE) => {
                     if let Some((paths, kind)) = clip {
                         crate::status_center::transfer(cx, kind, paths, paste_dir_ui.clone());
-                    } else if rf_win::vfiles::clipboard_has() {
+                    } else if rf_mac::vfiles::clipboard_has() {
                         crate::status_center::paste_virtual(cx, paste_dir_ui.clone(), |_, _| {});
                     }
                 }
@@ -820,7 +820,7 @@ impl FolderView {
                 MenuOutcome::Custom(MENU_TERMINAL) => {
                     let d = target_dir.clone();
                     std::thread::spawn(move || {
-                        let _ = rf_win::shell::open_terminal(&d);
+                        let _ = rf_mac::shell::open_terminal(&d);
                     });
                 }
                 MenuOutcome::Custom(MENU_NEW_TAB) => {
@@ -894,8 +894,8 @@ pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         }
-        rf_win::sta::run(move |owner| {
-            if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
+        rf_mac::sta::run(move |owner| {
+            if let Err(e) = rf_mac::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("drag: {e:#}");
             }
         });
@@ -909,21 +909,21 @@ impl FolderView {
         #[cfg(target_os = "macos")]
         if dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) {
             crate::status_center::start(cx, t!("Şununla aç").into(), move |_| {
-                for path in sources { rf_win::shell::open_with_app(&path, &dest)?; }
+                for path in sources { rf_mac::shell::open_with_app(&path, &dest)?; }
                 Ok(true)
             });
             return;
         }
-        if sources.is_empty() || rf_win::dnd::is_invalid_drop(&sources, &dest) {
+        if sources.is_empty() || rf_mac::dnd::is_invalid_drop(&sources, &dest) {
             return;
         }
         let (ctrl, shift) = {
             #[cfg(target_os = "macos")]
-            { (rf_win::input::alt_down(), rf_win::input::cmd_down()) }
+            { (rf_mac::input::alt_down(), rf_mac::input::cmd_down()) }
             #[cfg(not(target_os = "macos"))]
-            { (rf_win::input::ctrl_down(), rf_win::input::shift_down()) }
+            { (rf_mac::input::ctrl_down(), rf_mac::input::shift_down()) }
         };
-        let kind = rf_win::dnd::default_transfer(&sources, &dest, ctrl, shift);
+        let kind = rf_mac::dnd::default_transfer(&sources, &dest, ctrl, shift);
         crate::status_center::transfer(cx, kind, sources, dest);
     }
 
@@ -940,9 +940,9 @@ impl FolderView {
             })
             .collect();
         let (tx, rx) = oneshot::channel::<Option<u32>>();
-        rf_win::sta::run(move |owner| {
-            let pt = rf_win::input::cursor_pos();
-            let _ = tx.send(rf_win::ctxmenu::show_simple(owner, pt, &items));
+        rf_mac::sta::run(move |owner| {
+            let pt = rf_mac::input::cursor_pos();
+            let _ = tx.send(rf_mac::ctxmenu::show_simple(owner, pt, &items));
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Some(id)) = rx.await {
@@ -984,11 +984,14 @@ impl FolderView {
             return;
         }
         let (tx, rx) = oneshot::channel::<Option<String>>();
+        for (file, is_dir) in self.selection_with_kind() {
+            crate::places::record_access(&file, is_dir, cx);
+        }
         let started = program.clone();
         std::thread::spawn(move || {
             let mut failed = None;
             for f in &files {
-                if let Err(e) = rf_win::openrules::open_in(&started, f) {
+                if let Err(e) = rf_mac::openrules::open_in(&started, f) {
                     log::warn!("open with {started:?}: {e:#}");
                     failed = Some(format!("{e:#}"));
                     break;
@@ -1015,8 +1018,8 @@ impl FolderView {
 
     pub fn open_with(&self) {
         if let Some(p) = self.selection_paths().into_iter().next() {
-            rf_win::sta::run(move |_| {
-                let _ = rf_win::shell::open_with(&p);
+            rf_mac::sta::run(move |_| {
+                let _ = rf_mac::shell::open_with(&p);
             });
         }
     }

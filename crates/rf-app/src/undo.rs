@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use gpui_kit::*;
 use parking_lot::Mutex;
-use rf_win::fileops::Transfer;
+use rf_mac::fileops::Transfer;
 
 #[derive(Debug, Clone)]
 pub enum UndoOp {
@@ -198,7 +198,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
         UndoOp::Renamed { from, to } => {
             let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             crate::status_center::start(cx, format!("{} {name}", t!("Geri alınıyor: yeniden adlandırma →")), move |_| {
-                rf_win::fileops::rename(&to, &name)
+                rf_mac::fileops::rename(&to, &name)
             });
         }
         UndoOp::Created { path } => crate::status_center::delete_ex(cx, vec![path], false, false),
@@ -210,7 +210,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
             {
                 crate::status_center::start(cx, t!("Geri alınıyor: taşıma").into(), move |_| {
                     for (original, moved) in pairs.into_iter().rev() {
-                        rf_win::fastcopy::move_back(&moved, &original)?;
+                        rf_mac::fastcopy::move_back(&moved, &original)?;
                     }
                     Ok(true)
                 });
@@ -234,7 +234,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
             crate::status_center::start(cx, format!("{} {}", t!("Geri dönüşüm kutusundan geri yükleniyor:"), crate::i18n::items(n)), move |_| {
                 // Directly by path: the Finder's Trash cannot be listed without Full Disk
                 // Access, but a known path can be moved back.
-                rf_win::recycle::restore_pairs(&pairs)?;
+                rf_mac::recycle::restore_pairs(&pairs)?;
                 Ok(true)
             });
         }
@@ -260,7 +260,7 @@ pub fn redo(cx: &mut App) {
         UndoOp::Renamed { from, to } => {
             let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             crate::status_center::start(cx, format!("{} {name}", t!("Yineleniyor: yeniden adlandırma →")), move |_| {
-                rf_win::fileops::rename(&from, &name)
+                rf_mac::fileops::rename(&from, &name)
             });
         }
         UndoOp::Created { .. } => {}

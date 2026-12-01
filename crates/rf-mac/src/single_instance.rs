@@ -33,9 +33,9 @@ impl Drop for InstanceGuard {
 /// Separate default channels for debug and release; `RUSTYFILES_INSTANCE` can override either.
 pub fn instance_name() -> String {
     match std::env::var("RUSTYFILES_INSTANCE") {
-        Ok(n) if !n.is_empty() => format!("Brysk-{n}"),
-        _ if cfg!(debug_assertions) => "Brysk-Debug".to_string(),
-        _ => "Brysk".to_string(),
+        Ok(n) if !n.is_empty() => format!("iFinder-{n}"),
+        _ if cfg!(debug_assertions) => "iFinder-Debug".to_string(),
+        _ => "iFinder".to_string(),
     }
 }
 
@@ -136,11 +136,17 @@ pub fn serve_app(app: &str, on_message: impl Fn(String) + Send + Sync + 'static)
     });
 }
 
+const MAX_IPC_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
 pub(crate) fn read_message(mut s: impl std::io::Read) -> Option<String> {
     use std::io::Read;
     let mut len = [0u8; 4];
     s.read_exact(&mut len).ok()?;
-    let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
+    let n = u32::from_be_bytes(len) as usize;
+    if n > MAX_IPC_MESSAGE_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; n];
     s.read_exact(&mut buf).ok()?;
     String::from_utf8(buf).ok()
 }

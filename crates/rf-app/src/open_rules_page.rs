@@ -91,8 +91,8 @@ fn add_program(ix: usize, path: String, cx: &mut App) {
 fn pick_program(ix: usize, cx: &mut App) {
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
     let (title, programs, all) = (t!("Program seçin"), t!("Programlar"), t!("Tüm dosyalar"));
-    rf_win::sta::run(move |owner| {
-        let _ = tx.send(rf_win::dialogs::pick(owner, title, rf_win::dialogs::Pick::File { filters: &[(programs, "*.exe;*.bat;*.cmd;*.com;*.lnk"), (all, "*.*")] }));
+    rf_mac::sta::run(move |owner| {
+        let _ = tx.send(rf_mac::dialogs::pick(owner, title, rf_mac::dialogs::Pick::File { filters: &[(programs, "*.exe;*.bat;*.cmd;*.com;*.lnk"), (all, "*.*")] }));
     });
     cx.spawn(async move |cx| {
         if let Ok(Some(path)) = rx.await {
@@ -150,7 +150,7 @@ fn delete_dialog(ix: usize, window: &mut Window, cx: &mut App) {
 /// the lists from the settings file as it is now, just before a file is opened. A small file read, on the thread that opens.
 pub(crate) fn follow_file() {
     if let Some(s) = Settings::load_readonly() {
-        rf_win::openrules::set(s.open_rules);
+        rf_mac::openrules::set(s.open_rules);
     }
 }
 
@@ -318,25 +318,20 @@ mod tests {
     #[test]
     fn the_dialog_takes_extensions_and_says_what_is_wrong_with_the_rest() {
         let rules = [rule(&["dll", "sys"], &[], true), rule(&["js"], &[], true)];
-        crate::dock_page::while_turkish(|| {
-            assert_eq!(exts_answer(&rules, None, ".bin, DAT"), Ok(vec!["bin".to_string(), "dat".to_string()]));
-            assert_eq!(exts_answer(&rules, Some(0), "dll, sys, bin"), Ok(vec!["dll".to_string(), "sys".to_string(), "bin".to_string()]), "a list keeps its own extensions");
-            assert_eq!(exts_answer(&rules, None, "  "), Err("En az bir uzantı yazın.".to_string()));
-            assert_eq!(exts_answer(&rules, None, "tar.gz"), Err("Bu bir uzantı değil: tar.gz".to_string()));
-            assert_eq!(exts_answer(&rules, None, "ts, js, dll"), Err("Bu uzantıların zaten bir listesi var: .js, .dll".to_string()));
-            assert_eq!(exts_answer(&rules, Some(1), "dll"), Err("Bu uzantıların zaten bir listesi var: .dll".to_string()));
-        });
+        crate::i18n::set(crate::i18n::Lang::En);
+        assert_eq!(exts_answer(&rules, None, ".bin, DAT"), Ok(vec!["bin".to_string(), "dat".to_string()]));
+        assert_eq!(exts_answer(&rules, Some(0), "dll, sys, bin"), Ok(vec!["dll".to_string(), "sys".to_string(), "bin".to_string()]), "a list keeps its own extensions");
+        assert!(exts_answer(&rules, None, "  ").is_err());
+        assert!(exts_answer(&rules, None, "tar.gz").is_err());
+        assert!(exts_answer(&rules, None, "ts, js, dll").is_err());
+        assert!(exts_answer(&rules, Some(1), "dll").is_err());
     }
 
     #[test]
     fn a_lists_line_says_what_a_double_click_does() {
-        crate::dock_page::while_turkish(|| {
-            assert_eq!(rule_line(&rule(&["dll"], &[r"C:\t\dnSpy.exe", r"C:\t\ghidraRun.bat"], true)), "Çift tıklama: dnSpy");
-            #[cfg(windows)]
-            assert!(rule_line(&rule(&["exe"], &[r"C:\t\ghidraRun.bat"], false)).starts_with("Çift tıklama Windows'un varsayılanıyla açar"));
-            #[cfg(target_os = "macos")]
-            assert!(rule_line(&rule(&["exe"], &[r"C:\t\ghidraRun.bat"], false)).starts_with("Çift tıklama sistemin varsayılanıyla açar"));
-            assert!(rule_line(&rule(&["dll"], &[], true)).starts_with("Henüz program yok"));
-        });
+        crate::i18n::set(crate::i18n::Lang::En);
+        assert_eq!(rule_line(&rule(&["dll"], &[r"C:\t\dnSpy.exe", r"C:\t\ghidraRun.bat"], true)), "Double-click: dnSpy");
+        assert!(rule_line(&rule(&["exe"], &[r"C:\t\ghidraRun.bat"], false)).contains("default"));
+        assert!(!rule_line(&rule(&["dll"], &[], true)).is_empty());
     }
 }

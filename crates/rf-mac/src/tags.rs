@@ -36,10 +36,14 @@ pub fn read(path: &Path) -> Vec<(String, u8)> {
         let Ok(plist) = NSPropertyListSerialization::propertyListWithData_options_format_error(&data, objc2_foundation::NSPropertyListMutabilityOptions(1), std::ptr::null_mut()) else {
             return Vec::new();
         };
-        let arr: Retained<NSArray<NSString>> = Retained::cast_unchecked(plist);
+        let Ok(arr) = plist.downcast::<NSArray>() else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for i in 0..arr.count() {
-            let s = arr.objectAtIndex(i);
+            let Ok(s) = arr.objectAtIndex(i).downcast::<NSString>() else {
+                continue;
+            };
             let text = s.to_string();
             match text.rsplit_once('\n') {
                 Some((name, idx)) => out.push((name.to_string(), idx.trim().parse().unwrap_or(0))),

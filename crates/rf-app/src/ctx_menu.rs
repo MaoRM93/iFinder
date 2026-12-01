@@ -9,10 +9,10 @@ use futures::channel::oneshot;
 use gpui_kit::assets::IconName as L;
 use gpui_kit::*;
 use rf_core::{Location, SortDir, SortKey};
-use rf_win::ctxmenu::{MenuOutcome, ShellItem, ShellTarget};
-use rf_win::fileops::Transfer;
+use rf_mac::ctxmenu::{MenuOutcome, ShellItem, ShellTarget};
+use rf_mac::fileops::Transfer;
 
-use crate::fluent_menu::{self, Item, Menu, MenuIcon, Pending, Quick, Sub};
+use crate::fluent_menu::{self, Item, Menu, MenuIcon, Pending, Sub};
 use crate::folder_view::{FolderEvent, FolderView, GroupBy, ViewMode};
 use crate::t;
 
@@ -58,7 +58,17 @@ fn icon(l: L) -> MenuIcon {
 }
 
 fn cursor() -> (i32, i32) {
-    rf_win::input::cursor_pos()
+    rf_mac::input::cursor_pos()
+}
+
+fn push_group(out: &mut Vec<Item>, group: Vec<Item>) {
+    if group.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push(Item::Separator);
+    }
+    out.extend(group);
 }
 
 impl FolderView {
@@ -94,17 +104,25 @@ impl FolderView {
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
         // The user's own programs for the first selected file's type (Settings > File types): the first rows of "Open with". Their
         // icons are read on the worker, with the shell's items: never on the UI thread.
-        let own: Vec<String> = if background { Vec::new() } else { items.first().map(|f| rf_win::openrules::programs_for(f)).unwrap_or_default() };
+        let own: Vec<String> = if background { Vec::new() } else { items.first().map(|f| rf_mac::openrules::programs_for(f)).unwrap_or_default() };
         let (tx, rx) = oneshot::channel();
-        rf_win::sta::run(move |owner| {
+        rf_mac::sta::run(move |owner| {
+            let mut own = own;
+            #[cfg(target_os = "macos")]
+            if !background {
+                for app in rf_mac::shell::applications_for_documents(&items) {
+                    let program = app.to_string_lossy().into_owned();
+                    if !own.contains(&program) { own.push(program); }
+                }
+            }
             let own: Vec<OwnProgram> = own
                 .into_iter()
                 .map(|program| {
-                    let icon = rf_win::thumbs::get_image(std::path::Path::new(&program), 32, rf_win::thumbs::Kind::Icon).ok();
+                    let icon = rf_mac::thumbs::get_image(std::path::Path::new(&program), 32, rf_mac::thumbs::Kind::Icon).ok();
                     (program, icon)
                 })
                 .collect();
-            let _ = tx.send((rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")), own));
+            let _ = tx.send((rf_mac::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")), own));
         });
         let menu_weak = menu_view.downgrade();
         cx.spawn(async move |_, cx| {
@@ -135,27 +153,23 @@ impl FolderView {
         .detach();
     }
 
-    fn quick_clipboard(&self, me: &Me, with_items: bool) -> Vec<Quick> {
-        let paste_ok = rf_win::clipboard::can_paste();
+    fn clipboard_menu_items(&self, me: &Me, with_items: bool) -> Vec<Item> {
+        let paste_ok = rf_mac::clipboard::can_paste();
         if !with_items {
             return vec![
-                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))),
-                Quick::new(L::Info, if cfg!(target_os = "macos") { t!("Bilgi Al  (Cmd+I)") } else { t!("Özellikler  (Alt+Enter)") }, true, act(me, |v, _, cx| v.folder_properties(cx))),
+                Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste(w, cx))).enabled(paste_ok),
             ];
         }
         vec![
-            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))),
-            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))),
-            Quick::new(
-                L::ClipboardPaste,
-                t!("Yapıştır  (Ctrl+V)"),
-                paste_ok,
+            Item::action(t!("Kes"), icon(L::Scissors), act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))),
+            Item::action(t!("Kopyala"), icon(L::Copy), act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))),
+            Item::action(
+                t!("Yapıştır"),
+                icon(L::ClipboardPaste),
                 act(me, |v, w, cx| if v.selected_is_single_dir() { v.paste_into_selected(w, cx) } else { v.paste(w, cx) }),
-            ),
-            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), true, act(me, |v, w, cx| v.rename_selection(w, cx))),
-            Quick::new(L::Share2, t!("Paylaş"), true, act(me, |v, w, cx| v.share(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(false, w, cx))),
-            Quick::new(L::Info, if cfg!(target_os = "macos") { t!("Bilgi Al  (Cmd+I)") } else { t!("Özellikler  (Alt+Enter)") }, true, act(me, |v, _, cx| v.properties(cx))),
+            ).enabled(paste_ok),
+            Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(me, |v, w, cx| v.rename_selection(w, cx))),
+            Item::action(t!("Sil"), icon(L::Trash), act(me, |v, w, cx| v.delete_selected(false, w, cx))),
         ]
     }
 
@@ -169,13 +183,43 @@ impl FolderView {
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
         let prefs = cx.global::<crate::settings::Settings>();
         let (mp, show_flatten) = (prefs.menu.clone(), prefs.show_flatten);
-        let mut v: Vec<Item> = Vec::new();
+        let paste_ok = rf_mac::clipboard::can_paste();
+        let mut out: Vec<Item> = Vec::new();
 
-        v.push(Item::action(t!("Aç"), icon(L::SquareArrowOutUpRight), act(me, |v, _, cx| v.open_selected(cx))).hint("Enter"));
+        // Group 1: basic editing
+        let mut g1: Vec<Item> = Vec::new();
+        g1.push(Item::action(t!("Kes"), icon(L::Scissors), act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))));
+        g1.push(Item::action(t!("Kopyala"), icon(L::Copy), act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
+        if mp.copy_path {
+            g1.push(Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
+        }
+        g1.push(
+            Item::action(
+                t!("Yapıştır"),
+                icon(L::ClipboardPaste),
+                act(me, |v, w, cx| if v.selected_is_single_dir() { v.paste_into_selected(w, cx) } else { v.paste(w, cx) }),
+            )
+            .enabled(paste_ok),
+        );
+        #[cfg(target_os = "macos")]
+        if !items.is_empty() {
+            g1.push(Item::action(t!("Çoğalt"), icon(L::Copy), act(me, |v, _, cx| v.duplicate_items(cx))).hint("Cmd+D"));
+        }
+        g1.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(me, |v, w, cx| v.rename_selection(w, cx))));
+        if items.len() > 1 && !self.is_search() {
+            let b = items.to_vec();
+            g1.push(Item::action(t!("Toplu yeniden adlandır…"), icon(L::PencilLine), act(me, move |_, _, cx| cx.emit(FolderEvent::BulkRename(b.clone())))).hint("F2"));
+        }
+        g1.push(Item::action(t!("Sil"), icon(L::Trash), act(me, |v, w, cx| v.delete_selected(false, w, cx))));
+        push_group(&mut out, g1);
+
+        // Group 2: open & locate
+        let mut g2: Vec<Item> = Vec::new();
+        g2.push(Item::action(t!("Aç"), icon(L::SquareArrowOutUpRight), act(me, |v, _, cx| v.open_selected(cx))).hint("Enter"));
         if single_package {
             // Finder's own verb: opens the bundle folder itself, so what is inside can be browsed.
             let p = target_dir.clone();
-            v.push(Item::action(t!("Paket İçeriğini Göster"), icon(L::FolderOpen), act(me, move |v, _, cx| {
+            g2.push(Item::action(t!("Paket İçeriğini Göster"), icon(L::FolderOpen), act(me, move |v, _, cx| {
                 if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
                     cx.emit(FolderEvent::OpenInNewTab(Location::Path(p.clone())));
                 } else {
@@ -186,31 +230,29 @@ impl FolderView {
         if folder_dir {
             let (a, b) = (target_dir.clone(), target_dir.clone());
             if mp.open_in_new_tab {
-                v.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), act(me, move |_, _, cx| {
+                g2.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), act(me, move |_, _, cx| {
                     cx.emit(FolderEvent::OpenInNewTab(Location::Path(a.clone())))
                 })));
             }
             if mp.open_in_new_window {
-                v.push(Item::action(t!("Yeni pencerede aç"), icon(L::AppWindow), act(me, move |_, _, cx| {
+                g2.push(Item::action(t!("Yeni pencerede aç"), icon(L::AppWindow), act(me, move |_, _, cx| {
                     cx.emit(FolderEvent::OpenInNewWindow(Location::Path(b.clone())))
                 })));
             }
             if self.dual {
                 let c = target_dir.clone();
-                v.push(Item::action(t!("Diğer panelde aç"), icon(L::Columns2), act(me, move |_, _, cx| {
+                g2.push(Item::action(t!("Diğer panelde aç"), icon(L::Columns2), act(me, move |_, _, cx| {
                     cx.emit(FolderEvent::OpenInOtherPane(Location::Path(c.clone())))
                 })));
             }
         }
         if has_files {
-            v.push(Item::action(t!("Hızlı Bakış"), icon(L::Eye), act(me, |_, _, cx| cx.emit(FolderEvent::QuickLook))).hint("Space"));
-        }
-        if has_files {
-            v.push(Item::Sub { label: t!("Şununla aç").into(), icon: icon(L::LayoutGrid), items: Sub::Pending { key: "openwith", fallback: None } });
+            g2.push(Item::action(t!("Hızlı Bakış"), icon(L::Eye), act(me, |_, _, cx| cx.emit(FolderEvent::QuickLook))).hint("Space"));
+            g2.push(Item::Sub { label: t!("Şununla aç").into(), icon: icon(L::LayoutGrid), items: Sub::Pending { key: "openwith", fallback: None } });
         }
         if self.is_search() && items.len() == 1 {
             let p = items[0].clone();
-            v.push(Item::action(t!("Dosya konumunu aç"), icon(L::FolderOpen), act(me, move |v, _, cx| {
+            g2.push(Item::action(t!("Dosya konumunu aç"), icon(L::FolderOpen), act(me, move |v, _, cx| {
                 if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
                     v.set_reselect(name.to_string_lossy().into_owned());
                     v.navigate(Location::Path(parent.to_path_buf()), cx);
@@ -221,124 +263,43 @@ impl FolderView {
         #[cfg(target_os = "macos")]
         if !items.is_empty() {
             let paths = items.to_vec();
-            v.push(Item::action(t!("Finder'da Göster"), icon(L::FolderSearch), move |_, _| {
+            g2.push(Item::action(t!("Finder'da Göster"), icon(L::FolderSearch), move |_, _| {
                 let paths = paths.clone();
                 std::thread::spawn(move || {
                     for p in &paths {
-                        if let Err(e) = rf_win::shell::reveal(p) {
+                        if let Err(e) = rf_mac::shell::reveal(p) {
                             log::warn!("reveal {p:?}: {e:#}");
                         }
                     }
                 });
             }));
         }
-        #[cfg(target_os = "macos")]
-        if !items.is_empty() {
-            v.push(Item::action(t!("Çoğalt"), icon(L::Copy), act(me, |v, _, cx| v.duplicate_items(cx))).hint("Cmd+D"));
-        }
-        v.push(Item::Separator);
-        if mp.copy_path {
-            v.push(Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
-        }
-        v.push(Item::action(if cfg!(target_os = "macos") { t!("Bilgi Al") } else { t!("Özellikler") }, icon(L::Info), act(me, |v, _, cx| v.properties(cx))).hint("Cmd+I"));
+        push_group(&mut out, g2);
+
+        // Group 3: file processing
+        let mut g3: Vec<Item> = Vec::new();
         if mp.create_shortcut {
             let link_items = items.to_vec();
-            v.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| create_shortcuts(link_items.clone())));
+            g3.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| create_shortcuts(link_items.clone())));
         }
         if !self.is_search() && !all_packages {
             let sel = items.to_vec();
-            v.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))));
-        }
-        if folder_dir && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_ftp(&target_dir) {
-            let d = target_dir.clone();
-            v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
-                cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
-            })));
-        }
-        if folder_dir && mp.pin {
-            let d = target_dir.clone();
-            v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
-        }
-        if single_dir && crate::archive_view::split(&target_dir).is_none() {
-            let d = target_dir.clone();
-            let label = match crate::aliases::name_of(&d) {
-                Some(n) => format!("{} (@{n})…", t!("Takma adı düzenle")),
-                None => format!("{}…", t!("Takma ad ver")),
-            };
-            v.push(Item::action(label, icon(L::AtSign), move |w, cx| crate::aliases::edit_dialog(d.clone(), w, cx)));
-        }
-        // leave a folder (a build output, a huge cache) out of the search index
-        if folder_dir && cx.global::<crate::settings::Settings>().name_index && crate::archive_view::split(&target_dir).is_none() {
-            let key = target_dir.to_string_lossy().trim_end_matches('\\').to_string();
-            let out = cx.global::<crate::settings::Settings>().index_excluded.iter().any(|e| e.eq_ignore_ascii_case(&key));
-            v.push(
-                Item::action(t!("Aramada dizine alma"), icon(L::SearchSlash), move |_, cx| {
-                    let key = key.clone();
-                    crate::settings::update(cx, |s| {
-                        if out {
-                            s.index_excluded.retain(|e| !e.eq_ignore_ascii_case(&key));
-                        } else {
-                            s.index_excluded.push(key);
-                        }
-                    });
-                })
-                .checked(out),
-            );
+            g3.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))));
         }
         if folder_dir && show_flatten {
             let d = target_dir.clone();
-            v.push(Item::action(t!("Klasörü düzleştir"), icon(L::FolderTree), act(me, move |v, w, cx| v.flatten_folder(d.clone(), w, cx))));
+            g3.push(Item::action(t!("Klasörü düzleştir"), icon(L::FolderTree), act(me, move |v, w, cx| v.flatten_folder(d.clone(), w, cx))));
         }
-        // type-specific actions (Files: rotate, set as background, install font, run as administrator)
-        if !items.is_empty() && items.iter().all(|p| rf_win::rotate::can_rotate(p) && crate::archive_view::split(p).is_none()) {
-            v.push(Item::action(t!("Sağa döndür"), icon(L::RotateCw), act(me, |v, w, cx| v.rotate_selection(true, w, cx))));
-            v.push(Item::action(t!("Sola döndür"), icon(L::RotateCcw), act(me, |v, w, cx| v.rotate_selection(false, w, cx))));
+        if self.dual {
+            let (c, m) = (items.to_vec(), items.to_vec());
+            g3.push(Item::action(t!("Diğer panele kopyala"), icon(L::CopyPlus), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Copy, c.clone())))));
+            g3.push(Item::action(t!("Diğer panele taşı"), icon(L::MoveRight), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, m.clone())))));
         }
-        if items.len() == 1 {
-            let p = items[0].clone();
-            if rf_win::fileactions::is_image(&p) {
-                v.push(Item::action(t!("Masaüstü arka planı yap"), icon(L::Monitor), move |_, _| {
-                    let p = p.clone();
-                    std::thread::spawn(move || {
-                        if let Err(e) = rf_win::fileactions::set_wallpaper(&p) {
-                            log::warn!("wallpaper: {e:#}");
-                        }
-                    });
-                }));
-            } else if cfg!(windows) && rf_win::fileactions::is_runnable(&p) {
-                // (Windows' `runas` verb; macOS has no administrator mode to hand a file to)
-                v.push(Item::action(t!("Yönetici olarak çalıştır"), icon(L::ShieldCheck), move |_, _| {
-                    let p = p.clone();
-                    rf_win::sta::run(move |owner| {
-                        if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "runas", cursor()) {
-                            log::warn!("runas: {e:#}");
-                        }
-                    });
-                }));
-            }
-        }
-        if !items.is_empty() && items.iter().all(|p| rf_win::fileactions::is_font(p)) {
-            let fonts = items.to_vec();
-            v.push(Item::action(t!("Yazı tipini yükle"), icon(L::Type), move |w, cx| {
-                let fonts = fonts.clone();
-                let title = format!("{} {}", t!("Yazı tipi yükleniyor:"), crate::i18n::items(fonts.len()));
-                crate::status_center::start_with(cx, title, move |_| {
-                    for f in &fonts {
-                        rf_win::fileactions::install_font_for_user(f)?;
-                    }
-                    Ok(true)
-                }, None);
-                let _ = w;
-            }));
-        }
-        v.push(Item::Separator);
-
-        // archives
         let zip_items = items.to_vec();
         let z7_items = items.to_vec();
         let dlg_items = items.to_vec();
         if mp.compress {
-            v.push(Item::sub(
+            g3.push(Item::sub(
                 t!("Sıkıştır"),
                 icon(L::Archive),
                 vec![
@@ -352,7 +313,7 @@ impl FolderView {
                     let rar_items = items.to_vec();
                     Item::action(t!("RAR olarak sıkıştır"), icon(L::FileArchive), move |_, cx| {
                         if let Some((dir, stem)) = archive_stem(&rar_items) {
-                            let dest = rf_win::fileops::unique_name(&dir, &stem, ".rar");
+                            let dest = rf_mac::fileops::unique_name(&dir, &stem, ".rar");
                             crate::status_center::compress_rar(cx, rar_items.clone(), dest, 5, None);
                         }
                     })
@@ -375,7 +336,7 @@ impl FolderView {
                 format!("{} {}{slash}", t!("Klasöre çıkar:"), crate::ops::archive_stem(&items[0]))
             };
             let pick = list.clone();
-            v.push(Item::sub(
+            g3.push(Item::sub(
                 t!("Çıkar"),
                 icon(L::FolderOutput),
                 vec![
@@ -386,34 +347,174 @@ impl FolderView {
                 ],
             ));
         }
+        if !items.is_empty() && items.iter().all(|p| rf_mac::rotate::can_rotate(p) && crate::archive_view::split(p).is_none()) {
+            g3.push(Item::action(t!("Sağa döndür"), icon(L::RotateCw), act(me, |v, w, cx| v.rotate_selection(true, w, cx))));
+            g3.push(Item::action(t!("Sola döndür"), icon(L::RotateCcw), act(me, |v, w, cx| v.rotate_selection(false, w, cx))));
+        }
+        if items.len() == 1 {
+            let p = items[0].clone();
+            if rf_mac::fileactions::is_image(&p) {
+                g3.push(Item::action(t!("Masaüstü arka planı yap"), icon(L::Monitor), move |_, _| {
+                    let p = p.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = rf_mac::fileactions::set_wallpaper(&p) {
+                            log::warn!("wallpaper: {e:#}");
+                        }
+                    });
+                }));
+            } else if cfg!(windows) && rf_mac::fileactions::is_runnable(&p) {
+                // (Windows' `runas` verb; macOS has no administrator mode to hand a file to)
+                g3.push(Item::action(t!("Yönetici olarak çalıştır"), icon(L::ShieldCheck), move |_, _| {
+                    let p = p.clone();
+                    rf_mac::sta::run(move |owner| {
+                        if let Err(e) = rf_mac::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "runas", cursor()) {
+                            log::warn!("runas: {e:#}");
+                        }
+                    });
+                }));
+            }
+        }
+        if !items.is_empty() && items.iter().all(|p| rf_mac::fileactions::is_font(p)) {
+            let fonts = items.to_vec();
+            g3.push(Item::action(t!("Yazı tipini yükle"), icon(L::Type), move |w, cx| {
+                let fonts = fonts.clone();
+                let title = format!("{} {}", t!("Yazı tipi yükleniyor:"), crate::i18n::items(fonts.len()));
+                crate::status_center::start_with(cx, title, move |_| {
+                    for f in &fonts {
+                        rf_mac::fileactions::install_font_for_user(f)?;
+                    }
+                    Ok(true)
+                }, None);
+                let _ = w;
+            }));
+        }
+        #[cfg(target_os = "macos")]
+        if !items.is_empty() && has_files {
+            let qa_paths = items.to_vec();
+            let qa_png = qa_paths.clone();
+            let qa_jpg = qa_paths.clone();
+            let qa_items = vec![
+                Item::action(crate::i18n::tx("PNG'ye Dönüştür", "Convert to PNG"), MenuIcon::None, move |_, _| {
+                    let qa_png = qa_png.clone();
+                    std::thread::spawn(move || {
+                        for p in &qa_png {
+                            if let Err(e) = rf_mac::quick_actions::convert_image(p, "png") {
+                                log::warn!("convert_image png {p:?}: {e:#}");
+                            }
+                        }
+                    });
+                }),
+                Item::action(crate::i18n::tx("JPEG'e Dönüştür", "Convert to JPEG"), MenuIcon::None, move |_, _| {
+                    let qa_jpg = qa_jpg.clone();
+                    std::thread::spawn(move || {
+                        for p in &qa_jpg {
+                            if let Err(e) = rf_mac::quick_actions::convert_image(p, "jpeg") {
+                                log::warn!("convert_image jpeg {p:?}: {e:#}");
+                            }
+                        }
+                    });
+                }),
+            ];
+            g3.push(Item::sub(
+                crate::i18n::tx("Hızlı İşlemler", "Quick Actions"),
+                icon(L::Sparkles),
+                qa_items,
+            ));
+        }
+        push_group(&mut out, g3);
+
+        // Group 4: classification & organization
+        let mut g4: Vec<Item> = Vec::new();
         if mp.tags {
-            v.push(Item::sub(t!("Etiketler"), icon(L::Tag), tag_items(me, items, cx)));
+            g4.push(Item::sub(t!("Etiketler"), icon(L::Tag), tag_items(me, items, cx)));
         }
         if mp.shelf && !all_packages {
             let shelf_items = items.to_vec();
-            v.push(Item::action(t!("Rafa ekle"), icon(L::Inbox), act(me, move |_, _, cx| cx.emit(FolderEvent::AddToShelf(shelf_items.clone())))).hint("Ctrl+Shift+S"));
+            g4.push(Item::action(t!("Rafa ekle"), icon(L::Inbox), act(me, move |_, _, cx| cx.emit(FolderEvent::AddToShelf(shelf_items.clone())))).hint("Ctrl+Shift+S"));
         }
-        if items.len() > 1 && !self.is_search() {
-            let b = items.to_vec();
-            v.push(Item::action(t!("Toplu yeniden adlandır…"), icon(L::PencilLine), act(me, move |_, _, cx| cx.emit(FolderEvent::BulkRename(b.clone())))).hint("F2"));
+        if folder_dir && mp.pin {
+            let d = target_dir.clone();
+            g4.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
+            let quick_path = target_dir.clone();
+            let in_quick_access = cx.global::<crate::settings::Settings>().quick_access.as_ref().is_some_and(|v| v.contains(&quick_path));
+            let label = if in_quick_access {
+                crate::i18n::tx("从主页快速访问移除", "Remove from Home Quick Access")
+            } else {
+                crate::i18n::tx("添加到主页快速访问", "Add to Home Quick Access")
+            };
+            g4.push(Item::action(label, icon(L::Pin), move |_, cx| {
+                crate::settings::update(cx, |s| {
+                    let list = s.quick_access.get_or_insert_with(Vec::new);
+                    if list.contains(&quick_path) { list.retain(|p| p != &quick_path); }
+                    else { list.push(quick_path.clone()); }
+                });
+            }));
         }
-        if self.dual {
-            let (c, m) = (items.to_vec(), items.to_vec());
-            v.push(Item::action(t!("Diğer panele kopyala"), icon(L::CopyPlus), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Copy, c.clone())))));
-            v.push(Item::action(t!("Diğer panele taşı"), icon(L::MoveRight), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, m.clone())))));
+        if single_dir && crate::archive_view::split(&target_dir).is_none() {
+            let d = target_dir.clone();
+            let label = match crate::aliases::name_of(&d) {
+                Some(n) => format!("{} (@{n})…", t!("Takma adı düzenle")),
+                None => format!("{}…", t!("Takma ad ver")),
+            };
+            g4.push(Item::action(label, icon(L::AtSign), move |w, cx| crate::aliases::edit_dialog(d.clone(), w, cx)));
+        }
+        // leave a folder (a build output, a huge cache) out of the search index
+        if folder_dir && cx.global::<crate::settings::Settings>().name_index && crate::archive_view::split(&target_dir).is_none() {
+            let key = target_dir.to_string_lossy().trim_end_matches('\\').to_string();
+            let out_excluded = cx.global::<crate::settings::Settings>().index_excluded.iter().any(|e| e.eq_ignore_ascii_case(&key));
+            g4.push(
+                Item::action(t!("Aramada dizine alma"), icon(L::SearchSlash), move |_, cx| {
+                    let key = key.clone();
+                    crate::settings::update(cx, |s| {
+                        if out_excluded {
+                            s.index_excluded.retain(|e| !e.eq_ignore_ascii_case(&key));
+                        } else {
+                            s.index_excluded.push(key);
+                        }
+                    });
+                })
+                .checked(out_excluded),
+            );
+        }
+        push_group(&mut out, g4);
+
+        // Group 5: sharing & transfer
+        let mut g5: Vec<Item> = Vec::new();
+        #[cfg(target_os = "macos")]
+        if !items.is_empty() {
+            let ad_paths = items.to_vec();
+            g5.push(Item::action(crate::i18n::tx("隔空投送", "AirDrop"), icon(L::Radio), move |_, _| {
+                if let Err(e) = rf_mac::share::send_airdrop(&ad_paths) {
+                    log::warn!("airdrop: {e:#}");
+                }
+            }));
+            g5.push(Item::action(t!("Paylaş"), icon(L::Share2), act(me, |v, w, cx| v.share(w, cx))));
+        }
+        push_group(&mut out, g5);
+
+        // Group 6: info & advanced
+        let mut g6: Vec<Item> = Vec::new();
+        if folder_dir && crate::archive_view::split(&target_dir).is_none() && !rf_mac::ftp::is_ftp(&target_dir) {
+            let d = target_dir.clone();
+            g6.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
+                cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
+            })));
         }
         if folder_dir && mp.terminal {
-            v.push(Item::Separator);
             let d = target_dir.clone();
-            v.push(Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())).hint("Ctrl+Shift+`"));
+            g6.push(Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())).hint("Ctrl+Shift+`"));
         }
+        g6.push(Item::action(t!("Özellikler"), icon(L::Info), act(me, |v, _, cx| v.properties(cx))).hint("Cmd+I"));
+        push_group(&mut out, g6);
+
         // Windows' shell extensions ("Show more options"): macOS has no shell menu to show.
         #[cfg(windows)]
-        {
-            v.push(Item::Separator);
-            v.push(Item::Sub { label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None } });
-        }
-        Menu { quick: self.quick_clipboard(me, true), items: v }
+        push_group(
+            &mut out,
+            vec![Item::Sub { label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None } }],
+        );
+
+        Menu { quick: Vec::new(), items: out }
     }
 
     fn background_menu(&self, me: &Me, dir: &std::path::Path, cx: &mut Context<Self>) -> Menu {
@@ -443,11 +544,25 @@ impl FolderView {
         }
         let fallback = Rc::new(own_new_items(me));
         v.push(Item::Sub { label: t!("Yeni").into(), icon: icon(L::CirclePlus), items: Sub::Pending { key: "new", fallback: Some(fallback) } });
-        v.push(Item::action(t!("Kısayol yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(rf_win::clipboard::has_files()));
+        v.push(Item::action(t!("Kısayol yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(rf_mac::clipboard::has_files()));
         let d = dir.to_path_buf();
         v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
+            let quick_path = dir.to_path_buf();
+            let in_quick_access = cx.global::<crate::settings::Settings>().quick_access.as_ref().is_some_and(|v| v.contains(&quick_path));
+            let label = if in_quick_access {
+                crate::i18n::tx("从主页快速访问移除", "Remove from Home Quick Access")
+            } else {
+                crate::i18n::tx("添加到主页快速访问", "Add to Home Quick Access")
+            };
+            v.push(Item::action(label, icon(L::Pin), move |_, cx| {
+                crate::settings::update(cx, |s| {
+                    let list = s.quick_access.get_or_insert_with(Vec::new);
+                    if list.contains(&quick_path) { list.retain(|p| p != &quick_path); }
+                    else { list.push(quick_path.clone()); }
+                });
+            }));
         v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
-        if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_ftp(dir) {
+        if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_mac::ftp::is_ftp(dir) {
             let d = dir.to_path_buf();
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
@@ -475,13 +590,19 @@ impl FolderView {
             git_items.push(Item::action(t!("Depoyu klonla…"), icon(L::GitFork), move |w, cx| crate::git_ui::clone_dialog(m.clone(), d.clone(), w, cx)));
             v.push(Item::sub("Git", icon(L::GitBranch), git_items));
         }
+        v.push(Item::action(t!("Özellikler"), icon(L::Info), act(me, |v, _, cx| v.folder_properties(cx))).hint("Cmd+I"));
         // Windows' shell extensions ("Show more options"): macOS has no shell menu to show.
         #[cfg(windows)]
         {
             v.push(Item::Separator);
             v.push(Item::Sub { label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None } });
         }
-        Menu { quick: self.quick_clipboard(me, false), items: v }
+        {
+            let mut actions = self.clipboard_menu_items(me, false);
+            actions.push(Item::Separator);
+            actions.extend(v);
+            Menu { quick: Vec::new(), items: actions }
+        }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.
@@ -631,8 +752,8 @@ impl FolderView {
                 let view = fluent_menu::show(Menu { quick: Vec::new(), items: own_new_items(&me) }, pos, window, cx);
                 // the shell's templates (Word, Excel…) join as soon as the shell answers
                 let (tx, rx) = oneshot::channel();
-                rf_win::sta::run(move |owner| {
-                    let _ = tx.send(rf_win::ctxmenu::build(owner, &ShellTarget::Background(dir), false).ok());
+                rf_mac::sta::run(move |owner| {
+                    let _ = tx.send(rf_mac::ctxmenu::build(owner, &ShellTarget::Background(dir), false).ok());
                 });
                 let weak = view.downgrade();
                 cx.spawn(async move |_, cx| {
@@ -651,6 +772,7 @@ impl FolderView {
             BarMenu::More => {
                 let (undo, redo) = crate::undo::next_labels();
                 let none = self.selected.is_empty();
+                let checkboxes = cx.global::<crate::settings::Settings>().show_checkboxes;
                 vec![
                     Item::action(undo_text(undo), icon(L::Undo2), move |_, cx| crate::undo::undo(cx)).hint("Ctrl+Z").enabled(undo.is_some()),
                     Item::action(redo_text(redo), icon(L::Redo2), move |_, cx| crate::undo::redo(cx)).hint("Ctrl+Y").enabled(redo.is_some()),
@@ -658,8 +780,14 @@ impl FolderView {
                     Item::action(t!("Tümünü seç"), icon(L::SquareCheck), act(&me, |v, _, cx| v.select_all_items(cx))).hint("Ctrl+A"),
                     Item::action(t!("Hiçbirini seçme"), icon(L::Square), act(&me, |v, _, cx| v.select_no_items(cx))).enabled(!none),
                     Item::action(t!("Seçimi tersine çevir"), icon(L::ArrowLeftRight), act(&me, |v, _, cx| v.invert_selected_items(cx))),
+                    Item::action(
+                        crate::i18n::tx("Seçerken onay kutularını göster", "Show checkboxes"),
+                        icon(L::SquareCheck),
+                        |_, cx| crate::settings::update(cx, |s| s.show_checkboxes = !s.show_checkboxes),
+                    )
+                    .checked(checkboxes),
                     Item::Separator,
-                    Item::action(if cfg!(target_os = "macos") { t!("Bilgi Al") } else { t!("Özellikler") }, icon(L::Info), act(&me, |v, _, cx| v.folder_properties(cx))),
+                    Item::action(t!("Özellikler"), icon(L::Info), act(&me, |v, _, cx| v.folder_properties(cx))),
                     Item::action(t!("Ayarlar"), icon(L::Settings), |w, cx| w.dispatch_action(Box::new(crate::actions::GoSettings), cx)).hint("Ctrl+,"),
                 ]
             }
@@ -901,7 +1029,7 @@ fn archive_password(dest: PathBuf, finish: Finish, first: Option<String>, window
 
 fn open_terminal(d: PathBuf) {
     std::thread::spawn(move || {
-        let _ = rf_win::shell::open_terminal(&d);
+        let _ = rf_mac::shell::open_terminal(&d);
     });
 }
 
@@ -909,12 +1037,12 @@ fn open_terminal(d: PathBuf) {
 /// Windows, a symlink named "<name> bağlantısı" on macOS.
 fn create_shortcuts(items: Vec<PathBuf>) {
     std::thread::spawn(move || {
-        rf_win::shell::ensure_com();
+        rf_mac::shell::ensure_com();
         for target in items {
             let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
             let (base, ext) = crate::ops::shortcut_name(&name.to_string_lossy(), true);
-            let link = rf_win::fileops::unique_name(parent, &base, ext);
-            if let Err(e) = rf_win::shortcut::create(&link, &target) {
+            let link = rf_mac::fileops::unique_name(parent, &base, ext);
+            if let Err(e) = rf_mac::shortcut::create(&link, &target) {
                 log::warn!("shortcut: {e:#}");
             }
         }
@@ -922,7 +1050,7 @@ fn create_shortcuts(items: Vec<PathBuf>) {
 }
 
 /// One of the user's own programs for a kind of file, and its icon when the shell gave one.
-type OwnProgram = (String, Option<rf_win::thumbs::Bgra>);
+type OwnProgram = (String, Option<rf_mac::thumbs::Bgra>);
 
 /// "Open with", with the user's own programs for the file's type first (in their order), then what Windows offers. Without a list
 /// for the type the submenu is Windows' alone. The programs are there also when the shell's part failed.
@@ -1019,8 +1147,8 @@ fn tidy(items: Vec<ShellItem>) -> Vec<ShellItem> {
 /// drives…); `me` receives "Rename" if the shell asks for it.
 pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, me: Me, cx: &mut App) {
     let (tx, rx) = oneshot::channel();
-    rf_win::sta::run(move |owner| {
-        let _ = tx.send(rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
+    rf_mac::sta::run(move |owner| {
+        let _ = tx.send(rf_mac::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
     });
     cx.spawn(async move |cx| {
         let r = rx.await.unwrap_or_else(|_| Err("cancelled".into()));
@@ -1067,8 +1195,8 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
 
 fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
     let (tx, rx) = oneshot::channel();
-    rf_win::sta::run(move |owner| {
-        let r = rf_win::ctxmenu::invoke(owner, session, id, cursor());
+    rf_mac::sta::run(move |owner| {
+        let r = rf_mac::ctxmenu::invoke(owner, session, id, cursor());
         if let Err(e) = &r {
             log::warn!("shell command: {e:#}");
         }
@@ -1096,7 +1224,7 @@ fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
 
 #[cfg(windows)]
 fn shift_down() -> bool {
-    rf_win::input::shift_down()
+    rf_mac::input::shift_down()
 }
 
 #[cfg(windows)]
@@ -1113,7 +1241,7 @@ impl FolderView {
         let me = cx.entity().downgrade();
         let mut menu = Menu::default();
         if !background {
-            menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
+            menu.quick.push(Item::action(t!("Kopyala"), icon(L::Copy), act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
         }
         menu.items.push(Item::Sub { label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None } });
         if background {
@@ -1127,8 +1255,8 @@ impl FolderView {
             _ => ShellTarget::Items(items),
         };
         let (tx, rx) = oneshot::channel();
-        rf_win::sta::run(move |owner| {
-            let _ = tx.send(rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
+        rf_mac::sta::run(move |owner| {
+            let _ = tx.send(rf_mac::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
         });
         let menu_weak = menu_view.downgrade();
         cx.spawn(async move |_, cx| {
@@ -1150,5 +1278,28 @@ impl FolderView {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, MenuIcon, push_group};
+
+    #[test]
+    fn push_group_skips_empty_groups_without_extra_separators() {
+        let mut out = Vec::new();
+        push_group(&mut out, Vec::new());
+        assert!(out.is_empty());
+
+        push_group(&mut out, vec![Item::action("a", MenuIcon::None, |_, _| {})]);
+        push_group(&mut out, Vec::new());
+        push_group(&mut out, Vec::new());
+        push_group(&mut out, vec![Item::action("b", MenuIcon::None, |_, _| {})]);
+        push_group(&mut out, Vec::new());
+
+        assert_eq!(out.len(), 3);
+        assert!(!matches!(out[0], Item::Separator));
+        assert!(matches!(out[1], Item::Separator));
+        assert!(!matches!(out[2], Item::Separator));
     }
 }

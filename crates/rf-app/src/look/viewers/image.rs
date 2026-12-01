@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rf_win::thumbs::Bgra;
+use rf_mac::thumbs::Bgra;
 use futures::StreamExt;
 
 use super::zoom;
@@ -45,7 +45,7 @@ impl Viewer for ImageViewer {
     }
     fn can_handle(&self, f: &Probe) -> bool {
         // design files (CorelDRAW, EPS, Krita…): the picture saved inside them
-        f.is_file() && (EXTENSIONS.contains(&f.ext.as_str()) || rf_win::design::sniff(&f.ext, &f.head))
+        f.is_file() && (EXTENSIONS.contains(&f.ext.as_str()) || rf_mac::design::sniff(&f.ext, &f.head))
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let name = super::file_name(&f.path);
@@ -57,7 +57,7 @@ impl Viewer for ImageViewer {
         let (w, h) = dims.map_or((800.0, 600.0), |(w, h)| (w as f32, h as f32));
         let title = match dims {
             // (a design file's picture is its preview, not the design's size)
-            _ if rf_win::design::is_design_ext(&f.ext) => name,
+            _ if rf_mac::design::is_design_ext(&f.ext) => name,
             Some((w, h)) => format!("{w}×{h}: {name}"),
             None => name,
         };
@@ -71,7 +71,7 @@ impl Viewer for ImageViewer {
         p
     }
     fn loader(&self) -> Option<fn(&Probe) -> crate::look::viewer::Loaded> {
-        Some(|p| Box::new(rf_win::look::decode::dimensions(&p.path)))
+        Some(|p| Box::new(rf_mac::look::decode::dimensions(&p.path)))
     }
     fn take_loaded(&mut self, loaded: crate::look::viewer::Loaded) {
         self.dims = *loaded.downcast::<Option<(u32, u32)>>().expect("image dimensions");
@@ -163,7 +163,7 @@ struct Ready {
     frames: Vec<Arc<RenderImage>>,
 }
 
-fn ready(d: rf_win::look::decode::Decoded) -> Ready {
+fn ready(d: rf_mac::look::decode::Decoded) -> Ready {
     let has_alpha = d.frames.first().is_some_and(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
     let delays = d.frames.iter().map(|(_, ms)| *ms).collect();
     let frames = d.frames.into_iter().filter_map(|(b, _)| render_image_owned(b)).collect();
@@ -180,20 +180,20 @@ fn decode_requested(path: PathBuf) -> futures::channel::mpsc::UnboundedReceiver<
         let (original_tx, original_rx) = crossbeam_channel::unbounded::<Request>();
         std::thread::Builder::new().name("directlook-original".into()).spawn(move || {
             #[cfg(target_os = "macos")]
-            rf_win::look::decode::prioritize_worker();
+            rf_mac::look::decode::prioritize_worker();
             while let Ok((path, reply)) = original_rx.recv() {
                 if !reply.is_closed() {
-                    let _ = reply.unbounded_send(rf_win::look::decode::decode_full(&path, MAX_SIDE).map(ready));
+                    let _ = reply.unbounded_send(rf_mac::look::decode::decode_full(&path, MAX_SIDE).map(ready));
                 }
             }
         }).expect("Direct Look original worker");
         std::thread::Builder::new().name("directlook-image".into()).spawn(move || {
             #[cfg(target_os = "macos")]
-            rf_win::look::decode::prioritize_worker();
+            rf_mac::look::decode::prioritize_worker();
             while let Ok((path, reply)) = rx.recv() {
                 if !reply.is_closed() {
                     let side = if cfg!(target_os = "macos") { 2048 } else { MAX_SIDE };
-                    let result = rf_win::look::decode::decode_full(&path, side).map(ready);
+                    let result = rf_mac::look::decode::decode_full(&path, side).map(ready);
                     let needs_original = result.as_ref().is_ok_and(|d| cfg!(target_os = "macos") && (d.width > side || d.height > side));
                     if reply.unbounded_send(result).is_ok() && needs_original {
                         let _ = original_tx.send((path, reply));
@@ -278,7 +278,7 @@ impl ImageView {
         }));
         // önce kabuk küçük resmi (çoğunlukla önbellekte, anında)
         let p = path.clone();
-        let thumb = cx.background_spawn(async move { rf_win::thumbs::get_image(&p, 256, rf_win::thumbs::Kind::Thumbnail).ok() });
+        let thumb = cx.background_spawn(async move { rf_mac::thumbs::get_image(&p, 256, rf_mac::thumbs::Kind::Thumbnail).ok() });
         v._tasks.push(cx.spawn(async move |this, cx| {
             if let Some(t) = thumb.await {
                 let _ = this.update(cx, |v, cx| {

@@ -244,25 +244,31 @@ pub struct NavTree {
 /// The key a path is compared by: lower case, backslashes, no verbatim prefix, no trailing
 /// separator (a drive root keeps one: `c:\`).
 pub fn norm(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    let s = s.strip_prefix(r"\\?\").filter(|r| !r.starts_with("UNC\\")).unwrap_or(&s);
-    let t = s.replace('/', "\\").to_lowercase();
-    let t = t.trim_end_matches('\\');
-    if t.len() == 2 && t.ends_with(':') {
-        format!("{t}\\")
+    let s = p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let t = s.trim_end_matches('/');
+    if t.is_empty() && s.starts_with('/') {
+        "/".to_string()
     } else {
         t.to_string()
     }
 }
 
 fn child_key(parent_key: &str, name: &str) -> String {
-    format!("{}\\{}", parent_key.trim_end_matches('\\'), name.to_lowercase())
+    let p = parent_key.trim_end_matches('/');
+    if p.is_empty() {
+        format!("/{}", name.to_lowercase())
+    } else {
+        format!("{p}/{}", name.to_lowercase())
+    }
 }
 
 /// Is `key` the folder `root` or somewhere below it?
 fn is_under(root: &str, key: &str) -> bool {
-    let r = root.trim_end_matches('\\');
-    key == root || (key.len() > r.len() && key.starts_with(r) && key.as_bytes()[r.len()] == b'\\')
+    if root == "/" {
+        return key.starts_with('/');
+    }
+    let r = root.trim_end_matches('/');
+    key == root || (key.len() > r.len() && key.starts_with(r) && key.as_bytes()[r.len()] == b'/')
 }
 
 /// Which rows of `n` are built, given where the view is in the tree: `into_tree` pixels of the tree are above the view, the view
@@ -409,7 +415,11 @@ impl NavTree {
             let id = match existing {
                 Some(id) => id,
                 None => {
-                    let name = spec.path.to_string_lossy().trim_end_matches('\\').to_string();
+                    let name = {
+                        let s = spec.path.to_string_lossy();
+                        let t = s.trim_end_matches(['\\', '/']);
+                        if t.is_empty() && s.starts_with('/') { "/".to_string() } else { t.to_string() }
+                    };
                     self.alloc(key, spec.path.clone(), name, None)
                 }
             };
@@ -1027,8 +1037,8 @@ impl NavTree {
                 break;
             }
             // the next folder on the way
-            let rest = key[nk.trim_end_matches('\\').len()..].trim_start_matches('\\');
-            let Some(comp) = rest.split('\\').next().filter(|c| !c.is_empty()) else {
+            let rest = key[nk.trim_end_matches('/').len()..].trim_start_matches('/');
+            let Some(comp) = rest.split('/').next().filter(|c| !c.is_empty()) else {
                 self.reveal = None;
                 break;
             };
@@ -1074,11 +1084,10 @@ impl NavTree {
                     }
                 }
             }
-            let cut = key.rfind('\\')?;
+            let cut = key.rfind('/')?;
             key.truncate(cut);
-            if key.is_empty() || key.ends_with(':') {
-                // the drive root's key keeps its separator
-                key.push('\\');
+            if key.is_empty() {
+                key.push('/');
                 if let Some(ids) = self.index.get(&key) {
                     for &id in ids {
                         if let Some(i) = self.row_index(id) {
@@ -1265,7 +1274,7 @@ mod tests {
 
     fn tree() -> NavTree {
         let mut t = NavTree::new();
-        t.set_roots(vec![root(r"C:\Users\ali", "ali", RootKind::Profile), root(r"C:\", "Yerel Disk (C:)", RootKind::Fixed), root(r"D:\", "Veri (D:)", RootKind::Fixed)], 0);
+        t.set_roots(vec![root("/Users/ali", "ali", RootKind::Profile), root("/", "Yerel Disk (C:)", RootKind::Fixed), root("/Volumes/Veri", "Veri (D:)", RootKind::Fixed)], 0);
         t
     }
 
@@ -1289,12 +1298,12 @@ mod tests {
 
     fn disk() -> HashMap<String, Vec<DirItem>> {
         let mut d = HashMap::new();
-        d.insert(norm(Path::new(r"C:\")), items(&["Users", "Windows", "Program Files"]));
-        d.insert(norm(Path::new(r"C:\Users")), items(&["ali", "Public"]));
-        d.insert(norm(Path::new(r"C:\Users\ali")), items(&["Documents", "Downloads", "dir10", "dir2"]));
-        d.insert(norm(Path::new(r"C:\Users\ali\Documents")), items(&["a", "b"]));
-        d.insert(norm(Path::new(r"C:\Windows")), items(&["System32"]));
-        d.insert(norm(Path::new(r"D:\")), items(&[]));
+        d.insert(norm(Path::new("/")), items(&["Users", "Windows", "Program Files"]));
+        d.insert(norm(Path::new("/Users")), items(&["ali", "Public"]));
+        d.insert(norm(Path::new("/Users/ali")), items(&["Documents", "Downloads", "dir10", "dir2"]));
+        d.insert(norm(Path::new("/Users/ali/Documents")), items(&["a", "b"]));
+        d.insert(norm(Path::new("/Windows")), items(&["System32"]));
+        d.insert(norm(Path::new("/Volumes/Veri")), items(&[]));
         d
     }
 
@@ -1312,16 +1321,16 @@ mod tests {
 
     #[test]
     fn keys_ignore_case_slashes_prefixes_and_trailing_separators() {
-        assert_eq!(norm(Path::new(r"C:\Users\Ali\")), r"c:\users\ali");
-        assert_eq!(norm(Path::new("C:/Users/Ali")), r"c:\users\ali");
-        assert_eq!(norm(Path::new(r"\\?\C:\Users")), r"c:\users");
-        assert_eq!(norm(Path::new(r"C:")), r"c:\");
-        assert_eq!(norm(Path::new(r"c:\")), r"c:\");
-        assert!(is_under(r"c:\", r"c:\users"));
-        assert!(is_under(r"c:\users", r"c:\users\ali"));
-        assert!(!is_under(r"c:\users", r"c:\users2"));
-        assert_eq!(child_key(r"c:\", "Users"), r"c:\users");
-        assert_eq!(child_key(r"c:\users", "Ali"), r"c:\users\ali");
+        assert_eq!(norm(Path::new("/Users/Ali/")), "/users/ali");
+        assert_eq!(norm(Path::new("/Users/Ali")), "/users/ali");
+        assert_eq!(norm(Path::new("/Users")), "/users");
+        assert_eq!(norm(Path::new("/")), "/");
+        assert_eq!(norm(Path::new("/")), "/");
+        assert!(is_under("/", "/users"));
+        assert!(is_under("/users", "/users/ali"));
+        assert!(!is_under("/users", "/users2"));
+        assert_eq!(child_key("/", "Users"), "/users");
+        assert_eq!(child_key("/users", "Ali"), "/users/ali");
     }
 
     #[test]
@@ -1334,10 +1343,10 @@ mod tests {
     #[test]
     fn opening_a_node_lists_it_once_and_the_children_sort_like_the_file_list() {
         let mut t = tree();
-        let c = id_of(&t, r"C:\");
+        let c = id_of(&t, "/");
         let reqs = t.toggle(c, 10);
         assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].path, PathBuf::from(r"C:\"));
+        assert_eq!(reqs[0].path, PathBuf::from("/"));
         let row = t.rows()[1];
         assert!(t.info(&row, 10).loading && !t.info(&row, 10).slow);
         assert!(t.info(&row, 10 + SLOW_LOAD_MS).slow, "a listing that takes long shows the spinner");
@@ -1353,7 +1362,7 @@ mod tests {
     #[test]
     fn a_localized_name_is_what_is_shown_and_sorted_by() {
         let mut t = tree();
-        let c = id_of(&t, r"C:\");
+        let c = id_of(&t, "/");
         let r = t.toggle(c, 0).remove(0);
         let mut dl = item("Downloads");
         dl.label = Some("İndirilenler".into());
@@ -1365,7 +1374,7 @@ mod tests {
     #[test]
     fn hidden_and_system_folders_follow_the_settings_without_listing_again() {
         let mut t = tree();
-        let c = id_of(&t, r"C:\");
+        let c = id_of(&t, "/");
         let r = t.toggle(c, 0).remove(0);
         let mut hid = item("gizli");
         hid.hidden = true;
@@ -1387,7 +1396,7 @@ mod tests {
     #[test]
     fn an_answer_for_a_node_that_was_listed_again_or_freed_is_dropped() {
         let mut t = tree();
-        let c = id_of(&t, r"C:\");
+        let c = id_of(&t, "/");
         let first = t.toggle(c, 0).remove(0);
         // the same node is listed again (a failure retried): the first answer is stale
         t.nodes[c as usize].load = Load::Failed(Fail::Other("x".into()));
@@ -1397,7 +1406,7 @@ mod tests {
         t.apply_listing(&again, Ok(items(&["new"])), 5);
         assert_eq!(labels(&t)[2], (1, "new".to_string()));
         // a folder that is gone (the listing says so) leaves the tree and frees its slot
-        let n = id_of(&t, r"C:\new");
+        let n = id_of(&t, "/new");
         let req = t.toggle(n, 6).remove(0);
         t.apply_listing(&req, Err(ListFailure::NotFound), 8);
         assert!(labels(&t).iter().all(|(_, n)| n != "new"));
@@ -1412,7 +1421,7 @@ mod tests {
     #[test]
     fn a_failed_listing_is_a_quiet_row_and_a_click_tries_again() {
         let mut t = tree();
-        let c = id_of(&t, r"C:\");
+        let c = id_of(&t, "/");
         let r = t.toggle(c, 0).remove(0);
         t.apply_listing(&r, Err(ListFailure::Other("Erişim reddedildi".into())), 1);
         let rows = t.rows().to_vec();
@@ -1425,7 +1434,7 @@ mod tests {
         t.apply_listing(&retry[0], Ok(items(&["x"])), 3);
         assert_eq!(t.rows().len(), 4);
         // a refresh that fails once the node is listed leaves what is shown
-        let refresh = t.rescan(Path::new(r"C:\")).remove(0);
+        let refresh = t.rescan(Path::new("/")).remove(0);
         t.apply_listing(&refresh, Err(ListFailure::Other("x".into())), 4);
         assert_eq!(t.rows().len(), 4);
         assert!(t.rows().iter().all(|r| r.kind == RowKind::Node));
@@ -1436,12 +1445,12 @@ mod tests {
         let mut t = tree();
         let d = disk();
         // the profile folder is a root of its own: the walk goes down that one
-        let todo = t.follow(Some(Path::new(r"C:\Users\ali\Documents\a")), 100, true);
+        let todo = t.follow(Some(Path::new("/Users/ali/Documents/a")), 100, true);
         assert_eq!(todo.len(), 1);
-        assert_eq!(todo[0].path, PathBuf::from(r"C:\Users\ali"));
+        assert_eq!(todo[0].path, PathBuf::from("/Users/ali"));
         let next = answer(&mut t, &todo[0], &d, 100);
         assert_eq!(next.len(), 1, "Documents is the next one to list");
-        assert_eq!(next[0].path, PathBuf::from(r"C:\Users\ali\Documents"));
+        assert_eq!(next[0].path, PathBuf::from("/Users/ali/Documents"));
         assert!(t.take_scroll_target().is_none(), "not there yet");
         let end = answer(&mut t, &next[0], &d, 100);
         assert!(end.is_empty());
@@ -1451,33 +1460,33 @@ mod tests {
         assert_eq!(t.rows()[row].depth, 2);
         assert!(t.take_scroll_target().is_none(), "scrolled once");
         // the drive's own branch was not touched
-        assert!(!t.nodes[id_of(&t, r"C:\") as usize].expanded);
+        assert!(!t.nodes[id_of(&t, "/") as usize].expanded);
         // following a folder in the same branch lists nothing new
-        assert!(t.follow(Some(Path::new(r"C:\Users\ali\Documents\b")), 200, true).is_empty());
+        assert!(t.follow(Some(Path::new("/Users/ali/Documents/b")), 200, true).is_empty());
         assert_eq!(t.marked_row().map(|m| m.1), Some(true));
     }
 
     #[test]
     fn following_a_drive_branch_opens_each_level_and_keeps_siblings_closed() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Windows\System32", 0);
+        follow_all(&mut t, "/Windows/System32", 0);
         let l = labels(&t);
         assert!(l.contains(&(2, "System32".to_string())));
         // nothing else was opened: Users, Program Files stay closed
-        assert!(!t.nodes[id_of(&t, r"C:\Program Files") as usize].expanded);
-        assert!(t.nodes[id_of(&t, r"C:\Windows") as usize].expanded);
+        assert!(!t.nodes[id_of(&t, "/Program Files") as usize].expanded);
+        assert!(t.nodes[id_of(&t, "/Windows") as usize].expanded);
         assert!(t.marked_row().unwrap().1);
     }
 
     #[test]
     fn a_branch_the_user_just_closed_stays_closed_and_the_closed_node_carries_the_mark() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Users\ali\Documents", 1_000);
-        let ali = id_of(&t, r"C:\Users\ali");
+        follow_all(&mut t, "/Users/ali/Documents", 1_000);
+        let ali = id_of(&t, "/Users/ali");
         t.toggle(ali, 2_000); // the user closes it by hand
         let before = t.rows().len();
         // 10 s later the open folder changes to something inside the closed branch
-        let reqs = t.follow(Some(Path::new(r"C:\Users\ali\Documents\a")), 12_000, true);
+        let reqs = t.follow(Some(Path::new("/Users/ali/Documents/a")), 12_000, true);
         assert!(reqs.is_empty(), "the walk does not reopen what was just closed");
         assert_eq!(t.rows().len(), before);
         let (row, exact) = t.marked_row().unwrap();
@@ -1485,8 +1494,8 @@ mod tests {
         assert_eq!(t.info(&t.rows()[row], 0).label, "ali", "the closed node carries the mark");
         assert!(t.take_scroll_target().is_some_and(|r| r == row));
         // after the grace time the next navigation opens it again, without a new listing of what is known
-        let again = t.follow(Some(Path::new(r"C:\Users\ali\Documents\b")), 2_000 + COLLAPSE_GRACE_MS + 1, true);
-        assert!(again.iter().any(|r| r.path == Path::new(r"C:\Users\ali")), "the branch is listed again quietly when it opens");
+        let again = t.follow(Some(Path::new("/Users/ali/Documents/b")), 2_000 + COLLAPSE_GRACE_MS + 1, true);
+        assert!(again.iter().any(|r| r.path == Path::new("/Users/ali")), "the branch is listed again quietly when it opens");
         assert!(t.nodes[ali as usize].expanded);
         // and opening by hand clears the stamp
         t.toggle(ali, 500_000);
@@ -1500,8 +1509,8 @@ mod tests {
         let mut d = disk();
         let mut hid = item("gizli");
         hid.hidden = true;
-        d.get_mut(&norm(Path::new(r"C:\Windows"))).unwrap().push(hid);
-        let mut todo = t.follow(Some(Path::new(r"C:\Windows\gizli")), 0, true);
+        d.get_mut(&norm(Path::new("/Windows"))).unwrap().push(hid);
+        let mut todo = t.follow(Some(Path::new("/Windows/gizli")), 0, true);
         while let Some(r) = todo.pop() {
             todo.extend(answer(&mut t, &r, &d, 0));
         }
@@ -1513,10 +1522,10 @@ mod tests {
     #[test]
     fn a_place_outside_the_tree_selects_nothing() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Windows", 0);
+        follow_all(&mut t, "/Windows", 0);
         assert!(t.follow(None, 1, true).is_empty());
         assert!(t.marked_row().is_none());
-        assert!(t.follow(Some(Path::new(r"\\sunucu\paylaşım")), 2, true).is_empty());
+        assert!(t.follow(Some(Path::new("smb://sunucu/paylaşım")), 2, true).is_empty());
         assert!(t.marked_row().is_none());
         assert!(t.take_scroll_target().is_none());
     }
@@ -1524,20 +1533,20 @@ mod tests {
     #[test]
     fn a_follow_that_comes_before_the_roots_waits_for_them() {
         let mut t = NavTree::new();
-        assert!(t.follow(Some(Path::new(r"C:\Users")), 0, true).is_empty());
-        let reqs = t.set_roots(vec![root(r"C:\", "C", RootKind::Fixed)], 5);
+        assert!(t.follow(Some(Path::new("/Users")), 0, true).is_empty());
+        let reqs = t.set_roots(vec![root("/", "C", RootKind::Fixed)], 5);
         assert_eq!(reqs.len(), 1, "the roots arrived: the walk starts");
-        assert_eq!(reqs[0].path, PathBuf::from(r"C:\"));
+        assert_eq!(reqs[0].path, PathBuf::from("/"));
     }
 
     #[test]
     fn a_folder_made_removed_or_renamed_inside_an_open_node_shows_up_and_goes() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Users\ali\Documents\a", 0);
-        let docs = id_of(&t, r"C:\Users\ali\Documents");
+        follow_all(&mut t, "/Users/ali/Documents/a", 0);
+        let docs = id_of(&t, "/Users/ali/Documents");
         let before: Vec<String> = labels(&t).into_iter().map(|(_, n)| n).collect();
         assert!(before.contains(&"a".to_string()));
-        let parent = Path::new(r"C:\Users\ali");
+        let parent = Path::new("/Users/ali");
         // made
         assert!(t.apply_changes(parent, vec![Change { name: "Yeni".into(), item: Some(item("Yeni")) }]));
         assert!(labels(&t).iter().any(|(_, n)| n == "Yeni"));
@@ -1550,32 +1559,32 @@ mod tests {
         assert!(t.apply_changes(parent, vec![Change { name: "documents".into(), item: None }]));
         assert!(!labels(&t).iter().any(|(_, n)| n == "Documents" || n == "a"));
         assert!(!t.live(docs));
-        assert!(!t.index.contains_key(&norm(Path::new(r"C:\Users\ali\Documents"))));
+        assert!(!t.index.contains_key(&norm(Path::new("/Users/ali/Documents"))));
         // a file or an unknown name changes nothing
         assert!(!t.apply_changes(parent, vec![Change { name: "x.txt".into(), item: None }]));
         // a change in a folder that is not open is nobody's business
-        assert!(!t.apply_changes(Path::new(r"C:\Windows"), vec![Change { name: "q".into(), item: Some(item("q")) }]));
+        assert!(!t.apply_changes(Path::new("/Windows"), vec![Change { name: "q".into(), item: Some(item("q")) }]));
         // a case-only rename updates the shown name in place
         assert!(t.apply_changes(parent, vec![Change { name: "downloads".into(), item: Some(item("DOWNLOADS")) }]));
         assert!(labels(&t).iter().any(|(_, n)| n == "DOWNLOADS"));
-        assert_eq!(t.path_of(id_of(&t, r"C:\Users\ali\downloads")), Some(Path::new(r"C:\Users\ali\DOWNLOADS")));
+        assert_eq!(t.path_of(id_of(&t, "/Users/ali/downloads")), Some(Path::new("/Users/ali/DOWNLOADS")));
     }
 
     #[test]
     fn a_listing_again_keeps_what_was_open_and_drops_what_is_gone() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Users\ali\Documents\a", 0);
-        let docs = id_of(&t, r"C:\Users\ali\Documents");
-        let req = t.rescan(Path::new(r"C:\Users\ali")).remove(0);
+        follow_all(&mut t, "/Users/ali/Documents/a", 0);
+        let docs = id_of(&t, "/Users/ali/Documents");
+        let req = t.rescan(Path::new("/Users/ali")).remove(0);
         t.apply_listing(&req, Ok(items(&["documents", "yeni"])), 5);
         assert!(t.live(docs), "same folder, same node");
         assert!(t.nodes[docs as usize].expanded);
         let l: Vec<String> = labels(&t).into_iter().map(|(_, n)| n).collect();
         assert!(l.contains(&"yeni".to_string()) && !l.contains(&"Downloads".to_string()));
         // a change reported while the first listing was on its way is answered by one more listing
-        let n = id_of(&t, r"C:\Users\ali\yeni");
+        let n = id_of(&t, "/Users/ali/yeni");
         let r1 = t.toggle(n, 6).remove(0);
-        assert!(!t.apply_changes(Path::new(r"C:\Users\ali\yeni"), vec![Change { name: "k".into(), item: Some(item("k")) }]));
+        assert!(!t.apply_changes(Path::new("/Users/ali/yeni"), vec![Change { name: "k".into(), item: Some(item("k")) }]));
         let more = t.apply_listing(&r1, Ok(items(&[])), 7);
         assert_eq!(more.len(), 1);
     }
@@ -1584,64 +1593,64 @@ mod tests {
     fn only_open_nodes_are_watched_the_open_folders_branch_first_and_never_more_than_the_cap() {
         let mut t = tree();
         assert!(t.watch_set().is_empty(), "nothing open, nothing watched");
-        follow_all(&mut t, r"C:\Users\ali\Documents", 0);
+        follow_all(&mut t, "/Users/ali/Documents", 0);
         let set = t.watch_set();
-        assert_eq!(set, [PathBuf::from(r"C:\Users\ali")], "only the profile folder is open (Documents is the open folder, not opened)");
+        assert_eq!(set, [PathBuf::from("/Users/ali")], "only the profile folder is open (Documents is the open folder, not opened)");
         // open Documents too: the newest first
-        let docs = id_of(&t, r"C:\Users\ali\Documents");
+        let docs = id_of(&t, "/Users/ali/Documents");
         let rq = t.toggle(docs, 5).remove(0);
         answer(&mut t, &rq, &disk(), 5);
-        assert_eq!(t.watch_set(), [PathBuf::from(r"C:\Users\ali\Documents"), PathBuf::from(r"C:\Users\ali")]);
+        assert_eq!(t.watch_set(), [PathBuf::from("/Users/ali/Documents"), PathBuf::from("/Users/ali")]);
         // a node open under a closed parent is not watched, and is again when the parent opens
-        let ali = id_of(&t, r"C:\Users\ali");
+        let ali = id_of(&t, "/Users/ali");
         t.toggle(ali, 6);
         assert!(t.watch_set().is_empty());
         t.toggle(ali, 7);
         assert_eq!(t.watch_set().len(), 2);
         // the profile folder (a root) and the same folder under its drive are one watch
-        let c = id_of(&t, r"C:\");
+        let c = id_of(&t, "/");
         let r = t.toggle(c, 8).remove(0);
         answer(&mut t, &r, &disk(), 8);
-        let users = id_of(&t, r"C:\Users");
+        let users = id_of(&t, "/Users");
         let r = t.toggle(users, 9).remove(0);
         answer(&mut t, &r, &disk(), 9);
-        let second_ali = t.index[&norm(Path::new(r"C:\Users\ali"))][1];
+        let second_ali = t.index[&norm(Path::new("/Users/ali"))][1];
         let r = t.toggle(second_ali, 10).remove(0);
         answer(&mut t, &r, &disk(), 10);
         let w = t.watch_set();
-        assert_eq!(w.iter().filter(|p| p.as_path() == Path::new(r"C:\Users\ali")).count(), 1);
+        assert_eq!(w.iter().filter(|p| p.as_path() == Path::new("/Users/ali")).count(), 1);
         assert_eq!(w.len(), 4, "C:\\, Users, ali and Documents: {w:?}");
         // a change in that folder is applied to both nodes
-        assert!(t.apply_changes(Path::new(r"C:\Users\ali"), vec![Change { name: "Yeni".into(), item: Some(item("Yeni")) }]));
+        assert!(t.apply_changes(Path::new("/Users/ali"), vec![Change { name: "Yeni".into(), item: Some(item("Yeni")) }]));
         assert_eq!(labels(&t).iter().filter(|(_, n)| n == "Yeni").count(), 2);
         // the cap
         let mut many = NavTree::new();
-        many.set_roots(vec![root(r"C:\", "C", RootKind::Fixed)], 0);
-        let c = id_of(&many, r"C:\");
+        many.set_roots(vec![root("/", "C", RootKind::Fixed)], 0);
+        let c = id_of(&many, "/");
         let r = many.toggle(c, 0).remove(0);
         let names: Vec<String> = (0..100).map(|i| format!("f{i}")).collect();
         many.apply_listing(&r, Ok(names.iter().map(|n| item(n)).collect()), 0);
         for (i, n) in names.iter().enumerate() {
-            let id = id_of(&many, &format!(r"C:\{n}"));
+            let id = id_of(&many, &format!("/{n}"));
             let rq = many.toggle(id, i as u64 + 1).remove(0);
             many.apply_listing(&rq, Ok(items(&["k"])), 0);
         }
         let w = many.watch_set();
         assert_eq!(w.len(), MAX_WATCHES);
-        assert_eq!(w[0], PathBuf::from(r"C:\f99"), "the newest first");
+        assert_eq!(w[0], PathBuf::from("/f99"), "the newest first");
     }
 
     #[test]
     fn reopening_a_branch_lists_it_and_the_open_folders_below_it_again() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Windows\System32", 0);
-        let win = id_of(&t, r"C:\Windows");
-        let c = id_of(&t, r"C:\");
+        follow_all(&mut t, "/Windows/System32", 0);
+        let win = id_of(&t, "/Windows");
+        let c = id_of(&t, "/");
         t.toggle(c, 2); // close the whole branch by its top
         let reqs = t.toggle(c, 3);
         let paths: Vec<PathBuf> = reqs.iter().map(|r| r.path.clone()).collect();
-        assert!(paths.contains(&PathBuf::from(r"C:\")), "{paths:?}");
-        assert!(paths.contains(&PathBuf::from(r"C:\Windows")), "{paths:?}");
+        assert!(paths.contains(&PathBuf::from("/")), "{paths:?}");
+        assert!(paths.contains(&PathBuf::from("/Windows")), "{paths:?}");
         assert!(t.nodes[win as usize].expanded);
         // the rows are there at once, from what was known, and there is no spinner for a refresh
         assert!(labels(&t).iter().any(|(_, n)| n == "System32"));
@@ -1652,15 +1661,15 @@ mod tests {
     fn with_the_follow_setting_off_the_open_folder_is_marked_only_when_its_row_is_there() {
         let mut t = tree();
         // nothing is open: no listing, no opening, no scrolling
-        assert!(t.follow(Some(Path::new(r"C:\Users\ali\Documents")), 0, false).is_empty());
+        assert!(t.follow(Some(Path::new("/Users/ali/Documents")), 0, false).is_empty());
         assert!(!t.marked_row().unwrap().1, "the closest open folder above carries the mark");
         assert!(t.take_scroll_target().is_none());
         assert_eq!(t.rows().len(), 3);
         // the user opens the branch by hand; the same folder is marked on the next navigation
-        let ali = id_of(&t, r"C:\Users\ali");
+        let ali = id_of(&t, "/Users/ali");
         let r = t.toggle(ali, 1).remove(0);
         answer(&mut t, &r, &disk(), 1);
-        assert!(t.follow(Some(Path::new(r"C:\Users\ali\Documents")), 2, false).is_empty());
+        assert!(t.follow(Some(Path::new("/Users/ali/Documents")), 2, false).is_empty());
         let (row, exact) = t.marked_row().unwrap();
         assert!(exact);
         assert_eq!(t.info(&t.rows()[row], 0).label, "Documents");
@@ -1670,21 +1679,21 @@ mod tests {
     #[test]
     fn a_click_selects_that_very_row_even_when_the_folder_stands_in_the_tree_twice() {
         let mut t = tree();
-        let c = id_of(&t, r"C:\");
+        let c = id_of(&t, "/");
         let r = t.toggle(c, 0).remove(0);
         answer(&mut t, &r, &disk(), 0);
-        let users = id_of(&t, r"C:\Users");
+        let users = id_of(&t, "/Users");
         let r = t.toggle(users, 1).remove(0);
         answer(&mut t, &r, &disk(), 1);
-        let under_drive = t.index[&norm(Path::new(r"C:\Users\ali"))][1];
+        let under_drive = t.index[&norm(Path::new("/Users/ali"))][1];
         t.select_node(under_drive);
-        assert!(t.is_marked(Path::new(r"c:\users\ali\")));
+        assert!(t.is_marked(Path::new("/users/ali/")));
         assert_eq!(t.selected_id(), Some(under_drive));
         let (row, exact) = t.marked_row().unwrap();
         assert!(exact);
         assert_eq!(t.rows()[row].id, under_drive);
         assert!(t.take_scroll_target().is_none(), "no jump to the other copy");
-        assert!(!t.is_marked(Path::new(r"C:\Users")));
+        assert!(!t.is_marked(Path::new("/Users")));
     }
 
     /// The star key opens the row's folder and the folders below it as their listings come in, a few levels deep.
@@ -1740,7 +1749,7 @@ mod tests {
         t.key(TreeKey::Down, 0);
         let k = t.key(TreeKey::Right, 1);
         assert_eq!(k.loads.len(), 1);
-        assert_eq!(k.loads[0].path, PathBuf::from(r"C:\"));
+        assert_eq!(k.loads[0].path, PathBuf::from("/"));
         // Right while it loads does nothing more; the listing arrives
         assert!(t.key(TreeKey::Right, 1).cursor_row.is_none());
         answer(&mut t, &k.loads[0], &d, 2);
@@ -1754,10 +1763,10 @@ mod tests {
         let k = t.key(TreeKey::Left, 4);
         assert!(k.changed);
         assert_eq!(t.rows().len(), 3);
-        assert!(t.nodes[id_of(&t, r"C:\") as usize].user_collapsed_ms.is_some());
+        assert!(t.nodes[id_of(&t, "/") as usize].user_collapsed_ms.is_some());
         // Enter asks to navigate to the cursor's folder
         let k = t.key(TreeKey::Enter, 5);
-        assert_eq!(k.navigate.map(|(_, p)| p), Some(PathBuf::from(r"C:\")));
+        assert_eq!(k.navigate.map(|(_, p)| p), Some(PathBuf::from("/")));
         // Up from the second row goes to the first; Up on the first stays
         assert_eq!(t.key(TreeKey::Up, 5).cursor_row, Some(0));
         assert_eq!(t.key(TreeKey::Up, 5).cursor_row, None);
@@ -1766,24 +1775,24 @@ mod tests {
         assert_eq!(t.key(TreeKey::Home, 5).cursor_row, Some(0));
         // the cursor sits under a node that closes: it moves up to that node
         let mut t = tree();
-        follow_all(&mut t, r"C:\Windows\System32", 0);
-        let sys = id_of(&t, r"C:\Windows\System32");
+        follow_all(&mut t, "/Windows/System32", 0);
+        let sys = id_of(&t, "/Windows/System32");
         t.set_cursor(sys);
-        t.toggle(id_of(&t, r"C:\"), 9);
+        t.toggle(id_of(&t, "/"), 9);
         assert_eq!(t.cursor_row(), Some(1));
     }
 
     #[test]
     fn the_cursor_skips_error_rows_and_starts_at_the_open_folder() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Windows", 0);
+        follow_all(&mut t, "/Windows", 0);
         let k = t.key(TreeKey::Down, 0);
         let row = k.cursor_row.unwrap();
         // started at the open folder's row, then moved one down
         assert!(row > t.marked_row().unwrap().0);
         // a failed node: Down passes its error row
         let mut t = tree();
-        let c = id_of(&t, r"C:\");
+        let c = id_of(&t, "/");
         let r = t.toggle(c, 0).remove(0);
         t.apply_listing(&r, Err(ListFailure::Other("x".into())), 0);
         t.set_cursor(c);
@@ -1795,13 +1804,13 @@ mod tests {
     #[test]
     fn a_drive_that_goes_away_takes_its_branch_and_one_that_stays_keeps_its_state() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Windows", 0);
-        let keep = id_of(&t, r"C:\");
-        t.set_roots(vec![root(r"C:\Users\ali", "ali", RootKind::Profile), root(r"C:\", "Yerel Disk (C:)", RootKind::Fixed)], 5);
+        follow_all(&mut t, "/Windows", 0);
+        let keep = id_of(&t, "/");
+        t.set_roots(vec![root("/Users/ali", "ali", RootKind::Profile), root("/", "Yerel Disk (C:)", RootKind::Fixed)], 5);
         assert_eq!(t.root_count(), 2);
         assert!(t.live(keep) && t.nodes[keep as usize].expanded);
         assert!(!labels(&t).iter().any(|(_, n)| n == "Veri (D:)"));
-        t.set_roots(vec![root(r"C:\Users\ali", "ali", RootKind::Profile)], 6);
+        t.set_roots(vec![root("/Users/ali", "ali", RootKind::Profile)], 6);
         assert!(!t.live(keep));
         assert_eq!(labels(&t), vec![(0, "ali".to_string())]);
     }
@@ -1809,8 +1818,8 @@ mod tests {
     #[test]
     fn thousands_of_rows_stay_cheap_to_rebuild() {
         let mut t = NavTree::new();
-        t.set_roots(vec![root(r"C:\", "C", RootKind::Fixed)], 0);
-        let c = id_of(&t, r"C:\");
+        t.set_roots(vec![root("/", "C", RootKind::Fixed)], 0);
+        let c = id_of(&t, "/");
         let r = t.toggle(c, 0).remove(0);
         let names: Vec<String> = (0..20_000).map(|i| format!("klasör {i}")).collect();
         let start = std::time::Instant::now();
@@ -1826,12 +1835,12 @@ mod tests {
     #[test]
     fn a_change_that_comes_while_a_quiet_relist_is_on_its_way_is_not_taken_away_again() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Users\ali\Documents", 0);
-        let ali = id_of(&t, r"C:\Users\ali");
+        follow_all(&mut t, "/Users/ali/Documents", 0);
+        let ali = id_of(&t, "/Users/ali");
         t.toggle(ali, 1); // closed by hand
-        let relist = t.toggle(ali, 2).into_iter().find(|r| r.path == Path::new(r"C:\Users\ali")).expect("the node is listed again, quietly");
+        let relist = t.toggle(ali, 2).into_iter().find(|r| r.path == Path::new("/Users/ali")).expect("the node is listed again, quietly");
         // The listing had passed the place where "Yeni" is made before it was made; the watcher reports it and the tree shows it.
-        assert!(t.apply_changes(Path::new(r"C:\Users\ali"), vec![Change { name: "Yeni".into(), item: Some(item("Yeni")) }]));
+        assert!(t.apply_changes(Path::new("/Users/ali"), vec![Change { name: "Yeni".into(), item: Some(item("Yeni")) }]));
         assert!(labels(&t).iter().any(|(_, n)| n == "Yeni"));
         // The answer comes without it. It must not leave the tree wrong: one more listing is asked for.
         let more = t.apply_listing(&relist, Ok(items(&["Documents", "Downloads", "dir10", "dir2"])), 3);
@@ -1839,15 +1848,15 @@ mod tests {
         t.apply_listing(&more[0], Ok(items(&["Documents", "Downloads", "dir10", "dir2", "Yeni"])), 4);
         assert!(labels(&t).iter().any(|(_, n)| n == "Yeni"), "the new folder is there");
         // and a listing nobody changed anything during asks for nothing more
-        let quiet = t.rescan(Path::new(r"C:\Users\ali")).remove(0);
+        let quiet = t.rescan(Path::new("/Users/ali")).remove(0);
         assert!(t.apply_listing(&quiet, Ok(items(&["Documents", "Yeni"])), 5).is_empty());
     }
 
     #[test]
     fn reports_that_come_while_a_folder_is_being_listed_ask_for_one_more_listing_not_one_each() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Users\ali\Documents", 0);
-        let ali = Path::new(r"C:\Users\ali");
+        follow_all(&mut t, "/Users/ali/Documents", 0);
+        let ali = Path::new("/Users/ali");
         let first = t.rescan(ali).remove(0);
         assert!(t.rescan(ali).is_empty(), "one listing at a time");
         assert!(t.rescan(ali).is_empty());
@@ -1864,26 +1873,26 @@ mod tests {
     fn closed_branches_are_freed_above_the_budget_but_never_the_open_folders_branch() {
         let mut t = NavTree::new();
         t.budget_override = Some(20);
-        t.set_roots(vec![root(r"C:\", "C", RootKind::Fixed)], 0);
-        let c = id_of(&t, r"C:\");
+        t.set_roots(vec![root("/", "C", RootKind::Fixed)], 0);
+        let c = id_of(&t, "/");
         let r = t.toggle(c, 0).remove(0);
         let folders: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
         t.apply_listing(&r, Ok(folders.iter().map(|n| item(n)).collect()), 0);
         for n in &folders {
-            let id = id_of(&t, &format!(r"C:\{n}"));
+            let id = id_of(&t, &format!("/{n}"));
             let rq = t.toggle(id, 1).remove(0);
             t.apply_listing(&rq, Ok(items(&["k0", "k1", "k2", "k3", "k4"])), 1);
         }
         let live = |t: &NavTree| t.nodes.len() - t.free.len();
         assert_eq!(live(&t), 1 + 10 + 50);
-        assert!(t.follow(Some(Path::new(r"C:\f3\k1")), 2, true).is_empty());
+        assert!(t.follow(Some(Path::new("/f3/k1")), 2, true).is_empty());
         for (i, n) in folders.iter().enumerate() {
-            t.toggle(id_of(&t, &format!(r"C:\{n}")), 100 + i as u64); // the user closes them one by one
+            t.toggle(id_of(&t, &format!("/{n}")), 100 + i as u64); // the user closes them one by one
         }
-        let f3 = id_of(&t, r"C:\f3");
+        let f3 = id_of(&t, "/f3");
         assert_eq!(t.nodes[f3 as usize].children.len(), 5, "the open folder's branch is kept");
         assert_eq!(live(&t), 1 + 10 + 5);
-        let f5 = id_of(&t, r"C:\f5");
+        let f5 = id_of(&t, "/f5");
         assert!(t.nodes[f5 as usize].children.is_empty() && t.can_expand(f5), "a freed branch still shows its chevron");
         assert!(t.marked_row().is_some());
         // it is listed again, with the spinner, when it is opened
@@ -1894,8 +1903,8 @@ mod tests {
         assert_eq!(t.nodes[f5 as usize].children.len(), 1);
         // with the budget not reached nothing is freed
         let mut small = tree();
-        follow_all(&mut small, r"C:\Windows\System32", 0);
-        let win = id_of(&small, r"C:\Windows");
+        follow_all(&mut small, "/Windows/System32", 0);
+        let win = id_of(&small, "/Windows");
         small.toggle(win, 5);
         assert!(!small.nodes[win as usize].children.is_empty());
     }
@@ -1903,27 +1912,27 @@ mod tests {
     #[test]
     fn a_case_only_rename_gives_what_is_open_below_it_the_new_spelling() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Users\ali\Documents\a", 0);
-        let a = id_of(&t, r"C:\Users\ali\Documents\a");
-        assert!(t.apply_changes(Path::new(r"C:\Users\ali"), vec![Change { name: "documents".into(), item: Some(item("DOCUMENTS")) }]));
-        assert_eq!(t.path_of(a), Some(Path::new(r"C:\Users\ali\DOCUMENTS\a")));
-        assert!(t.nodes[id_of(&t, r"C:\Users\ali\Documents") as usize].expanded, "still open");
+        follow_all(&mut t, "/Users/ali/Documents/a", 0);
+        let a = id_of(&t, "/Users/ali/Documents/a");
+        assert!(t.apply_changes(Path::new("/Users/ali"), vec![Change { name: "documents".into(), item: Some(item("DOCUMENTS")) }]));
+        assert_eq!(t.path_of(a), Some(Path::new("/Users/ali/DOCUMENTS/a")));
+        assert!(t.nodes[id_of(&t, "/Users/ali/Documents") as usize].expanded, "still open");
         assert!(t.marked_row().unwrap().1, "still the open folder");
     }
 
     #[test]
     fn a_link_that_leads_back_up_cannot_make_the_walk_or_the_watches_loop() {
         let mut t = NavTree::new();
-        t.set_roots(vec![root(r"C:\", "C", RootKind::Fixed)], 0);
+        t.set_roots(vec![root("/", "C", RootKind::Fixed)], 0);
         // every folder under C:\a lists a folder "loop" (a junction to C:\a), the deepest asked-for one lists "x"
         let lister = |p: &Path| -> Vec<DirItem> {
             match norm(p).as_str() {
-                r"c:\" => items(&["a"]),
-                r"c:\a\loop\loop\loop" => items(&["x"]),
+                "/" => items(&["a"]),
+                "/a/loop/loop/loop" => items(&["x"]),
                 _ => items(&["loop"]),
             }
         };
-        let mut todo = t.follow(Some(Path::new(r"C:\a\loop\loop\loop\x")), 0, true);
+        let mut todo = t.follow(Some(Path::new("/a/loop/loop/loop/x")), 0, true);
         let mut guard = 0;
         while let Some(r) = todo.pop() {
             let l = lister(&r.path);
@@ -1940,7 +1949,7 @@ mod tests {
     #[test]
     fn a_root_that_stays_takes_the_new_label_and_kind() {
         let mut t = tree();
-        t.set_roots(vec![root(r"C:\Users\ali", "ali", RootKind::Profile), root(r"C:\", "Sistem (C:)", RootKind::Removable)], 1);
+        t.set_roots(vec![root("/Users/ali", "ali", RootKind::Profile), root("/", "Sistem (C:)", RootKind::Removable)], 1);
         let rows = t.rows().to_vec();
         assert_eq!(t.info(&rows[1], 1).label, "Sistem (C:)");
         assert_eq!(t.info(&rows[1], 1).root, Some(RootKind::Removable));
@@ -1950,18 +1959,18 @@ mod tests {
     #[test]
     fn the_row_of_a_node_is_found_without_a_scan_and_never_wrongly() {
         let mut t = tree();
-        follow_all(&mut t, r"C:\Users\ali\Documents\a", 0);
+        follow_all(&mut t, "/Users/ali/Documents/a", 0);
         for (i, r) in t.rows().to_vec().iter().enumerate() {
             assert_eq!(t.row_index(r.id), Some(i));
         }
         // a node that has no row (closed branch) and a node that was freed have none
-        let b = id_of(&t, r"C:\Users\ali\Documents\b");
-        let docs = id_of(&t, r"C:\Users\ali\Documents");
+        let b = id_of(&t, "/Users/ali/Documents/b");
+        let docs = id_of(&t, "/Users/ali/Documents");
         assert!(t.row_index(b).is_some());
         t.toggle(docs, 9);
         assert_eq!(t.row_index(b), None);
         t.toggle(docs, 10);
-        t.apply_changes(Path::new(r"C:\Users\ali\Documents"), vec![Change { name: "b".into(), item: None }]);
+        t.apply_changes(Path::new("/Users/ali/Documents"), vec![Change { name: "b".into(), item: None }]);
         assert_eq!(t.row_index(b), None, "freed");
         assert_eq!(t.row_index(10_000), None);
     }

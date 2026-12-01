@@ -67,19 +67,76 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     get_image_while(path, size, kind, &|| false)
 }
 
+/// Rasterizes an SVG string at `size`x`size` pixels into straight-alpha BGRA.
+pub fn render_svg_to_bgra(svg: &str, size: u32) -> Option<Bgra> {
+    let size = size.max(1);
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
+    let svg_size = tree.size();
+    let sx = size as f32 / svg_size.width().max(1.0);
+    let sy = size as f32 / svg_size.height().max(1.0);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(sx, sy), &mut pixmap.as_mut());
+    let mut data = pixmap.take();
+    for px in data.chunks_exact_mut(4) {
+        px.swap(0, 2); // RGBA -> BGRA
+    }
+    straighten_bgra(&mut data);
+    Some(Bgra { width: size, height: size, data })
+}
+
+/// Renders the bundled Applications folder artwork for the sidebar.
+pub fn app_store_icon(_dark: bool) -> Option<Bgra> {
+    render_svg_to_bgra(include_str!("../assets/win11-icons/applications.svg"), 48)
+}
+
+/// Renders a solid filled tag icon in `color_rgb` (`0xRRGGBB`) for the sidebar Tags section.
+pub fn solid_tag_icon(color_rgb: u32) -> Option<Bgra> {
+    let hex = format!("#{:06x}", color_rgb & 0xFF_FFFF);
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path fill="{hex}" fill-rule="evenodd" d="M3 5.5A2.5 2.5 0 0 1 5.5 3h5.17a2.5 2.5 0 0 1 1.77.73l7.83 7.83a2.5 2.5 0 0 1 0 3.54l-5.17 5.17a2.5 2.5 0 0 1-3.54 0L3.73 12.44A2.5 2.5 0 0 1 3 10.67V5.5Zm4.5 1a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z"/>
+</svg>"##
+    );
+    render_svg_to_bgra(&svg, 48)
+}
+
+/// Whether `path` is an iCloud/File Provider dataless placeholder (not downloaded locally).
+/// Reading or opening it would trigger an automatic cloud download.
+pub(crate) fn is_dataless(path: &Path) -> bool {
+    const SF_DATALESS: u32 = 0x4000_0000;
+    std::fs::symlink_metadata(path)
+        .map(|md| std::os::macos::fs::MetadataExt::st_flags(&md) & SF_DATALESS != 0)
+        .unwrap_or(false)
+}
+
 /// [`get_image`] that gives up when `cancel` says the folder changed: a worker stops waiting for
 /// Quick Look instead of holding the queue (and a decode) for a picture nobody will see.
 fn get_image_while(path: &Path, size: u32, kind: Kind, cancel: &dyn Fn() -> bool) -> anyhow::Result<Bgra> {
+    if crate::shell::is_alias_file(path) {
+        if cancel() {
+            anyhow::bail!("cancelled");
+        }
+        if let Some(bgra) = crate::file_icons::shortcut_icon() {
+            return Ok(bgra);
+        }
+    }
+    // Folders (and macOS bundle directories) keep their system icons.
     if path.is_dir() {
         if cancel() {
-            anyhow::bail!("iptal edildi");
+            anyhow::bail!("cancelled");
         }
         return icon_for(path, size);
     }
+    // Regular files use bundled Fluent UI file-type icons instead of NSWorkspace.
+    if kind == Kind::Icon || is_dataless(path) {
+        if cancel() {
+            anyhow::bail!("cancelled");
+        }
+        return crate::file_icons::icon_for_path(path, size);
+    }
     // Thumbnails: Quick Look has providers for video, PDF, Office, HEIC/RAW and the rest, and
-    // draws them the way the Finder does. Icons: the picture of the type is enough.
-    if kind == Kind::Thumbnail
-        && !cancel()
+    // draws them the way the Finder does.
+    if !cancel()
         && let Ok(t) = quick_look(path, size, cancel)
     {
         return Ok(t);
@@ -94,12 +151,8 @@ fn get_image_while(path: &Path, size: u32, kind: Kind, cancel: &dyn Fn() -> bool
             let thumb = img.thumbnail(size.max(1), size.max(1)).to_rgba8();
             Ok(rgba_to_bgra(&thumb))
         }
-        // Not a picture this crate knows: the Finder's icon for the type (an app's own icon, a
-        // document's), which is what Explorer shows for a file type too.
-        Err(e) => match icon_for(path, size) {
-            Ok(icon) => Ok(icon),
-            Err(_) => Err(e.into()),
-        },
+        // Not a picture this crate knows: fall back to the Fluent UI file-type icon.
+        Err(_) => crate::file_icons::icon_for_path(path, size),
     }
 }
 

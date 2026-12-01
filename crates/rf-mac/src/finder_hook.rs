@@ -4,6 +4,7 @@
 
 use std::ffi::{CStr, c_void};
 use std::ptr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -172,6 +173,7 @@ unsafe extern "C" {
         name: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementPerformAction(element: AxRef, action: CFStringRef) -> i32;
     fn CGEventTapCreate(
         location: u32,
         placement: u32,
@@ -182,12 +184,14 @@ unsafe extern "C" {
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enabled: bool);
     fn CGEventGetFlags(event: EventRef) -> u64;
+    fn CGEventGetIntegerValueField(event: EventRef, field: u32) -> i64;
     fn CGEventGetLocation(event: EventRef) -> CGPoint;
     fn proc_pidpath(pid: i32, buffer: *mut c_void, size: u32) -> i32;
 }
 
 struct TapContext<'a> {
     system: CFType,
+    executable: PathBuf,
     tap: CFMachPortRef,
     swallowing: bool,
     open: &'a dyn Fn() -> bool,
@@ -215,6 +219,7 @@ fn run_tap(
     }
     let mut context = TapContext {
         system: unsafe { CFType::wrap_under_create_rule(system) },
+        executable: executable.to_path_buf(),
         tap: ptr::null_mut(),
         swallowing: false,
         open,
@@ -345,24 +350,54 @@ unsafe extern "C" fn on_mouse(
     if event.is_null() {
         return event;
     }
-    let finder = kind == DOWN
-        && plain_click(
-            ENABLED.load(Ordering::SeqCst),
-            APP_AVAILABLE.load(Ordering::SeqCst),
-            unsafe { CGEventGetFlags(event) },
-        )
-        && finder_at(&context.system, unsafe { CGEventGetLocation(event) });
-    match mouse_action(&mut context.swallowing, kind, finder) {
-        Action::Pass => event,
-        Action::Swallow => ptr::null_mut(),
-        Action::Open => {
-            if (context.open)() {
-                ptr::null_mut()
-            } else {
-                context.swallowing = false;
-                event
+    let enabled = ENABLED.load(Ordering::SeqCst);
+    let available = APP_AVAILABLE.load(Ordering::SeqCst);
+    if kind == DOWN && plain_click(enabled, available, unsafe { CGEventGetFlags(event) }) {
+        let point = unsafe { CGEventGetLocation(event) };
+        if unsafe { CGEventGetIntegerValueField(event, 1) } == 2 {
+            if let Some(path) = desktop_item_at(&context.system, point) {
+                if let Some(target) = crate::sta::call(Duration::from_millis(40), move || {
+                    crate::shell::external_folder_target(&path.to_string_lossy())
+                })
+                .flatten()
+                {
+                    if std::process::Command::new(&context.executable).arg(target).spawn().is_ok() {
+                        context.swallowing = true;
+                        return ptr::null_mut();
+                    }
+                }
             }
         }
+        match dock_click_target(&context.system, point) {
+            Some(DockTarget::FinderApp) => {
+                context.swallowing = true;
+                if (context.open)() {
+                    return ptr::null_mut();
+                }
+                context.swallowing = false;
+                return event;
+            }
+            Some(DockTarget::StackFolder { path, dock_item }) => {
+                if std::process::Command::new(&context.executable).arg(&path).spawn().is_ok() {
+                    // Dismiss the open Dock stack since the button click itself is swallowed.
+                    unsafe {
+                        AXUIElementPerformAction(
+                            dock_item.as_CFTypeRef(),
+                            CFString::new("AXPress").as_concrete_TypeRef(),
+                        );
+                    }
+                    context.swallowing = true;
+                    return ptr::null_mut();
+                }
+                return event;
+            }
+            None => {}
+        }
+    }
+    match mouse_action(&mut context.swallowing, kind, false) {
+        Action::Pass => event,
+        Action::Swallow => ptr::null_mut(),
+        Action::Open => event,
     }
 }
 
@@ -397,10 +432,26 @@ fn owned_value(error: i32, value: CFTypeRef) -> Option<CFType> {
     (error == 0).then_some(value)
 }
 
-fn string_is(value: Option<CFType>, expected: &str) -> bool {
+fn string_value(value: Option<CFType>) -> Option<String> {
     value
         .and_then(|v| v.downcast_into::<CFString>())
-        .is_some_and(|v| v == CFString::new(expected))
+        .map(|v| v.to_string())
+}
+
+fn string_is(value: Option<CFType>, expected: &str) -> bool {
+    string_value(value).is_some_and(|v| v == expected)
+}
+
+fn element_process_is(element: &CFType, expected: &[u8]) -> bool {
+    let mut pid = 0;
+    let mut executable = [0u8; 4096];
+    let got_pid = unsafe { AXUIElementGetPid(element.as_CFTypeRef(), &mut pid) } == 0;
+    got_pid
+        && unsafe { proc_pidpath(pid, executable.as_mut_ptr().cast(), executable.len() as u32) } > 0
+        && CStr::from_bytes_until_nul(&executable)
+            .ok()
+            .map(CStr::to_bytes)
+            == Some(expected)
 }
 
 fn finder_url(value: Option<CFType>) -> bool {
@@ -452,44 +503,138 @@ fn element_at(system: &CFType, mut point: CGPoint, deadline: Instant) -> Option<
     None
 }
 
-fn finder_at(system: &CFType, point: CGPoint) -> bool {
-    let deadline = Instant::now() + AX_BUDGET;
-    let Some(mut element) = element_at(system, point, deadline) else {
-        return false;
-    };
-    let mut pid = 0;
-    let mut executable = [0u8; 4096];
-    if unsafe { AXUIElementGetPid(element.as_CFTypeRef(), &mut pid) } != 0
-        || unsafe { proc_pidpath(pid, executable.as_mut_ptr().cast(), executable.len() as u32) }
-            <= 0
-        || CStr::from_bytes_until_nul(&executable)
-            .ok()
-            .map(CStr::to_bytes)
-            != Some(DOCK)
-    {
-        return false;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FinderButtonPattern {
+    Exact(String),
+    Template { prefix: String, suffix: String },
+}
+
+impl FinderButtonPattern {
+    fn from_localized(raw: &str) -> Self {
+        for placeholder in ["%@", "%1$@"] {
+            if let Some((prefix, suffix)) = raw.split_once(placeholder) {
+                return Self::Template {
+                    prefix: prefix.to_string(),
+                    suffix: suffix.to_string(),
+                };
+            }
+        }
+        Self::Exact(raw.to_string())
     }
+
+    fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Exact(s) => text == s,
+            Self::Template { prefix, suffix } => {
+                text.len() > prefix.len() + suffix.len()
+                    && text.starts_with(prefix)
+                    && text.ends_with(suffix)
+                    && text[prefix.len()..text.len() - suffix.len()]
+                        .chars()
+                        .any(char::is_numeric)
+            }
+        }
+    }
+}
+
+fn load_dock_patterns_for_lproj(dock: &objc2_foundation::NSBundle, lang: &str, out: &mut Vec<FinderButtonPattern>) {
+    use objc2_foundation::{NSBundle, NSString};
+    let Some(lproj) = dock.pathForResource_ofType(Some(&NSString::from_str(lang)), Some(&NSString::from_str("lproj"))) else {
+        return;
+    };
+    let Some(sub) = NSBundle::bundleWithPath(&lproj) else {
+        return;
+    };
+    for key in ["SHOW_IN_FINDER", "%@ MORE_IN_FINDER", "%@ ONE_MORE_IN_FINDER"] {
+        let val = sub
+            .localizedStringForKey_value_table(&NSString::from_str(key), Some(&NSString::from_str("")), None)
+            .to_string();
+        if !val.is_empty() && val != key {
+            let pat = FinderButtonPattern::from_localized(&val);
+            if !out.contains(&pat) {
+                out.push(pat);
+            }
+        }
+    }
+}
+
+fn dock_finder_button_patterns() -> &'static [FinderButtonPattern] {
+    static PATTERNS: OnceLock<Vec<FinderButtonPattern>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        use objc2_foundation::{NSBundle, NSString};
+        let mut out = Vec::new();
+        if let Some(dock) = NSBundle::bundleWithPath(&NSString::from_str("/System/Library/CoreServices/Dock.app")) {
+            let available = dock.localizations();
+            let preferred = NSBundle::preferredLocalizationsFromArray_forPreferences(&available, None);
+            for i in 0..preferred.count() {
+                let lang = preferred.objectAtIndex(i).to_string();
+                load_dock_patterns_for_lproj(&dock, &lang, &mut out);
+            }
+            load_dock_patterns_for_lproj(&dock, "en", &mut out);
+        }
+        if out.is_empty() {
+            out.push(FinderButtonPattern::Exact("Open in Finder".into()));
+            out.push(FinderButtonPattern::Template {
+                prefix: "".into(),
+                suffix: " More in Finder".into(),
+            });
+        }
+        out
+    })
+}
+
+fn is_dock_open_in_finder_label(text: &str) -> bool {
+    dock_finder_button_patterns().iter().any(|p| p.matches(text))
+}
+
+enum DockTarget {
+    FinderApp,
+    StackFolder { path: PathBuf, dock_item: CFType },
+}
+
+fn dock_click_target(system: &CFType, point: CGPoint) -> Option<DockTarget> {
+    let deadline = Instant::now() + AX_BUDGET;
+    let mut element = element_at(system, point, deadline)?;
+    if !element_process_is(&element, DOCK) {
+        return None;
+    }
+    let mut saw_open_in_finder = false;
     // Recheck the live Dock item, rather than caching a rectangle that magnification changes.
     for _ in 0..6 {
         if string_is(
             attribute(system, &element, "AXRole", deadline),
             "AXDockItem",
         ) {
-            return string_is(
-                attribute(system, &element, "AXSubrole", deadline),
-                "AXApplicationDockItem",
-            ) && finder_url(attribute(system, &element, "AXURL", deadline))
-                && Instant::now() < deadline;
+            let subrole = string_value(attribute(system, &element, "AXSubrole", deadline));
+            if subrole.as_deref() == Some("AXApplicationDockItem") {
+                return (finder_url(attribute(system, &element, "AXURL", deadline))
+                    && Instant::now() < deadline)
+                    .then_some(DockTarget::FinderApp);
+            }
+            if subrole.as_deref() == Some("AXFolderDockItem") && saw_open_in_finder {
+                let path = attribute(system, &element, "AXURL", deadline)
+                    .and_then(|v| v.downcast_into::<CFURL>())
+                    .and_then(|url| url.to_path())?;
+                return (Instant::now() < deadline).then_some(DockTarget::StackFolder {
+                    path,
+                    dock_item: element,
+                });
+            }
+            return None;
         }
-        let Some(parent) = attribute(system, &element, "AXParent", deadline) else {
-            break;
-        };
+        if !saw_open_in_finder {
+            let title = string_value(attribute(system, &element, "AXTitle", deadline));
+            let desc = string_value(attribute(system, &element, "AXDescription", deadline));
+            saw_open_in_finder = title.as_deref().is_some_and(is_dock_open_in_finder_label)
+                || desc.as_deref().is_some_and(is_dock_open_in_finder_label);
+        }
+        let parent = attribute(system, &element, "AXParent", deadline)?;
         if parent.type_of() != unsafe { AXUIElementGetTypeID() } {
             break;
         }
         element = parent;
     }
-    false
+    None
 }
 
 fn screen_point(point: CGPoint, displays: &[CGRect]) -> CGPoint {
@@ -533,12 +678,12 @@ mod tests {
     fn file_notifications_report_executable_deletion_and_whole_app_move() {
         for remove_file in [true, false] {
             let root = std::env::temp_dir().join(format!(
-                "brysk-finder-watch-{}-{remove_file}",
+                "ifinder-finder-watch-{}-{remove_file}",
                 std::process::id()
             ));
             std::fs::create_dir(&root).unwrap();
             let bundle = root.join("Brysk.app");
-            let exe = bundle.join("Contents/MacOS/brysk");
+            let exe = bundle.join("Contents/MacOS/ifinder");
             std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
             std::fs::write(&exe, b"test executable").unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -637,6 +782,33 @@ mod tests {
     }
 
     #[test]
+    fn stack_open_in_finder_patterns_match_localized_labels_and_reject_files() {
+        let zh_exact = FinderButtonPattern::from_localized("在访达中打开");
+        let zh_more = FinderButtonPattern::from_localized("“访达”中还有%@个");
+        let en_exact = FinderButtonPattern::from_localized("Open in Finder");
+        let en_more = FinderButtonPattern::from_localized("%@ More in Finder");
+        let ja_more = FinderButtonPattern::from_localized("その他%@項目をFinderで開く");
+
+        assert!(zh_exact.matches("在访达中打开"));
+        assert!(!zh_exact.matches("在访达中打开.txt"));
+        assert!(zh_more.matches("“访达”中还有1个"));
+        assert!(zh_more.matches("“访达”中还有128个"));
+        assert!(!zh_more.matches("“访达”中还有个"));
+        assert!(!zh_more.matches("“访达”中还有abc个"));
+        assert!(en_exact.matches("Open in Finder"));
+        assert!(en_more.matches("5 More in Finder"));
+        assert!(!en_more.matches("More in Finder"));
+        assert!(ja_more.matches("その他12項目をFinderで開く"));
+
+        // Ensure patterns load cleanly from the installed Dock bundle.
+        let loaded = dock_finder_button_patterns();
+        assert!(!loaded.is_empty());
+        assert!(is_dock_open_in_finder_label("Open in Finder"));
+        assert!(is_dock_open_in_finder_label("3 More in Finder"));
+        assert!(!is_dock_open_in_finder_label("paper.png"));
+    }
+
+    #[test]
     fn edge_probe_handles_multiple_displays_and_does_not_pull_in_offscreen_points() {
         let displays = [
             CGRect::new(
@@ -664,4 +836,26 @@ mod tests {
             assert_eq!((actual.x, actual.y), expected);
         }
     }
+}
+
+/// Only Finder-owned desktop items; ordinary app windows and document icons pass through.
+fn desktop_item_at(system: &CFType, point: CGPoint) -> Option<PathBuf> {
+    let deadline = Instant::now() + Duration::from_millis(80);
+    let mut element = element_at(system, point, deadline)?;
+    if !element_process_is(
+        &element,
+        b"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+    ) {
+        return None;
+    }
+    let desktop = dirs::desktop_dir()?;
+    for _ in 0..4 {
+        if let Some(path) = attribute(system, &element, "AXURL", deadline)
+            .and_then(|v| v.downcast_into::<CFURL>()).and_then(|url| url.to_path()) {
+            return (path.parent() == Some(desktop.as_path())).then_some(path);
+        }
+        element = attribute(system, &element, "AXParent", deadline)?;
+        if element.type_of() != unsafe { AXUIElementGetTypeID() } { return None; }
+    }
+    None
 }

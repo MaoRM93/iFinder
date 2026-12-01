@@ -7,7 +7,7 @@
 //! for that window.
 //!
 //! Opened from a window that shows glass, the menu is the liquid look (`liquid`): every level is a popup on real glass
-//! (`glass_watch::PopupGlass`, a plain fill until it runs), rows are 34 high, a ticked row has its tick at the leading edge and the
+//! (`glass_watch::PopupGlass`, a plain fill until it runs), rows are 28 high, a ticked row has its tick at the leading edge and the
 //! highlight is one capsule that glides from row to row.
 
 use std::cell::RefCell;
@@ -129,9 +129,17 @@ pub enum Pending {
 }
 
 const W: f32 = 300.;
-const QUICK_H: f32 = 45.;
+const QUICK_H: f32 = 54.;
 const EDGE: f32 = 8.;
 const HOVER_DELAY: Duration = Duration::from_millis(220);
+
+fn menu_metrics(liquid: bool) -> Metrics {
+    if liquid {
+        Metrics { row_h: 28.0, hl_h: 24.0, pad_x: 8.0, pad_y: 5.0, sep_h: 7.0, sep_inset: 10.0 }
+    } else {
+        Metrics { row_h: 27.0, hl_h: 0.0, pad_x: 4.0, pad_y: 4.0, sep_h: 7.0, sep_inset: 0.0 }
+    }
+}
 
 pub struct MenuView {
     quick: Vec<Quick>,
@@ -200,11 +208,35 @@ fn host(cx: &App) -> Option<HostState> {
     cx.try_global::<Host>().and_then(|h| h.0.clone())
 }
 
+/// Strip leading, consecutive, and terminal separators at every level, including lazily populated submenus.
+fn normalize_separators(items: Vec<Item>) -> Vec<Item> {
+    let mut out = Vec::with_capacity(items.len());
+    for mut item in items {
+        match &mut item {
+            Item::Separator => {
+                if out.is_empty() || matches!(out.last(), Some(Item::Separator)) {
+                    continue;
+                }
+            }
+            Item::Sub { items: Sub::Items(children), .. } => {
+                *children = Rc::new(normalize_separators(children.as_ref().clone()));
+            }
+            _ => {}
+        }
+        out.push(item);
+    }
+    while matches!(out.last(), Some(Item::Separator)) {
+        out.pop();
+    }
+    out
+}
+
 /// Opens `menu` at `pos` (window coordinates), replacing any open menu.
-pub fn show(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
+pub fn show(mut menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     if host(cx).is_some() {
         close(window, cx);
     }
+    menu.items = normalize_separators(menu.items);
     let restore = window.focused(cx);
     let main = window.window_handle();
     let view = cx.new(|cx| MenuView {
@@ -233,7 +265,7 @@ pub fn show(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -
         let wins: Wins = Default::default();
         view.update(cx, |m, _| m.popup = Some(PopupState { anchor, area, display, wins: wins.clone() }));
         cx.set_global(Host(Some(HostState { main, view: view.clone(), restore: restore.clone(), popup: true, wins })));
-        gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
         if sync_popups(&view, cx) {
             // follow level changes (submenus opening, shell items arriving)
             cx.observe(&view, |view, cx| {
@@ -246,7 +278,7 @@ pub fn show(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -
             return view;
         }
         log::warn!("menu: popup window failed, drawing in-window");
-        gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
         view.update(cx, |m, _| m.popup = None);
     }
     window.focus(&view.read(cx).focus.clone(), cx);
@@ -267,14 +299,14 @@ pub fn current(window: &Window, cx: &App) -> Option<Entity<MenuView>> {
 }
 
 /// The screen rectangle of a window of ours (device px); `None` when it is gone.
-fn screen_rect(w: AnyWindowHandle, cx: &mut App) -> Option<rf_win::dock::layout::Rect> {
+fn screen_rect(w: AnyWindowHandle, cx: &mut App) -> Option<rf_mac::dock::layout::Rect> {
     #[cfg(windows)]
     {
         let hwnd = w.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).ok()?;
         let mut r = windows::Win32::Foundation::RECT::default();
         // SAFETY: a plain read of a window's rectangle.
         unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(windows::Win32::Foundation::HWND(hwnd as *mut _), &mut r).ok()? };
-        Some(rf_win::dock::layout::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
+        Some(rf_mac::dock::layout::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
     }
     #[cfg(not(windows))]
     {
@@ -311,7 +343,7 @@ fn front_is_ours() -> bool {
 /// never got the foreground is never told that it lost it). A look every [`ORPHAN_LOOK`] while this menu is the open one; nothing
 /// runs once it is closed.
 fn watch_orphan(view: Entity<MenuView>, cx: &mut App) {
-    use rf_win::dock::panel as geo;
+    use rf_mac::dock::panel as geo;
     let opened = Instant::now();
     cx.spawn(async move |cx| {
         let mut was_down = geo::any_button_down();
@@ -356,7 +388,7 @@ pub fn close(window: &mut Window, cx: &mut App) {
         window.refresh();
         return;
     }
-    gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
     let wins: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
     // after the current update: a window can't be removed while it is the one being updated
     cx.defer(move |cx| {
@@ -460,7 +492,7 @@ fn open_level(
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if let Ok(h) = w.window_handle() {
             if let RawWindowHandle::Win32(h) = h.as_raw() {
-                rf_win::window::set_dark_mode(h.hwnd.get(), dark);
+                rf_mac::window::set_dark_mode(h.hwnd.get(), dark);
                 crate::glass::keep_out_of_capture(h.hwnd.get());
             }
         }
@@ -531,6 +563,10 @@ impl Render for LevelView {
             window.request_animation_frame();
         }
         // over glass a wash, or the plain fill until the glass runs (never a see-through panel with nothing behind it)
+        // macOS composites the native blur; only the tint follows the existing settings.
+        #[cfg(target_os = "macos")]
+        let fill = Some(p.window_bg);
+        #[cfg(not(target_os = "macos"))]
         let fill = self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| theme::popup_fill(&p));
         div()
             .size_full()
@@ -550,7 +586,7 @@ impl Render for LevelView {
 struct IconCache(std::collections::HashMap<u64, Arc<RenderImage>>);
 impl Global for IconCache {}
 
-pub fn shell_icon(icon: &rf_win::ctxmenu::ShellIcon, cx: &mut App) -> Option<Arc<RenderImage>> {
+pub fn shell_icon(icon: &rf_mac::ctxmenu::ShellIcon, cx: &mut App) -> Option<Arc<RenderImage>> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (icon.width, icon.height).hash(&mut h);
@@ -629,10 +665,7 @@ impl MenuView {
             }
         }
         // no separator at the end
-        while matches!(root.last(), Some(Item::Separator)) {
-            root.pop();
-        }
-        self.root = Rc::new(root);
+        self.root = Rc::new(normalize_separators(root));
         self.root_gen += 1;
         self.open.clear();
         self.glides.borrow_mut().clear();
@@ -640,6 +673,10 @@ impl MenuView {
     }
 
     pub fn set_pending(&mut self, key: &'static str, p: Pending, cx: &mut Context<Self>) {
+        let p = match p {
+            Pending::Ready(items) => Pending::Ready(Rc::new(normalize_separators(items.as_ref().clone()))),
+            other => other,
+        };
         self.pending.insert(key, p);
         cx.notify();
     }
@@ -775,19 +812,30 @@ impl MenuView {
     }
 
     fn render_quick(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let mut row = h_flex().h(px(QUICK_H - 1.)).px_1().gap_1().items_center();
+        let mut row = h_flex().h(px(QUICK_H - 1.)).px_1().gap_0p5().items_center();
         for (i, q) in self.quick.iter().enumerate() {
             let run = q.run.clone();
             let tip = SharedString::from(crate::shortcuts::hint(&q.tip));
+            let short_label: SharedString = tip
+                .split("  (")
+                .next()
+                .unwrap_or(&tip)
+                .split(" (")
+                .next()
+                .unwrap_or(&tip)
+                .trim()
+                .to_string()
+                .into();
             row = row.child(
-                div()
+                v_flex()
                     .id(("mq", i))
-                    .w(px(36.))
-                    .h(px(32.))
-                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(44.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
+                    .gap(px(3.))
+                    .rounded(px(6.))
                     .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
                     .text_color(if q.enabled { p.text } else { p.text_tertiary })
                     .when(q.enabled, |d| {
@@ -795,10 +843,18 @@ impl MenuView {
                             .active(|s| s.bg(p.pressed))
                             .on_click(cx.listener(move |_, _, window, cx| run_in_main(run.clone(), window, cx)))
                     })
-                    .child(Icon::new(q.icon).size(px(16.))),
+                    .child(crate::dual_icons::render(q.icon, px(18.), q.enabled, p.dark, None))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .whitespace_nowrap()
+                            .text_color(if q.enabled { p.text_secondary } else { p.text_tertiary })
+                            .child(short_label),
+                    ),
             );
         }
-        v_flex().child(row).child(div().h(px(1.)).mx(px(-liquid::metrics(self.liquid).pad_x)).bg(p.divider)).into_any_element()
+        v_flex().child(row).child(div().h(px(1.)).mx(px(-menu_metrics(self.liquid).pad_x)).bg(p.divider)).into_any_element()
     }
 
     fn capsule_row(&self, lv: usize, items: &[Item]) -> Capsule {
@@ -842,7 +898,7 @@ impl MenuView {
     /// `column`: the level reserves the leading tick column (liquid look, some row ticked).
     fn render_row(&self, level: usize, ix: usize, item: &Item, column: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let highlighted = self.hl == Some((level, ix)) || self.open.get(level) == Some(&ix);
-        let m = liquid::metrics(self.liquid);
+        let m = menu_metrics(self.liquid);
         match item {
             Item::Separator => div()
                 .h(px(m.sep_h))
@@ -898,9 +954,9 @@ fn row_content(label: SharedString, icon: MenuIcon, hint: Option<SharedString>, 
     let hint = hint.map(|h| SharedString::from(crate::shortcuts::hint(&h)));
     let icon_el: AnyElement = match icon {
         MenuIcon::None => div().into_any_element(),
-        MenuIcon::Lucide(l) => Icon::new(l).size(px(16.)).into_any_element(),
-        MenuIcon::Tinted(l, c) => Icon::new(l).size(px(16.)).text_color(c).into_any_element(),
-        MenuIcon::Image(img) => gpui_kit::img(img).size(px(16.)).into_any_element(),
+        MenuIcon::Lucide(l) => crate::dual_icons::render_menu(l, px(15.), enabled, p.dark, None),
+        MenuIcon::Tinted(l, c) => Icon::new(l).size(px(15.)).text_color(c).into_any_element(),
+        MenuIcon::Image(img) => gpui_kit::img(img).size(px(15.)).into_any_element(),
         MenuIcon::Dot(c) => div().size(px(10.)).rounded_full().bg(c).into_any_element(),
     };
     h_flex()
@@ -909,11 +965,12 @@ fn row_content(label: SharedString, icon: MenuIcon, hint: Option<SharedString>, 
         .gap_3()
         .items_center()
         .text_sm()
+        .font_weight(FontWeight::NORMAL)
         .text_color(if enabled { p.text } else { p.text_tertiary })
         .children(liquid::tick_cell(tick, if enabled { p.text } else { p.text_tertiary }))
         .child(div().w(px(16.)).flex_shrink_0().flex().items_center().justify_center().child(icon_el))
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
-        .children(hint.map(|h| div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(h)))
+        .children(hint.map(|h| div().flex_shrink_0().text_xs().font_weight(FontWeight::NORMAL).text_color(p.text_secondary).child(h)))
         .when(sub, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(p.text_secondary)))
         .into_any_element()
 }
@@ -925,7 +982,7 @@ impl MenuView {
     /// before the first frame.
     fn layout(&self, area: Bounds<Pixels>, anchor: Point<Pixels>) -> Vec<Bounds<Pixels>> {
         let levels = self.levels();
-        let m = liquid::metrics(self.liquid);
+        let m = menu_metrics(self.liquid);
         let (ax, ay) = (f32::from(area.origin.x), f32::from(area.origin.y));
         let (right, bottom) = (ax + f32::from(area.size.width), ay + f32::from(area.size.height));
         let max_h = (bottom - ay - 2. * EDGE).max(m.row_h);
@@ -969,7 +1026,7 @@ impl MenuView {
 
     /// Content of one level (quick row + rows), scrolling when taller than `max_h`.
     fn render_level(&self, lv: usize, items: &Rc<Vec<Item>>, p: &Palette, max_h: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
-        let m = liquid::metrics(self.liquid);
+        let m = menu_metrics(self.liquid);
         let quick = lv == 0 && !self.quick.is_empty();
         let full = level_height(items, quick, &m);
         let scroll = max_h.is_some_and(|mh| full > mh + 0.5);
@@ -1060,8 +1117,7 @@ impl Render for MenuView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Capsule, Item, MenuIcon, capsule_target, level_height};
-    use crate::liquid::metrics;
+    use super::{Capsule, Item, MenuIcon, Sub, capsule_target, level_height, menu_metrics, normalize_separators};
 
     fn rows(n: usize, seps: usize) -> Vec<Item> {
         let mut v: Vec<Item> = (0..n).map(|i| Item::action(format!("row {i}"), MenuIcon::None, |_, _| {})).collect();
@@ -1071,11 +1127,11 @@ mod tests {
 
     #[test]
     fn the_classic_menu_keeps_its_measures() {
-        let m = metrics(false);
-        // 4 px above and below, 32 px rows, 9 px separators: what the menu always was
-        assert_eq!(level_height(&rows(5, 2), false, &m), 8.0 + 5.0 * 32.0 + 2.0 * 9.0);
+        let m = menu_metrics(false);
+        // 4 px above and below, 27 px rows, 7 px separators
+        assert_eq!(level_height(&rows(5, 2), false, &m), 8.0 + 5.0 * 27.0 + 2.0 * 7.0);
         // the quick row of icon buttons sits on top
-        assert_eq!(level_height(&rows(1, 0), true, &m), 8.0 + 45.0 + 32.0);
+        assert_eq!(level_height(&rows(1, 0), true, &m), 8.0 + 54.0 + 27.0);
     }
 
     #[test]
@@ -1106,10 +1162,48 @@ mod tests {
     }
 
     #[test]
-    fn the_liquid_menu_has_34_px_rows_and_6_px_above_and_below() {
-        let m = metrics(true);
-        assert_eq!(level_height(&rows(5, 2), false, &m), 12.0 + 5.0 * 34.0 + 2.0 * 9.0);
-        assert_eq!(Item::Separator.height(&m), 9.0);
-        assert_eq!(rows(1, 0)[0].height(&m), 34.0);
+    fn the_liquid_menu_has_28_px_rows_and_5_px_above_and_below() {
+        let m = menu_metrics(true);
+        assert_eq!(level_height(&rows(5, 2), false, &m), 10.0 + 5.0 * 28.0 + 2.0 * 7.0);
+        assert_eq!(Item::Separator.height(&m), 7.0);
+        assert_eq!(rows(1, 0)[0].height(&m), 28.0);
+    }
+
+    #[test]
+    fn normalize_separators_removes_leading_consecutive_and_trailing() {
+        let items = vec![
+            Item::Separator,
+            Item::Separator,
+            Item::action("a", MenuIcon::None, |_, _| {}),
+            Item::Separator,
+            Item::Separator,
+            Item::sub(
+                "sub",
+                MenuIcon::None,
+                vec![
+                    Item::Separator,
+                    Item::action("s1", MenuIcon::None, |_, _| {}),
+                    Item::Separator,
+                    Item::Separator,
+                    Item::action("s2", MenuIcon::None, |_, _| {}),
+                    Item::Separator,
+                ],
+            ),
+            Item::Separator,
+        ];
+        let out = normalize_separators(items);
+        assert_eq!(out.len(), 3);
+        assert!(!matches!(out.first(), Some(Item::Separator)));
+        assert!(matches!(out.get(1), Some(Item::Separator)));
+        assert!(!matches!(out.last(), Some(Item::Separator)));
+        if let Some(Item::Sub { items: Sub::Items(children), .. }) = out.get(2) {
+            assert_eq!(children.len(), 3);
+            assert!(!matches!(children.first(), Some(Item::Separator)));
+            assert!(matches!(children.get(1), Some(Item::Separator)));
+            assert!(!matches!(children.last(), Some(Item::Separator)));
+        } else {
+            panic!("expected submenu");
+        }
+        assert!(normalize_separators(vec![Item::Separator, Item::Separator]).is_empty());
     }
 }

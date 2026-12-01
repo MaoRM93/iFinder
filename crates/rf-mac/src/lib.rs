@@ -31,6 +31,7 @@ pub mod drives;
 pub mod encoding;
 pub mod fastcopy;
 pub mod fastdelete;
+pub mod file_icons;
 pub mod fileinfo;
 pub mod fileops;
 pub mod finder_replace;
@@ -48,6 +49,7 @@ pub mod localized;
 pub mod look;
 pub mod osver;
 pub mod preview_host;
+pub mod quick_actions;
 pub mod recycle;
 pub mod shell;
 pub mod single_instance;
@@ -58,26 +60,18 @@ pub mod tray;
 pub mod updater;
 pub mod window;
 
-#[path = "../../rf-win/src/watch.rs"]
 pub mod watch;
-#[path = "../../rf-win/src/tree_watch.rs"]
 pub mod tree_watch;
-
-// ---- portable modules, included from the Windows tree (no copy, no drift) ----
-#[path = "../../rf-win/src/hash.rs"]
 pub mod hash;
-#[path = "../../rf-win/src/git.rs"]
 pub mod git;
-#[path = "../../rf-win/src/design.rs"]
 pub mod design;
-#[path = "../../rf-win/src/elf.rs"]
 pub mod elf;
-#[path = "../../rf-win/src/openrules.rs"]
 pub mod openrules;
 
 pub use drives::{Drive, DriveKind, list_drives};
 pub use known::{KnownFolder, known_folders};
 pub use listing::{ListError, list_dir, stat_entry};
+pub use osver::{has_full_disk_access, open_full_disk_access_settings};
 
 mod stubs;
 pub use stubs::*;

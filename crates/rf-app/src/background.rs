@@ -20,9 +20,9 @@ pub fn quitting() -> bool {
     QUITTING.load(Ordering::Relaxed)
 }
 
-fn labels() -> rf_win::tray::Labels {
-    rf_win::tray::Labels {
-        tooltip: "Brysk".into(),
+fn labels() -> rf_mac::tray::Labels {
+    rf_mac::tray::Labels {
+        tooltip: "iFinder".into(),
         open: t!("Brysk'ı aç").into(),
         new_window: t!("Yeni pencere").into(),
         settings: t!("Ayarlar").into(),
@@ -51,9 +51,9 @@ pub fn sync_tray(on: bool) {
         return;
     }
     if on {
-        rf_win::tray::show(labels());
+        rf_mac::tray::show(labels());
     } else {
-        rf_win::tray::hide();
+        rf_mac::tray::hide();
     }
     // One icon in the notification area: while ours is there, DirectLook leaves its own out
     // (it reads this setting when told to reload; see look::app::tray_wanted).
@@ -63,7 +63,7 @@ pub fn sync_tray(on: bool) {
 /// A deliberate full exit; the Finder helper has an independent opt-in lifetime.
 pub(crate) fn quit_app(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.defer(|cx| on_tray(rf_win::tray::TrayEvent::Quit, cx));
+    cx.defer(|cx| on_tray(rf_mac::tray::TrayEvent::Quit, cx));
     #[cfg(not(target_os = "macos"))]
     crate::quit_when_idle(cx);
 }
@@ -73,7 +73,7 @@ pub fn init(cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        rf_win::finder_replace::start(move || { let _ = tx.unbounded_send(()); });
+        rf_mac::finder_replace::start(move || { let _ = tx.unbounded_send(()); });
         cx.spawn(async move |cx| {
             use futures::StreamExt;
             while rx.next().await.is_some() {
@@ -81,8 +81,8 @@ pub fn init(cx: &mut App) {
             }
         }).detach();
     }
-    let (tx, mut rx) = futures::channel::mpsc::unbounded::<rf_win::tray::TrayEvent>();
-    rf_win::tray::set_handler(move |e| {
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<rf_mac::tray::TrayEvent>();
+    rf_mac::tray::set_handler(move |e| {
         let _ = tx.unbounded_send(e);
     });
     cx.spawn(async move |cx| {
@@ -94,8 +94,8 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-fn on_tray(e: rf_win::tray::TrayEvent, cx: &mut App) {
-    use rf_win::tray::TrayEvent;
+fn on_tray(e: rf_mac::tray::TrayEvent, cx: &mut App) {
+    use rf_mac::tray::TrayEvent;
     match e {
         TrayEvent::Open => {
             // Ordering a window does not activate its app when another macOS app is in front.
@@ -134,7 +134,7 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
         return;
     }
     let Some((title, phase, took)) = ops.read(cx).summary(id) else { return };
-    if took < NOTIFY_AFTER || rf_win::window::app_in_front() {
+    if took < NOTIFY_AFTER || rf_mac::window::app_in_front() {
         return;
     }
     let (head, body) = match phase {
@@ -142,5 +142,5 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
         OpPhase::Failed(e) => (t!("İşlem başarısız oldu"), format!("{title}\n{e}")),
         OpPhase::Cancelled | OpPhase::Running => return,
     };
-    rf_win::tray::notify(head, &body);
+    rf_mac::tray::notify(head, &body);
 }

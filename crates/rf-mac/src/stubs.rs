@@ -580,7 +580,7 @@ pub mod bench {
     impl AppKind {
         pub fn name(self) -> &'static str {
             match self {
-                AppKind::Rustyfiles => "Brysk",
+                AppKind::Rustyfiles => "iFinder",
                 AppKind::Explorer => "Finder",
                 AppKind::Files => "Files",
                 AppKind::FilePilot => "FilePilot",
@@ -1137,16 +1137,17 @@ pub mod shortcut {
         pub hotkey: String,
     }
 
-    /// A symlink (macOS' nearest simple shortcut) resolves to its target; an alias needs its
-    /// bookmark and arrives with the Finder-integration milestone.
+    /// Resolves a macOS Finder alias file (bookmark) or Unix symlink to its target.
     pub fn resolve(path: &Path) -> anyhow::Result<ShortcutInfo> {
+        if let Some(target) = crate::shell::resolve_alias(path) {
+            return Ok(ShortcutInfo { target, ..ShortcutInfo::default() });
+        }
         let target = std::fs::read_link(path)?;
         Ok(ShortcutInfo { target, ..ShortcutInfo::default() })
     }
 
     pub fn create(link_path: &Path, target: &Path) -> anyhow::Result<()> {
-        std::os::unix::fs::symlink(target, link_path)?;
-        Ok(())
+        crate::shell::create_alias(link_path, target)
     }
 
     pub fn details(path: &Path) -> anyhow::Result<Details> {
@@ -1365,7 +1366,7 @@ pub mod dialog_reg {
 }
 
 pub mod default_fm {
-    pub const APP_NAME: &str = "Brysk";
+    pub const APP_NAME: &str = "iFinder";
     pub const CLASSES: &str = "";
 
     /// macOS does not let an app become the Finder; the share of folder-opening goes through
@@ -1475,6 +1476,30 @@ pub mod share {
             // The picker owns itself while its menu is up; leaking one small object per share
             // keeps it alive for the whole interaction.
             std::mem::forget(picker);
+        });
+        Ok(())
+    }
+
+    /// Directly opens macOS AirDrop for `paths` via `NSSharingService`.
+    pub fn send_airdrop(paths: &[PathBuf]) -> anyhow::Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let paths = paths.to_vec();
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            use objc2_app_kit::{NSSharingService, NSSharingServiceNameSendViaAirDrop};
+            let Some(_mtm) = MainThreadMarker::new() else { return };
+            let urls: Vec<Retained<NSURL>> = paths
+                .iter()
+                .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy())))
+                .collect();
+            let urls = NSArray::from_retained_slice(&urls);
+            let array: &NSArray<AnyObject> = unsafe { &*(&*urls as *const NSArray<NSURL> as *const NSArray<AnyObject>) };
+            if let Some(service) = unsafe { NSSharingService::sharingServiceNamed(NSSharingServiceNameSendViaAirDrop) } {
+                unsafe {
+                    service.performWithItems(array);
+                }
+            }
         });
         Ok(())
     }

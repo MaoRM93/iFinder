@@ -14,7 +14,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::format;
-use rf_win::recycle::RecycleItem;
+use rf_mac::recycle::RecycleItem;
 
 use crate::actions::{DeleteItems, DeletePermanently, InvertSelection, SelectAll};
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
@@ -111,8 +111,8 @@ impl RecycleView {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         let work = cx.background_spawn(async move {
-            rf_win::shell::ensure_com();
-            rf_win::recycle::list().unwrap_or_default()
+            rf_mac::shell::ensure_com();
+            rf_mac::recycle::list().unwrap_or_default()
         });
         self._task = Some(cx.spawn(async move |this, cx| {
             let items = work.await;
@@ -147,7 +147,7 @@ impl RecycleView {
     fn run(&mut self, cx: &mut Context<Self>, f: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
         self.busy = true;
         let work = cx.background_spawn(async move {
-            rf_win::shell::ensure_com();
+            rf_mac::shell::ensure_com();
             if let Err(e) = f() {
                 log::warn!("recycle: {e:#}");
             }
@@ -165,7 +165,7 @@ impl RecycleView {
         let items: Vec<RecycleItem> = rf_core::recycle_bin::command_targets(&self.order, &self.selected).into_iter().filter_map(|i| self.items.get(i).cloned()).collect();
         if !items.is_empty() {
             self.status = None;
-            self.run(cx, move || rf_win::recycle::restore(&items));
+            self.run(cx, move || rf_mac::recycle::restore(&items));
         }
     }
 
@@ -176,7 +176,7 @@ impl RecycleView {
         #[cfg(windows)]
         {
             let _ = window;
-            self.run(cx, || rf_win::recycle::empty(true));
+            self.run(cx, || rf_mac::recycle::empty(true));
         }
         #[cfg(not(windows))]
         {
@@ -193,7 +193,7 @@ impl RecycleView {
                 None,
                 vec![
                     crate::prompt::Button::new(t!("Kutuyu boşalt"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                        let _ = me.update(cx, |v, cx| v.run(cx, || rf_win::recycle::empty(true)));
+                        let _ = me.update(cx, |v, cx| v.run(cx, || rf_mac::recycle::empty(true)));
                         Ok(())
                     }),
                     crate::prompt::Button::cancel(),
@@ -249,7 +249,7 @@ impl RecycleView {
     fn delete_now(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
         self.busy = true;
         self.status = None;
-        let work = cx.background_spawn(async move { rf_core::recycle_bin::delete_through(&rf_win::recycle::ShellBin, &keys) });
+        let work = cx.background_spawn(async move { rf_core::recycle_bin::delete_through(&rf_mac::recycle::ShellBin, &keys) });
         cx.spawn(async move |this, cx| {
             let report = work.await;
             if report.error.is_some() || report.collateral > 0 {
@@ -268,7 +268,7 @@ impl RecycleView {
         if self.settings.is_some() {
             return;
         }
-        let store: Store = std::sync::Arc::new(rf_win::recycle_settings::SystemBinSettings);
+        let store: Store = std::sync::Arc::new(rf_mac::recycle_settings::SystemBinSettings);
         let dlg = cx.new(|cx| BinSettingsDialog::new(store, window, cx));
         self._settings_sub = Some(cx.subscribe_in(&dlg, window, |this, _, ev: &BinDialogEvent, window, cx| {
             let BinDialogEvent::Closed(saved) = ev;
@@ -489,9 +489,7 @@ impl Render for RecycleView {
                     d.child(div().pt_2().text_xs().text_color(p.text_tertiary).child(t!("Başka uygulamaların çöp sepetine attığı öğeler yalnızca Tam Disk Erişimi verildiğinde listelenir.")))
                         .child(
                             button("rb-fda", L::Settings, t!("Tam Disk Erişimi ayarlarını aç"), true, &p).on_click(|_, _, _| {
-                                let _ = std::process::Command::new("/usr/bin/open")
-                                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
-                                    .spawn();
+                                rf_mac::open_full_disk_access_settings();
                             }),
                         )
                 })
@@ -615,7 +613,7 @@ impl Render for RecycleView {
 #[cfg(test)]
 mod tests {
     use super::{Col, arrange};
-    use rf_win::recycle::RecycleItem;
+    use rf_mac::recycle::RecycleItem;
 
     fn item(name: &str, from: &str, deleted_ms: i64, size: u64) -> RecycleItem {
         RecycleItem { name: name.into(), original_location: from.into(), deleted_ms, size, parsing_path: String::new(), is_dir: false }

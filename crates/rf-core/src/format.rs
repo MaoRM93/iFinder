@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use chrono::{Local, TimeZone};
+use chrono::{Datelike, Local, TimeZone, Timelike};
 
 static ENGLISH: AtomicBool = AtomicBool::new(false);
 static DECIMAL: AtomicBool = AtomicBool::new(false);
@@ -15,9 +15,11 @@ pub fn set_system_format(f: fn(&chrono::DateTime<Local>) -> Option<String>) {
     let _ = SYSTEM_FORMAT.set(f);
 }
 
-/// A local date and time as the system writes it, else "05.11.2026 13:45".
+/// A local date and time as the system writes it, else "2026年11月5日  13:45".
 fn local(dt: &chrono::DateTime<Local>) -> String {
-    SYSTEM_FORMAT.get().and_then(|f| f(dt)).unwrap_or_else(|| dt.format("%d.%m.%Y %H:%M").to_string())
+    SYSTEM_FORMAT.get().and_then(|f| f(dt)).unwrap_or_else(|| {
+        format!("{}年{}月{}日  {:02}:{:02}", dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute())
+    })
 }
 
 /// How dates are shown (Settings → General → Date format).
@@ -145,7 +147,8 @@ mod tests {
         assert_eq!(datetime_with(now - 5 * 60_000, DateStyle::Relative, now, false), "5 dakika önce");
         assert_eq!(datetime_with(now - 3 * 3_600_000, DateStyle::Relative, now, true), "3 h ago");
         assert_eq!(datetime_with(now - 2 * 86_400_000, DateStyle::Relative, now, false), "2 gün önce");
-        assert!(datetime_with(now - 30 * 86_400_000, DateStyle::Relative, now, false).contains('.'));
+        let older = datetime_with(now - 30 * 86_400_000, DateStyle::Relative, now, false);
+        assert!(older.contains('年') || older.contains('.'), "{older}");
         assert_eq!(datetime_with(now, DateStyle::Universal, now, false).len(), 16);
         assert_eq!(size_with(1500, false, true), "1,50 KB");
         assert_eq!(size_with(1500, false, false), "1,46 KB");

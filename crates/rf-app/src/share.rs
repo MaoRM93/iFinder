@@ -1,5 +1,5 @@
 //! The Share buttons (the file list's menu and toolbar, DirectLook): Windows' share sheet over the window they were pressed in
-//! (`rf_win::share`, issue 48). The items are looked up on a worker; the sheet is shown from a task of the window's thread, which
+//! (`rf_mac::share`, issue 48). The items are looked up on a worker; the sheet is shown from a task of the window's thread, which
 //! runs outside the app's own work (Windows pumps messages while it shows the sheet).
 
 use std::path::PathBuf;
@@ -22,13 +22,13 @@ pub fn open_at(hwnd: isize, paths: Vec<PathBuf>, anchor: Option<[f32; 4]>, cx: &
         [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         many => format!("{} {}", many.len(), t!("öğe")),
     };
-    let ready = cx.background_executor().spawn(async move { rf_win::share::prepare(&paths) });
+    let ready = cx.background_executor().spawn(async move { rf_mac::share::prepare(&paths) });
     cx.spawn(async move |_| match ready.await {
         Ok(items) => {
             #[cfg(target_os = "macos")]
-            let shown = rf_win::share::show_at(hwnd, items, &title, anchor);
+            let shown = rf_mac::share::show_at(hwnd, items, &title, anchor);
             #[cfg(not(target_os = "macos"))]
-            let shown = { let _ = anchor; rf_win::share::show(hwnd, items, &title) };
+            let shown = { let _ = anchor; rf_mac::share::show(hwnd, items, &title) };
             if let Err(e) = shown {
                 log::warn!("share: {e:#}");
             }

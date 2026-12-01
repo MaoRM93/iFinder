@@ -46,7 +46,7 @@ fn ms(t: Option<std::time::SystemTime>) -> i64 {
     t.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn entry_of(name: &str, md: &std::fs::Metadata) -> Entry {
+fn entry_of(path: &Path, name: &str, md: &std::fs::Metadata) -> Entry {
     use std::os::unix::fs::MetadataExt;
     let is_dir = md.is_dir();
     let mut at = 0u32;
@@ -58,6 +58,8 @@ fn entry_of(name: &str, md: &std::fs::Metadata) -> Entry {
     }
     if md.file_type().is_symlink() {
         at |= attrs::REPARSE_POINT;
+    } else if !is_dir && crate::shell::is_alias_file(path) {
+        at |= attrs::ALIAS;
     }
     // A cloud placeholder (iCloud "optimise storage") is not local: mark it like OneDrive's
     // online-only files so the list shows the cloud state.
@@ -66,6 +68,13 @@ fn entry_of(name: &str, md: &std::fs::Metadata) -> Entry {
         at |= attrs::OFFLINE | attrs::RECALL_ON_DATA_ACCESS;
     }
     let mut e = Entry::new(name, if is_dir { EntryKind::Dir } else { EntryKind::File }, md.size(), ms(md.modified().ok()), ms(md.created().ok()), at);
+    if is_dir
+        && !e.is_package()
+        && name.rfind('.').is_some_and(|i| i > 0 && i + 1 < name.len())
+        && crate::shell::is_package_dir(path)
+    {
+        e.attrs |= attrs::PACKAGE;
+    }
     if name.chars().any(char::is_control) {
         // Keep the real filename for operations; make otherwise invisible characters visible.
         e.label = Some(name.chars().map(|c| if c.is_control() { '?' } else { c }).collect::<String>().into());
@@ -104,22 +113,15 @@ pub fn list_dir(
             return Err(ListError::Cancelled);
         }
         let Ok(item) = item else { continue };
-        let name = item.file_name();
-        let Some(name) = name.to_str() else {
-            // A name that is not UTF-8 still lists (lossy), rather than vanishing.
-            let lossy = name.to_string_lossy().into_owned();
-            if let Ok(md) = item.metadata() {
-                batch.push(entry_of(&lossy, &md));
-                count += 1;
-            }
-            continue;
-        };
+        let raw_name = item.file_name();
+        let name = raw_name.to_string_lossy();
         // `DirEntry::metadata` follows a link; `symlink_metadata` keeps it a link.
-        let md = match std::fs::symlink_metadata(item.path()) {
+        let p = item.path();
+        let md = match std::fs::symlink_metadata(&p) {
             Ok(m) => m,
             Err(_) => continue,
         };
-        batch.push(entry_of(name, &md));
+        batch.push(entry_of(&p, &name, &md));
         count += 1;
         if batch.len() >= batch_size.max(1) {
             on_batch(std::mem::take(&mut batch));
@@ -139,8 +141,8 @@ pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
     let p = dir.join(name);
     match std::fs::symlink_metadata(&p) {
         Ok(md) => {
-            let actual = disk_name(&p).map_err(|e| errno(&e))?;
-            Ok(Some(entry_of(&actual, &md)))
+            let actual = disk_name(&p).unwrap_or_else(|_| name.to_string());
+            Ok(Some(entry_of(&p, &actual, &md)))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(errno(&e)),

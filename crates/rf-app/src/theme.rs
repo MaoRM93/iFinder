@@ -51,11 +51,11 @@ fn hexa(c: u32, a: f32) -> Hsla {
 
 /// The accent palette the app wears: the colour the user chose for Brysk (Settings > Appearance), else the user's Windows
 /// accent palette, which is read once.
-fn system_accent() -> Option<rf_win::accent::AccentPalette> {
-    static WINDOWS: std::sync::OnceLock<Option<rf_win::accent::AccentPalette>> = std::sync::OnceLock::new();
-    match rf_win::accent::override_color() {
-        Some(c) => Some(rf_win::accent::from_color(c)),
-        None => *WINDOWS.get_or_init(rf_win::accent::system_palette),
+fn system_accent() -> Option<rf_mac::accent::AccentPalette> {
+    static WINDOWS: std::sync::OnceLock<Option<rf_mac::accent::AccentPalette>> = std::sync::OnceLock::new();
+    match rf_mac::accent::override_color() {
+        Some(c) => Some(rf_mac::accent::from_color(c)),
+        None => *WINDOWS.get_or_init(rf_mac::accent::system_palette),
     }
 }
 
@@ -162,8 +162,15 @@ impl Palette {
             },
         };
         if crate::settings::solid_backdrop() {
-            // "Solid" material: Windows 11's plain window color instead of Mica
+            // "Solid" material: plain opaque window color without blur
             p.window_bg = if p.dark { hex(0x202020) } else { hex(0xF3F3F3) };
+        } else if crate::settings::theme_override() != crate::settings::ThemePref::Black {
+            // Real-time acrylic blur on sidebar & top bar: adjust tint opacity by blur strength
+            // while keeping content_bg high-opacity for crisp text readability.
+            let strength = crate::settings::blur_strength().min(100) as f32 / 100.0;
+            let tint_alpha = (0.88 - 0.68 * strength).clamp(0.20, 0.88);
+            p.window_bg = if p.dark { hexa(0x202020, tint_alpha) } else { hexa(0xF3F3F3, tint_alpha) };
+            p.content_bg = if p.dark { hexa(0x181818, 0.84) } else { hexa(0xFFFFFF, 0.84) };
         }
         if crate::settings::theme_override() == crate::settings::ThemePref::Black {
             // (opaque black whatever the material: no glass, no washes)
@@ -194,13 +201,13 @@ impl Palette {
     }
 }
 
-/// The material a window asks Windows for: the wanted one where Windows has materials, none where it has not (`rf_win::osver`,
+/// The material a window asks Windows for: the wanted one where Windows has materials, none where it has not (`rf_mac::osver`,
 /// issue 24). There the palette paints the window itself (`settings::solid_backdrop`), and asking for "none" also switches off a
 /// blur-behind that an earlier choice may have left on the window. A see-through window (glass, an overlay) stays what it is.
 pub fn window_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAppearance {
     match wanted {
         WindowBackgroundAppearance::Transparent | WindowBackgroundAppearance::Opaque => wanted,
-        _ if crate::settings::materials_available() => wanted,
+        _ if crate::settings::materials_available() => WindowBackgroundAppearance::Blurred,
         _ => WindowBackgroundAppearance::Opaque,
     }
 }
@@ -208,6 +215,10 @@ pub fn window_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAp
 /// The material of a popup (a menu, a flyout, a drop-down list): real glass when it was opened from a window that shows glass,
 /// else Windows' Acrylic, else none (and then [`popup_fill`] is its surface).
 pub fn popup_material(liquid: bool) -> WindowBackgroundAppearance {
+    #[cfg(target_os = "macos")]
+    if crate::settings::solid_backdrop() {
+        return WindowBackgroundAppearance::Opaque;
+    }
     if liquid { WindowBackgroundAppearance::Transparent } else { window_material(WindowBackgroundAppearance::Blurred) }
 }
 
@@ -249,6 +260,7 @@ pub fn kind_color(cat: crate::icons::Category, dark: bool) -> Hsla {
         Video => 0xFF375F,
         Audio => 0xFF9F0A,
         Archive => 0xA2845E,
+        Disc => 0x6E7A8A,
         Code => 0x30B0C7,
         Document => 0x0A84FF,
         Spreadsheet => 0x30D158,
@@ -270,10 +282,36 @@ pub fn selection_pill(p: &Palette) -> Div {
     div().absolute().left(px(0.)).top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(p.accent)
 }
 
+/// Fluent UI (WinUI 3) connected selection indicator animation: stretches toward the new
+/// row on the leading edge and snaps cleanly on the trailing edge.
+pub fn selection_pill_fluent(p: &Palette, id: (&'static str, u64), delta_y: f32) -> AnyElement {
+    if delta_y.abs() < 0.5 {
+        return selection_pill(p).into_any_element();
+    }
+    selection_pill(p)
+        .with_animation(
+            id,
+            Animation::new(std::time::Duration::from_millis(200)),
+            move |el, d| {
+                let lead = 1.0 - (1.0 - d).powi(4);
+                let trail = 1.0 - (1.0 - d).powi(2);
+                let (top_off, bot_off) = if delta_y < 0.0 {
+                    // Moving down from an upper row: bottom edge leads, top edge trails.
+                    (delta_y * (1.0 - trail), -delta_y * (1.0 - lead))
+                } else {
+                    // Moving up from a lower row: top edge leads, bottom edge trails.
+                    (delta_y * (1.0 - lead), -delta_y * (1.0 - trail))
+                };
+                el.top(px(8. + top_off)).bottom(px(8. + bot_off))
+            },
+        )
+        .into_any_element()
+}
+
 pub const RADIUS: Pixels = px(8.);
 pub const RADIUS_SM: Pixels = px(6.);
 pub const ROW_H: Pixels = px(30.);
-pub const TITLEBAR_H: Pixels = px(40.);
+pub const TITLEBAR_H: Pixels = px(48.);
 
 #[cfg(test)]
 mod tests {

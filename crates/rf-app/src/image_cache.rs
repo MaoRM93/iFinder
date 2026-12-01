@@ -14,7 +14,7 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui_kit::*;
 use rf_core::Entry;
-use rf_win::thumbs::{Bgra, Kind, Request, Response, ThumbPool, folder_has_own_icon, has_unique_icon};
+use rf_mac::thumbs::{Bgra, Kind, Request, Response, ThumbPool, folder_has_own_icon, has_unique_icon};
 
 enum Slot {
     /// Asked for; the number is the pool generation the request was made in. An answer from an
@@ -71,7 +71,7 @@ fn atlas_stale(thumb_use: &HashMap<u64, (u64, usize)>, released: &HashSet<u64>, 
     v.sort_unstable();
     v
 }
-pub const ICON_PX: u32 = 32;
+pub const ICON_PX: u32 = 64;
 /// How often atlas tiles of pictures that left the screen are let go. Long enough that a scroll
 /// back and forth reuses them; short enough that a folder of previews does not keep a second,
 /// GPU-side copy of the whole cache.
@@ -528,7 +528,7 @@ impl ImageCache {
 /// customised (its own icon from `desktop.ini`, or the picture of Downloads, Documents ...).
 fn own_picture(e: &Entry) -> bool {
     #[cfg(target_os = "macos")]
-    if e.is_dir() || e.link { return true; }
+    if e.is_dir() || e.link || e.is_alias() { return true; }
     if e.is_dir() {
         // macOS packages carry the application's/plug-in's own icon (NSWorkspace draws it).
         e.is_package() || folder_has_own_icon(e.attrs)

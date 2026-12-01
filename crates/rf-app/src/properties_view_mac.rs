@@ -431,7 +431,7 @@ fn read_item(path: &Path, users: &mut HashMap<u32, String>, groups: &mut HashMap
         owner,
         group,
         // Finder's tags live in an extended attribute: the nearest macOS has to a tag column.
-        tags: rf_win::tags::read(path),
+        tags: rf_mac::tags::read(path),
     })
 }
 
@@ -490,7 +490,7 @@ fn date_text(ms: i64, same: bool) -> String {
 }
 
 fn group(n: u64) -> String {
-    let sep = if crate::i18n::is_tr() { '.' } else { ',' };
+    let sep = ',';
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -791,7 +791,7 @@ impl Render for GetInfo {
                     .h(theme::TITLEBAR_H)
                     .bg(p.titlebar_bg)
                     .border_color(gpui_kit::transparent_black())
-                    .child(h_flex().gap_2().items_center().text_xs().child(Icon::new(L::Info).size(px(14.))).child(title.clone())),
+                    .child(h_flex().pl_3().pr_3().gap_2().items_center().text_xs().child(Icon::new(L::Info).size(px(14.))).child(title.clone())),
             )
             .child(
                 v_flex()
@@ -832,7 +832,7 @@ impl Render for GetInfo {
                         button(&p, "get-info-reveal", t!("Göster"), false, move |_, _, _| {
                             let path = path.clone();
                             std::thread::spawn(move || {
-                                if let Err(e) = rf_win::shell::reveal(&path) {
+                                if let Err(e) = rf_mac::shell::reveal(&path) {
                                     log::warn!("reveal in Finder: {e:#}");
                                 }
                             });

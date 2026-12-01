@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 
 #[cfg(windows)]
-use rf_win::bench::AppKind;
+use rf_mac::bench::AppKind;
 
 #[cfg(windows)]
 use crate::bench::{OpenTest, Results, Versus};
@@ -93,15 +93,14 @@ pub fn facts(_r: &()) -> Facts {
     Facts::default()
 }
 
-/// "1,6" / "1.6".
+/// "1.6".
 fn times(x: f64) -> String {
-    let s = if x >= 10.0 { format!("{x:.0}") } else { format!("{x:.1}") };
-    if crate::i18n::is_tr() { s.replace('.', ",") } else { s }
+    if x >= 10.0 { format!("{x:.0}") } else { format!("{x:.1}") }
 }
 
 fn thousands(n: u64) -> String {
     let s = n.to_string();
-    let sep = if crate::i18n::is_tr() { '.' } else { ',' };
+    let sep = ',';
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
         if i > 0 && (s.len() - i) % 3 == 0 {

@@ -44,20 +44,10 @@ fn can_open_by_extension() {
 #[test]
 fn huge_file_is_not_read_whole() {
     use std::io::Write;
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::IO::DeviceIoControl;
-    use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::GetCurrentProcess;
 
     let path = std::env::temp_dir().join(format!("rf-player-huge-{}.mp4", std::process::id()));
     {
         let mut f = std::fs::File::create(&path).unwrap();
-        unsafe {
-            let mut ret = 0u32;
-            DeviceIoControl(HANDLE(f.as_raw_handle()), FSCTL_SET_SPARSE, None, 0, None, 0, Some(&mut ret), None).unwrap();
-        }
         let head = std::fs::read(data("h264.mp4")).unwrap();
         f.write_all(&head).unwrap();
         let total: u64 = 4 << 30;
@@ -71,14 +61,11 @@ fn huge_file_is_not_read_whole() {
     let t = Instant::now();
     let opened = open(&path);
     let took = t.elapsed();
-    let mut pmc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).unwrap() };
     let ok = opened.as_ref().map(|m| m.info().video.is_some()).map_err(|e| e.to_string());
     drop(opened);
     let _ = std::fs::remove_file(&path);
     assert_eq!(ok, Ok(true));
     assert!(took < Duration::from_secs(1), "open took {took:?}");
-    assert!(pmc.PeakPagefileUsage < 200 << 20, "peak private bytes {} MB", pmc.PeakPagefileUsage >> 20);
 }
 
 /// Karenin zamanı, istenen anı kapsayan karenin başlangıcıdır (25 kare/s: 0,5 s → 0,48 s).

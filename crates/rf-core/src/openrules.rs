@@ -159,10 +159,10 @@ mod tests {
 
     #[test]
     fn a_files_extension() {
-        assert_eq!(ext_of(Path::new(r"C:\a\Lib.DLL")), Some("dll".into()));
-        assert_eq!(ext_of(Path::new(r"C:\a\arşiv.tar.gz")), Some("gz".into()));
-        assert_eq!(ext_of(Path::new(r"C:\a\README")), None);
-        assert_eq!(ext_of(Path::new(r"C:\a\.gitignore")), None);
+        assert_eq!(ext_of(Path::new("/a/Lib.DLL")), Some("dll".into()));
+        assert_eq!(ext_of(Path::new("/a/arşiv.tar.gz")), Some("gz".into()));
+        assert_eq!(ext_of(Path::new("/a/README")), None);
+        assert_eq!(ext_of(Path::new("/a/.gitignore")), None);
     }
 
     #[test]
@@ -203,13 +203,13 @@ mod tests {
 
     #[test]
     fn a_programs_path_and_name() {
-        assert_eq!(clean_program(r#"  "C:\Program Files\dnSpy\dnSpy.exe"  "#), Some(r"C:\Program Files\dnSpy\dnSpy.exe".into()));
-        assert_eq!(clean_program(r"C:\t\x.exe"), Some(r"C:\t\x.exe".into()));
+        assert_eq!(clean_program(r#"  "/Applications/dnSpy.app"  "#), Some("/Applications/dnSpy.app".into()));
+        assert_eq!(clean_program("/t/x.app"), Some("/t/x.app".into()));
         assert_eq!(clean_program("  \"\"  "), None);
         assert_eq!(clean_program(""), None);
-        assert_eq!(program_label(r"C:\Program Files\dnSpy\dnSpy.exe"), "dnSpy");
-        assert_eq!(program_label(r"C:\ghidra\ghidraRun.bat"), "ghidraRun");
-        assert_eq!(program_label("notepad"), "notepad");
+        assert_eq!(program_label("/Applications/dnSpy.app"), "dnSpy");
+        assert_eq!(program_label("/usr/local/bin/ghidraRun.sh"), "ghidraRun");
+        assert_eq!(program_label("TextEdit"), "TextEdit");
         assert_eq!(program_label(""), "");
     }
 

@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-const PLIST: &str = "com.rexmont.brysk.finder-agent.plist";
+const PLIST: &str = "com.ifinder.app.finder-agent.plist";
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
 static STATUS: AtomicU8 = AtomicU8::new(0);
@@ -117,12 +117,12 @@ impl AgentPaths {
         let hash = format!("{:x}", Sha256::digest(identifier.as_bytes()));
         let persistent = dirs::data_local_dir()
             .ok_or_else(|| anyhow::anyhow!("Missing application data directory"))?
-            .join("Brysk/FinderAgents");
+            .join("iFinder/FinderAgents");
         fs::create_dir_all(&persistent)?;
         let persistent = persistent.join(&hash[..16]);
         secure_directory(&persistent)?;
         Ok(Self {
-            helper: contents.join("MacOS/brysk-finder-agent"),
+            helper: contents.join("MacOS/ifinder-finder-agent"),
             bundle,
             directory,
             marker: persistent.join("enabled"),
@@ -196,7 +196,7 @@ fn validate_agent_identity(bytes: &[u8], identifier: &str) -> anyhow::Result<()>
 fn runtime_directory(identifier: &str) -> PathBuf {
     let hash = format!("{:x}", Sha256::digest(identifier.as_bytes()));
     PathBuf::from(format!(
-        "/tmp/brysk-finder-{}-{}",
+        "/tmp/ifinder-finder-{}-{}",
         unsafe { libc::geteuid() },
         &hash[..16]
     ))
@@ -469,7 +469,7 @@ pub fn run_agent() -> anyhow::Result<()> {
         while requests.recv().is_ok() {
             let bundle = bundle.clone();
             let launch_flag = launch_flag.clone();
-            dispatch2::DispatchQueue::main().exec_async(move || open_brysk(&bundle, launch_flag));
+            dispatch2::DispatchQueue::main().exec_async(move || open_ifinder(&bundle, launch_flag));
         }
     });
     std::thread::spawn(move || {
@@ -485,7 +485,7 @@ pub fn run_agent() -> anyhow::Result<()> {
             }
         }
     });
-    let target = paths.bundle.join("Contents/MacOS/brysk");
+    let target = paths.bundle.join("Contents/MacOS/ifinder");
     crate::finder_hook::set_enabled(true);
     crate::finder_hook::start(
         target,
@@ -548,7 +548,7 @@ pub fn run_agent() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_brysk(bundle: &Path, pending: std::sync::Arc<AtomicBool>) {
+fn open_ifinder(bundle: &Path, pending: std::sync::Arc<AtomicBool>) {
     use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
     use objc2_foundation::NSURL;
     let config = NSWorkspaceOpenConfiguration::configuration();
@@ -585,20 +585,20 @@ mod tests {
     #[test]
     fn copied_app_cannot_control_another_bundles_finder_service() {
         let production =
-            include_bytes!("../../../packaging/macos/com.rexmont.brysk.finder-agent.plist");
-        super::validate_agent_identity(production, "com.rexmont.brysk").unwrap();
-        assert!(super::validate_agent_identity(production, "com.rexmont.brysk.diskshot").is_err());
+            include_bytes!("../../../packaging/macos/com.ifinder.app.finder-agent.plist");
+        super::validate_agent_identity(production, "com.ifinder.app").unwrap();
+        assert!(super::validate_agent_identity(production, "com.ifinder.app.diskshot").is_err());
         let qa = std::str::from_utf8(production)
             .unwrap()
-            .replace("com.rexmont.brysk", "com.rexmont.brysk.qa");
-        super::validate_agent_identity(qa.as_bytes(), "com.rexmont.brysk.qa").unwrap();
-        assert!(super::validate_agent_identity(qa.as_bytes(), "com.rexmont.brysk").is_err());
+            .replace("com.ifinder.app", "com.ifinder.app.qa");
+        super::validate_agent_identity(qa.as_bytes(), "com.ifinder.app.qa").unwrap();
+        assert!(super::validate_agent_identity(qa.as_bytes(), "com.ifinder.app").is_err());
         let wrong_parent = qa.replace(
-            "<string>com.rexmont.brysk.qa</string>",
-            "<string>com.rexmont.brysk</string>",
+            "<string>com.ifinder.app.qa</string>",
+            "<string>com.ifinder.app</string>",
         );
         assert!(
-            super::validate_agent_identity(wrong_parent.as_bytes(), "com.rexmont.brysk.qa")
+            super::validate_agent_identity(wrong_parent.as_bytes(), "com.ifinder.app.qa")
                 .is_err()
         );
         for invalid in [
@@ -606,7 +606,7 @@ mod tests {
             b"<plist><array/></plist>",
             b"<plist><dict/></plist>",
         ] {
-            assert!(super::validate_agent_identity(invalid, "com.rexmont.brysk").is_err());
+            assert!(super::validate_agent_identity(invalid, "com.ifinder.app").is_err());
         }
     }
 
