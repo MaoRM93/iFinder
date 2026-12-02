@@ -463,9 +463,6 @@ pub struct Settings {
     /// The accent colour of Brysk as "#RRGGBB"; empty: the system's own accent (Windows' Settings > Appearance, macOS' System
     /// Settings > Appearance).
     pub accent_color: String,
-    /// The user's own programs for kinds of files (Settings > File types; `rf_core::openrules`): the first program of a list opens
-    /// such a file on a double click, all of them stand first under "Open with". Only Brysk follows them.
-    pub open_rules: Vec<rf_core::openrules::OpenRule>,
     /// Closing the last window keeps Brysk running: the next window opens instantly.
     pub run_in_background: bool,
     /// macOS only: show the menu-bar icon independently of background mode. Opt-in.
@@ -605,11 +602,6 @@ pub struct Settings {
     pub open_after_extract: bool,
     /// Search through the Windows Search index (contents, AQS) where the folder is indexed. Windows only; false on macOS.
     pub search_index: bool,
-    /// Our own name index of the local drives: searching in subfolders takes milliseconds.
-    pub name_index: bool,
-    /// Folders left out of the name index (searching inside them walks the disk).
-    pub index_excluded: Vec<String>,
-
     // ---- Developer tools
     pub ide_button: IdePref,
     /// Editor to open folders with ("code" when empty and VS Code is installed).
@@ -701,9 +693,6 @@ pub struct Settings {
     /// The Start panel grows out of the left island: the island's glass widens upwards into the panel and shrinks back into the island
     /// when it closes (`dock/grow_host.rs`). On by default; off: the panel opens above the island as a window of its own, as it always did.
     pub dock_start_grow: bool,
-    /// How big the whole dock is (small / medium / large / extra large; medium is the dock as it always was).
-    #[cfg(windows)]
-    pub dock_size: crate::dock::size_pref::DockSizePref,
     /// A dock on every monitor, not only the primary one (on by default: the user asked for it; the dock itself is opt-in). The other
     /// monitors' docks hold the Start logo and search, the apps, and the clock and bell. Off, or with one monitor: the single dock of before.
     pub dock_all_monitors: bool,
@@ -740,21 +729,6 @@ pub struct Settings {
     /// [`Settings::migrate`] turns into held-off values. Empty for every other file.
     #[serde(skip)]
     pub parts_unnamed_in_old_file: Vec<String>,
-
-    // ---- Desktop (shell/desktop/; Settings -> "Masaüstü"; experimental, it only matters while the desktop part runs)
-    // Each system icon of the desktop (and "show desktop icons" as a whole) follows Windows' own setting by default; "show" and "hide"
-    // are this app's own choice and are never written to Windows' settings (see `rf_core::desktop::virtuals`).
-    pub desktop_icon_this_pc: rf_core::desktop::virtuals::IconChoice,
-    pub desktop_icon_user_files: rf_core::desktop::virtuals::IconChoice,
-    pub desktop_icon_network: rf_core::desktop::virtuals::IconChoice,
-    pub desktop_icon_recycle_bin: rf_core::desktop::virtuals::IconChoice,
-    pub desktop_icon_control_panel: rf_core::desktop::virtuals::IconChoice,
-    /// "Show desktop icons" as a whole: follow Windows, always show, or hide every icon (files included).
-    pub desktop_show_icons: rf_core::desktop::virtuals::IconChoice,
-    /// The desktop's wallpaper is drawn with rounded corners of this radius (logical px; 0, the default: square, as it always was).
-    /// All four corners of every monitor, black behind them (`rf_core::desktop::corners` for the bottom pixel row). An experiment
-    /// the user asked for, to go with the dock's round islands.
-    pub desktop_corner_radius: u8,
 }
 
 impl Default for Settings {
@@ -793,12 +767,11 @@ impl Default for Settings {
             folder_aliases: Default::default(),
             hidden_drives: Vec::new(),
             accent_color: String::new(),
-            open_rules: Vec::new(),
             run_in_background: false,
             show_menu_bar_icon: false,
             finder_dock_redirect: false,
             show_perf_info: false,
-            notify_long_ops: cfg!(windows),
+            notify_long_ops: false,
             auto_update: true,
             beta_updates: false,
             first_start_ms: 0,
@@ -853,7 +826,7 @@ impl Default for Settings {
             select_on_hover: false,
             double_click_up: true,
             select_previous_on_up: true,
-            decimal_sizes: cfg!(target_os = "macos"),
+            decimal_sizes: true,
             size_format_chosen: false,
             calculate_folder_sizes: true,
             folder_size_on_disk: false,
@@ -868,13 +841,11 @@ impl Default for Settings {
             address_commands: true,
             browse_archives: true,
             open_after_extract: false,
-            search_index: cfg!(windows),
-            name_index: true,
-            index_excluded: Vec::new(),
+            search_index: false,
             ide_button: IdePref::GitRepos,
             ide_path: String::new(),
             show_flatten: false,
-            directlook_enabled: cfg!(not(target_os = "macos")),
+            directlook_enabled: false,
             quick_search: true,
             quick_search_keys: "alt-space".into(),
             web_search: WebSearch::Google,
@@ -912,8 +883,6 @@ impl Default for Settings {
             dock_start_recommended: true,
             // on: the user asked for the Start panel to grow out of the island; the switch on the Dock page turns it off
             dock_start_grow: true,
-            #[cfg(windows)]
-            dock_size: Default::default(),
             dock_all_monitors: true,
             dock_apps_where: DockAppsWhere::All,
             // (the parts' own values: true, so the one switch `dock_enabled` brings them all; see `dock/parts.rs`)
@@ -925,13 +894,6 @@ impl Default for Settings {
             snip_autosave: false,
             dock_one_switch: false,
             parts_unnamed_in_old_file: Vec::new(),
-            desktop_icon_this_pc: Default::default(),
-            desktop_icon_user_files: Default::default(),
-            desktop_icon_network: Default::default(),
-            desktop_icon_recycle_bin: Default::default(),
-            desktop_icon_control_panel: Default::default(),
-            desktop_show_icons: Default::default(),
-            desktop_corner_radius: 0,
         }
     }
 }
@@ -1044,6 +1006,12 @@ impl Settings {
     }
 
     pub fn load() -> Self {
+        let s = Self::read_startup();
+        s.apply_side_effects();
+        s
+    }
+
+    pub(crate) fn read_startup() -> Self {
         let mut s = match Self::read_file(true) {
             FileRead::Read(s) => *s,
             FileRead::Missing | FileRead::Bad => Settings::default(),
@@ -1052,7 +1020,6 @@ impl Settings {
         // Taken before the migration, so a migrated value counts as this process's change and is written.
         *BASELINE.lock() = toml::Table::try_from(&s).ok();
         s.migrate();
-        s.apply_side_effects();
         s
     }
 
@@ -1099,13 +1066,11 @@ impl Settings {
         }
         // macOS sizes are decimal like Finder's. A file from before the choice marker did
         // not record one, so it moves once; a later explicit choice is kept.
-        #[cfg(target_os = "macos")]
         if !self.size_format_chosen {
             self.decimal_sizes = true;
         }
         // Finder keeps Applications at hand above Desktop. Files from before this marker get
         // it at the top of their own pins; after that, removing it is the user's choice.
-        #[cfg(target_os = "macos")]
         if !self.apps_pinned {
             let apps = PathBuf::from("/Applications");
             if let Some(list) = &mut self.pinned
@@ -1115,7 +1080,6 @@ impl Settings {
             }
             self.apps_pinned = true;
         }
-        #[cfg(target_os = "macos")]
         if !self.home_pinned {
             if let Some(home) = dirs::home_dir() {
                 if let Some(list) = &mut self.pinned {
@@ -1139,12 +1103,6 @@ impl Settings {
         // nobody is given a keyboard hook or a hidden taskbar by an update: the parts it does not name are held off, the Dock page
         // says so, and "Hepsini aç" clears it. The marker makes this happen once; the first save writes it and the held values.
         if !self.dock_one_switch {
-            #[cfg(windows)]
-            for field in std::mem::take(&mut self.parts_unnamed_in_old_file) {
-                if let Some(part) = crate::dock::parts::Part::from_field(&field) {
-                    part.set_own_value(self, false);
-                }
-            }
             self.dock_one_switch = true;
         }
         if self.quick_access.is_none() {
@@ -1159,14 +1117,6 @@ impl Settings {
     /// TOML syntax error fails.
     fn parse_lenient(text: &str) -> Result<Settings, toml::de::Error> {
         let table: toml::Table = toml::from_str(text)?;
-        // (before the loop takes the table apart) a file from before the one switch that has the dock on: which parts does it not name?
-        #[cfg(windows)]
-        let unnamed: Vec<String> = if matches!(table.get("dock_enabled"), Some(toml::Value::Boolean(true))) && !table.contains_key("dock_one_switch") {
-            crate::dock::parts::Part::ALL.iter().map(|p| p.field()).filter(|f| !table.contains_key(*f)).map(str::to_string).collect()
-        } else {
-            Vec::new()
-        };
-        #[cfg(not(windows))]
         let unnamed: Vec<String> = Vec::new();
         let mut base = toml::Table::try_from(Settings::default()).unwrap_or_default();
         for (k, v) in table {
@@ -1176,12 +1126,6 @@ impl Settings {
                 base = trial;
             } else {
                 log::warn!("settings: ignoring invalid value for '{k}'");
-                // A part's own value that cannot be read holds the part OFF, not on: the default of these is true, and a typo must not
-                // install a keyboard hook or hide the taskbar. The Dock page lists it among the parts the file holds off.
-                #[cfg(windows)]
-                if crate::dock::parts::Part::from_field(&k).is_some() {
-                    base.insert(k, toml::Value::Boolean(false));
-                }
             }
         }
         let mut s = Settings::deserialize(toml::Value::Table(base)).unwrap_or_default();
@@ -1218,20 +1162,15 @@ impl Settings {
     }
 
     pub(crate) fn apply_side_effects(&self) {
-        sync_name_index(self.name_index, &self.index_excluded);
         crate::i18n::set(self.language);
-        crate::aliases::set(self.folder_aliases.clone());
-        rf_mac::openrules::set(self.open_rules.clone());
         rf_mac::drives::set_hidden(rf_mac::drives::mask_of_letters(&self.hidden_drives));
         // (a text that is no colour is no colour: Windows' accent)
         rf_mac::accent::set_override(rf_mac::accent::parse_hex(&self.accent_color));
-        crate::background::sync_tray(if cfg!(target_os = "macos") { self.show_menu_bar_icon } else { self.run_in_background });
-        #[cfg(target_os = "macos")]
+        crate::background::sync_tray(self.show_menu_bar_icon);
         if !crate::background::side_process() {
             rf_mac::finder_replace::set_enabled(self.finder_dock_redirect);
         }
         crate::maceverything::sync_config(self);
-        crate::quick_search::sync(self);
         // (the system's own short date and time for the "System" style and older dates, issue 59; set once)
         rf_core::format::set_system_format(rf_mac::datefmt::short_date_time);
         let chinese = match self.date_format {
@@ -1316,14 +1255,10 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     apply_component_theme(cx);
     std::thread::spawn(move || {
         s.save();
-        // after the save: the dock process reads the file when it is told to reload
-        #[cfg(windows)]
-        crate::dock::control::sync_process(&s);
     });
     cx.refresh_windows();
 }
 
-#[cfg(target_os = "macos")]
 pub fn set_finder_dock_redirect(enabled: bool, cx: &mut App) {
     update(cx, |s| s.finder_dock_redirect = enabled);
     if enabled { rf_mac::finder_replace::request_permission(); }
@@ -1345,9 +1280,6 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
                 let snapshot = cx.global::<Settings>().clone();
                 std::thread::spawn(move || {
                     snapshot.save();
-                    // the running dock takes the look from the file: tell it, or it hears of a slider only at its next look at the file
-                    #[cfg(windows)]
-                    crate::dock::control::sync_process(&snapshot);
                 });
             });
         }
@@ -1357,7 +1289,7 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[cfg(debug_assertions)]
     #[test]
     fn debug_settings_do_not_migrate_release_preferences() {
         let base = std::env::temp_dir().join(format!("rf-debug-settings-{}", std::process::id()));
@@ -1373,7 +1305,6 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn home_is_pinned_below_applications_once() {
         use std::path::PathBuf;
@@ -1394,7 +1325,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn home_pin_keeps_default_pins_and_an_earlier_applications_removal() {
         let mut defaults = super::Settings::default();
@@ -1519,12 +1449,11 @@ pub fn local_data_dir() -> Option<std::path::PathBuf> {
 
 /// `base/iFinder`, moving a `base/rustyfiles` from before the rename out of the way once.
 fn product_dir(base: std::path::PathBuf, name: &str) -> std::path::PathBuf {
-    if cfg!(all(target_os = "macos", debug_assertions)) {
+    if cfg!(debug_assertions) {
         return base.join(format!("{name} Debug"));
     }
 
     let dir = base.join(name);
-    #[cfg(target_os = "macos")]
     {
         let old = base.join("rustyfiles");
         if !dir.exists() && old.exists() {
@@ -1651,65 +1580,6 @@ theme = \"dark\"
 
 /// Starts or stops the name index when the setting changes. The first start waits a few seconds
 /// so it never competes with opening the window.
-fn sync_name_index(on: bool, excluded: &[String]) {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    // DirectLook reads these settings too: the index is Brysk' (a second indexer would walk
-    // every drive again and write the same index files)
-    if crate::background::side_process() {
-        return;
-    }
-    // 0 = not decided yet, 1 = off, 2 = on
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    static EXCLUDED: parking_lot::Mutex<Option<Vec<String>>> = parking_lot::Mutex::new(None);
-    let list_changed = {
-        let mut e = EXCLUDED.lock();
-        let changed = e.as_deref() != Some(excluded);
-        if changed {
-            *e = Some(excluded.to_vec());
-            rf_mac::nameindex::set_excluded(&excluded.iter().map(std::path::PathBuf::from).collect::<Vec<_>>());
-        }
-        changed
-    };
-    let want = if on { 2 } else { 1 };
-    let was = STATE.swap(want, Ordering::Relaxed);
-    // a changed exclusion list rebuilds a running index (the fresh walk leaves the folders out)
-    if was == want && !(on && list_changed && was != 0) {
-        return;
-    }
-    if !on {
-        std::thread::spawn(rf_mac::indexer::stop);
-        return;
-    }
-    // macOS: the index is loaded from its cache in about a second, so it can start early.
-    #[cfg(target_os = "macos")]
-    let delay = if was == 0 { 2 } else { 0 };
-    #[cfg(not(target_os = "macos"))]
-    let delay = if was == 0 { 5 } else { 0 };
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(delay));
-        // extra instances (tests, the speed test's) leave it to the main one
-        // (RUSTYFILES_INDEX=1 indexes there too, for testing)
-        let extra = (std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || std::env::var_os("RUSTYFILES_INSTANCE").is_some()) && std::env::var_os("RUSTYFILES_INDEX").is_none();
-        if STATE.load(Ordering::Relaxed) != 2 || std::env::var_os("RUSTYFILES_NO_INDEX").is_some() || extra {
-            return;
-        }
-        // a copy with its own settings folder (tests, portable) keeps its index there too
-        let dir = match std::env::var_os("RUSTYFILES_CONFIG_DIR") {
-            Some(cfg) => std::path::PathBuf::from(cfg).join("index"),
-            #[cfg(target_os = "macos")]
-            None => crate::settings::app_dir().map(|d| d.join("index")).unwrap_or_else(|| std::env::temp_dir().join("Brysk").join("index")),
-            #[cfg(not(target_os = "macos"))]
-            None => std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, std::path::PathBuf::from).join("Brysk").join("index"),
-        };
-        // RUSTYFILES_INDEX_ROOTS="E:\;F:\" picks the roots (testing)
-        let roots = match std::env::var("RUSTYFILES_INDEX_ROOTS") {
-            Ok(v) => v.split(';').filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect(),
-            Err(_) => rf_mac::indexer::local_roots(),
-        };
-        rf_mac::indexer::start(roots, dir);
-    });
-}
-
 #[cfg(test)]
 mod dock_tests {
     use super::Settings;
@@ -1789,22 +1659,22 @@ dock_own_notifications = 3
     }
 
     #[test]
+    fn ignores_removed_file_type_rules() {
+        let old = "accent_color = '#F7630C'\n[[open_rules]]\nexts = ['pdf']\nprograms = ['/Applications/Reader.app']";
+        let settings = Settings::parse_lenient(old).unwrap();
+        assert_eq!(settings.accent_color, "#F7630C");
+        assert!(!toml::to_string_pretty(&settings).unwrap().contains("open_rules"));
+    }
+
+    #[test]
     fn the_magnification_is_full_by_default_and_round_trips() {
         use super::DockMagnify;
         use rf_mac::dock::magnify::Strength;
         assert_eq!(Settings::default().dock_magnify, DockMagnify::Full);
-        // the user's own programs for a kind of file: none at first, and a list comes back from the file as it was written
-        assert!(Settings::default().open_rules.is_empty());
         // the accent: Windows' own until the user writes a colour, and a text that is no colour is none
         assert!(Settings::default().accent_color.is_empty());
         assert_eq!(Settings::parse_lenient("accent_color = '#F7630C'\n").unwrap().accent_color, "#F7630C");
         assert_eq!(rf_mac::accent::parse_hex(&Settings::parse_lenient("accent_color = 'turuncu'\n").unwrap().accent_color), None);
-        let rule = rf_core::openrules::OpenRule { exts: vec!["dll".into(), "sys".into()], programs: vec![r"C:\Araçlar\dnSpy.exe".into()], double_click: false };
-        let text = toml::to_string_pretty(&Settings { open_rules: vec![rule.clone()], ..Default::default() }).unwrap();
-        assert!(text.contains("[[open_rules]]"), "{text}");
-        assert_eq!(Settings::parse_lenient(&text).unwrap().open_rules, vec![rule]);
-        let by_hand = Settings::parse_lenient("[[open_rules]]\nexts = [\"js\"]\nprograms = ['C:\\x.exe']\n").unwrap();
-        assert!(by_hand.open_rules[0].double_click, "a list written by hand without the switch opens on a double click");
         // the wheel over an icon: on, also for a file from before, and it can be switched off
         assert!(Settings::default().dock_scroll_volume);
         assert!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_scroll_volume);

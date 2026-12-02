@@ -6,7 +6,6 @@ pub mod format;
 pub mod history;
 pub mod hotkey;
 pub mod navtree;
-pub mod openrules;
 pub mod previewpane;
 pub mod recycle_bin;
 pub mod propcols;
@@ -50,5 +49,4 @@ pub fn read_config(path: &std::path::Path) -> std::io::Result<String> {
     }
     Err(last.unwrap_or_else(|| std::io::Error::other("read failed")))
 }
-pub mod desktop;
 pub mod textload;

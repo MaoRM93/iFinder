@@ -25,7 +25,7 @@ const DOWN: u32 = 1;
 const UP: u32 = 2;
 const DRAG: u32 = 6;
 const MODIFIERS: u64 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000;
-const AX_BUDGET: Duration = Duration::from_millis(250);
+const AX_BUDGET: Duration = Duration::from_millis(80);
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static APP_AVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -353,22 +353,30 @@ unsafe extern "C" fn on_mouse(
     let enabled = ENABLED.load(Ordering::SeqCst);
     let available = APP_AVAILABLE.load(Ordering::SeqCst);
     if kind == DOWN && plain_click(enabled, available, unsafe { CGEventGetFlags(event) }) {
+        let deadline = Instant::now() + AX_BUDGET;
         let point = unsafe { CGEventGetLocation(event) };
+        let Some(element) = element_at(&context.system, point, deadline) else {
+            context.swallowing = false;
+            return event;
+        };
         if unsafe { CGEventGetIntegerValueField(event, 1) } == 2 {
-            if let Some(path) = desktop_item_at(&context.system, point) {
+            if let Some(path) = desktop_item_at(&context.system, element.clone(), deadline) {
                 if let Some(target) = crate::sta::call(Duration::from_millis(40), move || {
                     crate::shell::external_folder_target(&path.to_string_lossy())
                 })
                 .flatten()
                 {
-                    if std::process::Command::new(&context.executable).arg(target).spawn().is_ok() {
+                    if let Ok(mut child) = std::process::Command::new(&context.executable).arg(target).spawn() {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
                         context.swallowing = true;
                         return ptr::null_mut();
                     }
                 }
             }
         }
-        match dock_click_target(&context.system, point) {
+        match dock_click_target(&context.system, element, deadline) {
             Some(DockTarget::FinderApp) => {
                 context.swallowing = true;
                 if (context.open)() {
@@ -378,7 +386,10 @@ unsafe extern "C" fn on_mouse(
                 return event;
             }
             Some(DockTarget::StackFolder { path, dock_item }) => {
-                if std::process::Command::new(&context.executable).arg(&path).spawn().is_ok() {
+                if let Ok(mut child) = std::process::Command::new(&context.executable).arg(&path).spawn() {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
                     // Dismiss the open Dock stack since the button click itself is swallowed.
                     unsafe {
                         AXUIElementPerformAction(
@@ -592,9 +603,7 @@ enum DockTarget {
     StackFolder { path: PathBuf, dock_item: CFType },
 }
 
-fn dock_click_target(system: &CFType, point: CGPoint) -> Option<DockTarget> {
-    let deadline = Instant::now() + AX_BUDGET;
-    let mut element = element_at(system, point, deadline)?;
+fn dock_click_target(system: &CFType, mut element: CFType, deadline: Instant) -> Option<DockTarget> {
     if !element_process_is(&element, DOCK) {
         return None;
     }
@@ -839,9 +848,7 @@ mod tests {
 }
 
 /// Only Finder-owned desktop items; ordinary app windows and document icons pass through.
-fn desktop_item_at(system: &CFType, point: CGPoint) -> Option<PathBuf> {
-    let deadline = Instant::now() + Duration::from_millis(80);
-    let mut element = element_at(system, point, deadline)?;
+fn desktop_item_at(system: &CFType, mut element: CFType, deadline: Instant) -> Option<PathBuf> {
     if !element_process_is(
         &element,
         b"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",

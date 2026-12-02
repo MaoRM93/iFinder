@@ -2,53 +2,11 @@
 IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
 --><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
   <channel>
-    <title>Brysk updates</title>
-    <link>https://github.com/rexmont/brysk/releases</link>
-    <description>Signed macOS updates for Brysk.</description>
-    <item>
-      <title>Brysk 0.1.2</title>
-      <pubDate>Wed, 18 Nov 2026 22:15:56 GMT</pubDate>
-      <sparkle:version>6</sparkle:version>
-      <sparkle:shortVersionString>0.1.2</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-      <description sparkle:descriptionFormat="plain-text">- Pin the user's home directory below Applications.
-- Show online volumes mounted by third-party apps.</description>
-      <sparkle:fullReleaseNotesLink>https://github.com/rexmont/brysk/releases/tag/v0.1.2</sparkle:fullReleaseNotesLink>
-      <enclosure url="https://github.com/rexmont/brysk/releases/download/v0.1.2/Brysk-0.1.2.dmg" length="78963557" type="application/octet-stream" sparkle:edSignature="o9SRkgLsXCLNjgcoZCY0lXkE7KEjftSJsvx6fEyDJopxXL0MrzE27ODTt2zsZp1ZtDQ30RB6GvUiiSbOMbPUDg=="></enclosure>
-    </item>
-    <item>
-      <title>Brysk 0.1.1</title>
-      <pubDate>Wed, 18 Nov 2026 19:14:58 GMT</pubDate>
-      <sparkle:version>5</sparkle:version>
-      <sparkle:shortVersionString>0.1.1</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-      <description sparkle:descriptionFormat="plain-text">Minor fixes.</description>
-      <sparkle:fullReleaseNotesLink>https://github.com/rexmont/brysk/releases/tag/v0.1.1</sparkle:fullReleaseNotesLink>
-      <enclosure url="https://github.com/rexmont/brysk/releases/download/v0.1.1/Brysk-0.1.1.dmg" length="78736297" type="application/octet-stream" sparkle:edSignature="JqRb4rf8zzR5jkxYSz3NNAY0uCWDzdEWwydHveBmMEo4geTPpw68UX6YV84UAIA2rsZqADeTD1qJtjd0l4QZBg=="></enclosure>
-    </item>
-    <item>
-      <title>Brysk 0.1.0</title>
-      <pubDate>Wed, 18 Nov 2026 18:38:30 GMT</pubDate>
-      <sparkle:version>4</sparkle:version>
-      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-      <description sparkle:descriptionFormat="plain-text">Initial release of Brysk, a Rust file manager extensively reworked and extended for macOS.
-
-- Native macOS menus, Command shortcuts, dialogs, sharing and permission onboarding.
-- Tabs, split panes, multiple views, Finder-style file operations and drag previews.
-- DirectLook previews for images, video, PDFs, text and archives, with sharper image loading.
-- Fast name search, asynchronous listing and thumbnails, and memory/performance improvements.
-- Optional Finder Dock-click replacement that works after Quit through a small background helper.
-- Signed in-app updates, HyperSearch, and an optional menu-bar icon (off by default).
-
-Download: Developer ID-signed and notarized universal DMG for Apple silicon and Intel. Requires macOS 13 or later.
-
-Based on rustyfiles by Özer Güzel, with extensive macOS-specific changes. See the README for features and known limits.</description>
-      <sparkle:fullReleaseNotesLink>https://github.com/rexmont/brysk/releases/tag/v0.1.0</sparkle:fullReleaseNotesLink>
-      <enclosure url="https://github.com/rexmont/brysk/releases/download/v0.1.0/Brysk-0.1.0.dmg" length="78716814" type="application/octet-stream" sparkle:edSignature="YPPazCA0mVKE5r4F+HamT/wvbZK2Tuq4KuQmDxccSUYLXK2ASLU8eyli1LnyuPW6MMhynOS2iJcvrvqdt2zOCA=="></enclosure>
-    </item>
+    <title>iFinder updates</title>
+    <link>https://github.com/MaoRM93/iFinder/releases</link>
+    <description>Signed macOS updates for iFinder.</description>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: JwQ//2JuTxYmBqWBR2uDeNsu/vFdB309KBR+Gp3NNYk1GbbMz/0ynjA7sDa5Q06dmRujxSAXF+xK30Vf/M1UCg==
-length: 3828
+edSignature: jeEk1879252K0lKPLL8zwImIbYQvhHBararu6zy2EE2tK+T9QYHwvmlHmFrP9WYzqOwYFJz/nrMG3LRvOWf1BA==
+length: 571
 -->

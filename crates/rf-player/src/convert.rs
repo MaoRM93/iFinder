@@ -74,8 +74,13 @@ fn yuv<P: Plane>(frame: &Frame, y: &P, u: &P, v: &P, shifts: (u32, u32), c: &Coe
     let (fw, fh) = (frame.width as usize, frame.height as usize);
     let (sx, sy) = shifts;
     let (cw, ch) = ((fw + (1 << sx) - 1) >> sx, (fh + (1 << sy) - 1) >> sy);
-    let mut out = vec![0u8; (w * h * 4) as usize];
-    if fw == 0 || fh == 0 || y.len() < fw * fh || u.len() < cw * ch || v.len() < cw * ch {
+    let Some(out_len) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; out_len];
+    let Some(y_need) = fw.checked_mul(fh) else { return out };
+    let Some(c_need) = cw.checked_mul(ch) else { return out };
+    if fw == 0 || fh == 0 || y.len() < y_need || u.len() < c_need || v.len() < c_need {
         return out;
     }
     let (kx, ky) = (fw as f32 / w as f32, fh as f32 / h as f32);
@@ -122,18 +127,27 @@ pub fn to_bgra(frame: &Frame, w: u32, h: u32) -> Vec<u8> {
             let k = 1.0 / ((1u32 << (*bits).clamp(8, 16)) - 1) as f32;
             yuv(frame, &P16(&planes[0], k), &P16(&planes[1], k), &P16(&planes[2], k), chroma.shifts(), &c, w, h)
         }
-        Planes::Rgba8(d) => rgba(frame, w, h, |i| [d[i] as f32 / 255.0, d[i + 1] as f32 / 255.0, d[i + 2] as f32 / 255.0]),
-        Planes::RgbaF32(d) => rgba(frame, w, h, |i| {
+        Planes::Rgba8(d) => rgba(frame, w, h, d.len(), |i| [d[i] as f32 / 255.0, d[i + 1] as f32 / 255.0, d[i + 2] as f32 / 255.0]),
+        Planes::RgbaF32(d) => rgba(frame, w, h, d.len(), |i| {
             let a = d[i + 3].max(1e-5);
             [(d[i] / a).max(0.0).powf(1.0 / 2.2), (d[i + 1] / a).max(0.0).powf(1.0 / 2.2), (d[i + 2] / a).max(0.0).powf(1.0 / 2.2)]
         }),
     }
 }
 
-fn rgba(frame: &Frame, w: u32, h: u32, at: impl Fn(usize) -> [f32; 3] + Sync) -> Vec<u8> {
+fn rgba(frame: &Frame, w: u32, h: u32, len: usize, at: impl Fn(usize) -> [f32; 3] + Sync) -> Vec<u8> {
     let (fw, fh) = (frame.width as usize, frame.height as usize);
-    let mut out = vec![0u8; (w * h * 4) as usize];
-    out.par_chunks_mut((w * 4) as usize).enumerate().for_each(|(oy, row)| {
+    let Some(out_len) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; out_len];
+    let Some(need) = fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) else {
+        return out;
+    };
+    if fw == 0 || fh == 0 || len < need {
+        return out;
+    }
+    out.par_chunks_mut((w as usize) * 4).enumerate().for_each(|(oy, row)| {
         let sy = (((oy as f32 + 0.5) * fh as f32 / h as f32) as usize).min(fh - 1);
         for ox in 0..w as usize {
             let sx = (((ox as f32 + 0.5) * fw as f32 / w as f32) as usize).min(fw - 1);

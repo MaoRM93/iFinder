@@ -111,6 +111,11 @@ pub fn icon_for_path(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         .ok_or_else(|| anyhow::anyhow!("failed to render fluent file icon for {ext}"))
 }
 
+/// Renders the Fluent UI file-type icon for an extension (with or without leading dot).
+pub fn icon_for_extension(ext: &str, size: u32) -> Option<Bgra> {
+    render_svg_to_bgra(svg_for_extension(ext), size.max(1))
+}
+
 /// Decodes a bundled Windows 11 Quick Access PNG icon (`desktop`, `downloads`, `documents`,
 /// `pictures`, `music`, `videos`, `home`, `computer`, `apps`, `folder`) into straight-alpha BGRA.
 pub fn win11_quick_icon(kind: &str) -> Option<Bgra> {
@@ -126,6 +131,7 @@ pub fn win11_quick_icon(kind: &str) -> Option<Bgra> {
         "videos" => include_bytes!("../assets/win11-icons/videos.png"),
         "home" => include_bytes!("../assets/win11-icons/home.png"),
         "computer" => include_bytes!("../assets/win11-icons/computer.png"),
+        "icloud" => include_bytes!("../assets/win11-icons/icloud.png"),
         "apps" => include_bytes!("../assets/win11-icons/apps.png"),
         _ => include_bytes!("../assets/win11-icons/folder.png"),
     };

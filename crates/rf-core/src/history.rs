@@ -453,61 +453,10 @@ mod tests {
 }
 
 /// Tidies a path typed, pasted or passed in, the way the platform's own file manager reads
-/// it. Windows: `/` becomes a backslash, doubled separators collapse, `.` and `..` resolve
-/// lexically, the drive letter is upper case, and there is no trailing separator except on a
-/// root. Unix: the same with `/`, and a path written the Windows way (`\Users\x`, from an old
+/// it: doubled separators collapse, `.` and `..` resolve lexically, there is no trailing
+/// separator except on `/`, and a path written the Windows way (`\Users\x`, from an old
 /// session or a pasted Windows path) is read with `/` when no file of that name exists. URLs
-/// (`ftp://…`), shell names (`shell:…`, `::{…}`), device / verbatim paths and relative paths
-/// are left as they are.
-#[cfg(windows)]
-pub fn clean_path(p: &Path) -> PathBuf {
-    const B: char = '\\';
-    let Some(s) = p.to_str() else { return p.to_path_buf() };
-    let lower = s.to_ascii_lowercase();
-    let verbatim = s.starts_with("\\\\?\\") || s.starts_with("\\\\.\\");
-    if s.contains("://") || lower.starts_with("shell:") || s.starts_with("::") || verbatim {
-        return p.to_path_buf();
-    }
-    let s = s.replace('/', "\\");
-    // the prefix: `C:` or a UNC `\\server\share`
-    let (prefix, rest) = if let Some(body) = s.strip_prefix("\\\\") {
-        let mut it = body.split(B).filter(|x| !x.is_empty());
-        match (it.next(), it.next()) {
-            (Some(server), Some(share)) => {
-                let after_share = body.find(share).map_or(body.len(), |i| i + share.len());
-                (format!("{B}{B}{server}{B}{share}"), body[after_share..].to_string())
-            }
-            (Some(server), None) => return PathBuf::from(format!("{B}{B}{server}")),
-            _ => return p.to_path_buf(),
-        }
-    } else if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
-        (s[..2].to_ascii_uppercase(), s[2..].to_string())
-    } else {
-        return PathBuf::from(s); // relative: nothing to anchor `..` to
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for c in rest.split(B) {
-        match c {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            c => parts.push(c),
-        }
-    }
-    let mut out = prefix;
-    let unc = out.starts_with(B);
-    if parts.is_empty() && !unc {
-        out.push(B);
-    }
-    for c in parts {
-        out.push(B);
-        out.push_str(c);
-    }
-    PathBuf::from(out)
-}
-
-#[cfg(unix)]
+/// (`ftp://…`), shell names (`shell:…`, `::{…}`), and relative paths are left as they are.
 pub fn clean_path(p: &Path) -> PathBuf {
     let Some(s) = p.to_str() else { return p.to_path_buf() };
     let lower = s.to_ascii_lowercase();
@@ -541,31 +490,7 @@ pub fn clean_path(p: &Path) -> PathBuf {
     PathBuf::from(out)
 }
 
-#[cfg(all(test, windows))]
-mod clean_tests {
-    use super::*;
-
-    #[test]
-    fn clean_paths() {
-        let c = |s: &str| clean_path(Path::new(s)).to_string_lossy().replace('\\', "|");
-        assert_eq!(c("C:/Users/x/./y/../z/"), "C:|Users|x|z");
-        assert_eq!(c("c:||a||b".replace('|', "\\").as_str()), "C:|a|b");
-        assert_eq!(c("d:"), "D:|");
-        assert_eq!(c("D:/"), "D:|");
-        assert_eq!(c("C:|..|..".replace('|', "\\").as_str()), "C:|");
-        assert_eq!(c("//server/share/a/b/"), "||server|share|a|b");
-        assert_eq!(c("||server|share".replace('|', "\\").as_str()), "||server|share");
-        assert_eq!(c("||server".replace('|', "\\").as_str()), "||server");
-        assert_eq!(c("ftp://host/a/b"), "ftp://host/a/b");
-        assert_eq!(c("shell:Downloads"), "shell:Downloads");
-        assert_eq!(c("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
-        assert_eq!(c("||?|C:|a/b".replace('|', "\\").as_str()), "||?|C:|a/b");
-        assert_eq!(c("C:/Fotoğraflar/Tatil"), "C:|Fotoğraflar|Tatil");
-        assert_eq!(c("klasör/alt"), "klasör|alt");
-    }
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod clean_tests_unix {
     use super::*;
 

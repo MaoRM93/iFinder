@@ -179,7 +179,6 @@ fn decode_requested(path: PathBuf) -> futures::channel::mpsc::UnboundedReceiver<
         let (tx, rx) = crossbeam_channel::unbounded::<Request>();
         let (original_tx, original_rx) = crossbeam_channel::unbounded::<Request>();
         std::thread::Builder::new().name("directlook-original".into()).spawn(move || {
-            #[cfg(target_os = "macos")]
             rf_mac::look::decode::prioritize_worker();
             while let Ok((path, reply)) = original_rx.recv() {
                 if !reply.is_closed() {
@@ -188,13 +187,12 @@ fn decode_requested(path: PathBuf) -> futures::channel::mpsc::UnboundedReceiver<
             }
         }).expect("Direct Look original worker");
         std::thread::Builder::new().name("directlook-image".into()).spawn(move || {
-            #[cfg(target_os = "macos")]
             rf_mac::look::decode::prioritize_worker();
             while let Ok((path, reply)) = rx.recv() {
                 if !reply.is_closed() {
-                    let side = if cfg!(target_os = "macos") { 2048 } else { MAX_SIDE };
+                    let side = 2048;
                     let result = rf_mac::look::decode::decode_full(&path, side).map(ready);
-                    let needs_original = result.as_ref().is_ok_and(|d| cfg!(target_os = "macos") && (d.width > side || d.height > side));
+                    let needs_original = result.as_ref().is_ok_and(|d| d.width > side || d.height > side);
                     if reply.unbounded_send(result).is_ok() && needs_original {
                         let _ = original_tx.send((path, reply));
                     }

@@ -128,6 +128,7 @@ pub fn serve_app(app: &str, on_message: impl Fn(String) + Send + Sync + 'static)
         for conn in listener.incoming().flatten() {
             let on_message = on_message.clone();
             let _ = std::thread::Builder::new().name("rf-ipc-msg".into()).spawn(move || {
+                let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 if let Some(msg) = read_message(conn) {
                     on_message(msg);
                 }

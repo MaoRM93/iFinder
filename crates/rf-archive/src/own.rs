@@ -112,65 +112,9 @@ impl DiskSink<'_> {
     }
 }
 
-/// Raises a low-priority decoder thread to normal priority, with Windows' wake-up boost,
-/// while it creates / closes a file. Those calls barely use the CPU but each waits (the
-/// antivirus scans a file on close); woken at the lowest priority without the boost on a busy
-/// machine, the thread queues behind everything else. 20 000 small files from a ZIP with a
-/// busy IDE running: lowest + no boost 77 s, lowest + boost 48 s, normal without boost 87 s,
-/// normal + boost 21 s. Decoding itself stays low.
-#[cfg(windows)]
-struct IoPriority(i32, i32);
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetCurrentThread() -> isize;
-    fn GetThreadPriority(thread: isize) -> i32;
-    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
-    fn GetThreadPriorityBoost(thread: isize, disabled: *mut i32) -> i32;
-    fn SetThreadPriorityBoost(thread: isize, disable: i32) -> i32;
-}
-
-#[cfg(windows)]
-impl IoPriority {
-    fn raise() -> Self {
-        // SAFETY: plain Win32 calls on the current thread's pseudo-handle
-        unsafe {
-            let t = GetCurrentThread();
-            let old = GetThreadPriority(t);
-            let mut no_boost = 0;
-            GetThreadPriorityBoost(t, &mut no_boost);
-            if old < 0 {
-                SetThreadPriority(t, 0);
-            }
-            if no_boost != 0 {
-                SetThreadPriorityBoost(t, 0);
-            }
-            IoPriority(old, no_boost)
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for IoPriority {
-    fn drop(&mut self) {
-        // SAFETY: as above
-        unsafe {
-            if self.0 < 0 {
-                SetThreadPriority(GetCurrentThread(), self.0);
-            }
-            if self.1 != 0 {
-                SetThreadPriorityBoost(GetCurrentThread(), 1);
-            }
-        }
-    }
-}
-
 /// macOS has no per-thread priority boost to ask for; the decode threads keep their priority.
-#[cfg(not(windows))]
 struct IoPriority;
 
-#[cfg(not(windows))]
 impl IoPriority {
     fn raise() -> Self {
         IoPriority
@@ -196,6 +140,11 @@ impl rarchive::Sink for DiskSink<'_> {
         }
         let wanted = super::safe_destination(self.sh.dest, &rel).map_err(|e| self.fail(e))?;
         if e.is_dir {
+            if let Ok(md) = std::fs::symlink_metadata(&wanted) {
+                if !(md.is_dir() && !md.file_type().is_symlink()) {
+                    return Err(self.fail(anyhow::anyhow!("Güvensiz arşiv yolu: {}", wanted.display())));
+                }
+            }
             std::fs::create_dir_all(&wanted)
                 .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Klasör oluşturulamadı: {}", wanted.display()))))?;
             self.sh.stats.lock().unwrap().dirs += 1;
@@ -211,7 +160,13 @@ impl rarchive::Sink for DiskSink<'_> {
         let file = loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
-                Err(x) if x.kind() == io::ErrorKind::AlreadyExists => target = super::unique_path(&wanted, true),
+                Err(x) if x.kind() == io::ErrorKind::AlreadyExists => {
+                    let next = super::unique_path(&wanted, true);
+                    if next == target {
+                        return Err(self.fail(anyhow::Error::new(x).context(format!("Dosya oluşturulamadı: {}", target.display()))));
+                    }
+                    target = next;
+                }
                 Err(x) => {
                     return Err(self.fail(anyhow::Error::new(x).context(format!("Dosya oluşturulamadı: {}", target.display()))));
                 }
@@ -228,12 +183,15 @@ impl rarchive::Sink for DiskSink<'_> {
     fn data(&mut self, b: &[u8]) -> io::Result<()> {
         self.check_cancel()?;
         let Some(o) = self.open.as_mut() else { return Ok(()) };
+        let prev = self.sh.done.fetch_add(b.len() as u64, Ordering::Relaxed);
+        if prev.saturating_add(b.len() as u64) > super::MAX_EXTRACT_BYTES {
+            return Err(self.fail(anyhow::anyhow!("Arşiv çıkarım boyut sınırını aşıyor")));
+        }
         if let Err(x) = o.w.write_all(b) {
             let target = o.target.display().to_string();
             return Err(self.fail(anyhow::Error::new(x).context(format!("Yazılamadı: {target}"))));
         }
         o.written += b.len() as u64;
-        self.sh.done.fetch_add(b.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -294,7 +252,7 @@ pub(crate) fn extract(
     for e in a.entries() {
         let rel = sanitize(&display_name(e))?;
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
-            total += e.size;
+            total = total.saturating_add(e.size);
         }
     }
     std::fs::create_dir_all(dest).with_context(|| format!("Klasör oluşturulamadı: {}", dest.display()))?;

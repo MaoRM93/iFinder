@@ -233,13 +233,7 @@ impl LookWindow {
         self.viewer.cleanup();
         self._loading = None;
         self.busy = false;
-        if cfg!(target_os = "macos") || rf_mac::drives::slow_to_read(&self.path) {
-            self.load_in_background(resize, window, cx);
-            return;
-        }
-        let (viewer, prepared) = prepare_viewer(&self.path, cx);
-        self.viewer = viewer;
-        self.apply(prepared, resize, window, cx);
+        self.load_in_background(resize, window, cx);
     }
 
     /// A file on a network drive (or a USB disk, a cloud file not on this PC) is opened off the UI
@@ -396,8 +390,7 @@ impl LookWindow {
     fn open_file(&self) {
         let p = self.path.clone();
         rf_mac::sta::run(move |_| {
-            crate::open_rules_page::follow_file();
-            if let Err(e) = rf_mac::openrules::open(&p) {
+            if let Err(e) = rf_mac::shell::open(&p) {
                 log::warn!("look open: {e:#}");
             }
         });
@@ -421,14 +414,7 @@ impl LookWindow {
 
     fn drag_out(&self) {
         let items = vec![self.path.clone()];
-        #[cfg(windows)]
-        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        #[cfg(not(windows))]
         let ui_thread = 0u32;
-        #[cfg(windows)]
-        unsafe {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-        }
         rf_mac::sta::run(move |owner| {
             if let Err(e) = rf_mac::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("look drag: {e:#}");

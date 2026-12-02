@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
@@ -235,20 +235,24 @@ fn write_enabled(marker: &Path) -> std::io::Result<()> {
 }
 
 fn service_class() -> anyhow::Result<&'static AnyClass> {
-    // Loading Apple's framework explicitly also supports the small non-AppKit agent executable.
-    unsafe {
-        anyhow::ensure!(
+    static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+    (*CLASS.get_or_init(|| {
+        // Loading Apple's framework explicitly also supports the small non-AppKit agent executable.
+        let loaded = unsafe {
             !libc::dlopen(
                 c"/System/Library/Frameworks/ServiceManagement.framework/ServiceManagement"
                     .as_ptr(),
-                libc::RTLD_NOW | libc::RTLD_LOCAL
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
             )
-            .is_null(),
-            "Service Management is unavailable"
-        );
-    }
-    AnyClass::get(c"SMAppService")
-        .ok_or_else(|| anyhow::anyhow!("Service Management is unavailable"))
+            .is_null()
+        };
+        if loaded {
+            AnyClass::get(c"SMAppService")
+        } else {
+            None
+        }
+    }))
+    .ok_or_else(|| anyhow::anyhow!("Service Management is unavailable"))
 }
 fn service() -> anyhow::Result<Retained<AnyObject>> {
     Ok(unsafe {
@@ -386,6 +390,9 @@ pub fn start(changed: impl Fn() + Send + 'static) {
                             "The Finder helper is missing from this app bundle"
                         );
                         let snapshot = paths.snapshot();
+                        if snapshot.is_some() {
+                            registered_here = false;
+                        }
                         if service_status(&service) == 1 && snapshot.is_none() && !registered_here {
                             unregister(&service)?;
                         }
@@ -461,15 +468,17 @@ pub fn run_agent() -> anyhow::Result<()> {
     let socket = paths.directory.join("control.sock");
     let _ = fs::remove_file(&socket);
     let control = UnixDatagram::bind(socket)?;
-    let launch_pending = std::sync::Arc::new(AtomicBool::new(false));
+    let launch_pending = std::sync::Arc::new(AtomicU64::new(0));
+    let next_gen = std::sync::Arc::new(AtomicU64::new(1));
     let launch_flag = launch_pending.clone();
     let bundle = paths.bundle.clone();
-    let (launch, requests) = mpsc::sync_channel(1);
+    let (launch, requests) = mpsc::sync_channel::<u64>(1);
     std::thread::spawn(move || {
-        while requests.recv().is_ok() {
+        while let Ok(generation) = requests.recv() {
             let bundle = bundle.clone();
             let launch_flag = launch_flag.clone();
-            dispatch2::DispatchQueue::main().exec_async(move || open_ifinder(&bundle, launch_flag));
+            dispatch2::DispatchQueue::main()
+                .exec_async(move || open_ifinder(&bundle, launch_flag, generation));
         }
     });
     std::thread::spawn(move || {
@@ -490,13 +499,22 @@ pub fn run_agent() -> anyhow::Result<()> {
     crate::finder_hook::start(
         target,
         move || {
-            if launch_pending.swap(true, Ordering::Relaxed) {
+            let generation = next_gen.fetch_add(1, Ordering::Relaxed);
+            if launch_pending
+                .compare_exchange(0, generation, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
                 return true;
             }
-            if launch.try_send(()).is_ok() {
+            if launch.try_send(generation).is_ok() {
                 true
             } else {
-                launch_pending.store(false, Ordering::Relaxed);
+                let _ = launch_pending.compare_exchange(
+                    generation,
+                    0,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
                 false
             }
         },
@@ -548,18 +566,31 @@ pub fn run_agent() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_ifinder(bundle: &Path, pending: std::sync::Arc<AtomicBool>) {
+fn open_ifinder(bundle: &Path, pending: std::sync::Arc<AtomicU64>, generation: u64) {
     use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
     use objc2_foundation::NSURL;
+    let bundle_fallback = bundle.to_path_buf();
     let config = NSWorkspaceOpenConfiguration::configuration();
     config.setActivates(true);
     config.setCreatesNewApplicationInstance(false);
+    let pending_done = pending.clone();
     let done = block2::RcBlock::new(move |_: *mut NSRunningApplication, error: *mut NSError| {
-        pending.store(false, Ordering::Relaxed);
+        let _ = pending_done.compare_exchange(generation, 0, Ordering::Release, Ordering::Relaxed);
         if let Some(error) = unsafe { error.as_ref() } {
             log::warn!("Finder redirect launch failed: {error}");
-            // A failed launch must not leave the user's Finder click swallowed.
-            let _ = crate::shell::open(Path::new("/System/Library/CoreServices/Finder.app"));
+            match std::process::Command::new("/usr/bin/open")
+                .arg(&bundle_fallback)
+                .spawn()
+            {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(_) => {
+                    let _ = crate::shell::open(Path::new("/System/Library/CoreServices/Finder.app"));
+                }
+            }
         }
     });
     let url = NSURL::fileURLWithPath(&NSString::from_str(&bundle.to_string_lossy()));
@@ -568,6 +599,11 @@ fn open_ifinder(bundle: &Path, pending: std::sync::Arc<AtomicBool>) {
         &config,
         Some(&done),
     );
+    // Guard against NSWorkspace never invoking completionHandler in a headless agent.
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = pending.compare_exchange(generation, 0, Ordering::Release, Ordering::Relaxed);
+    });
 }
 
 #[cfg(test)]

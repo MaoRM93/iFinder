@@ -132,7 +132,6 @@ fn env_language_tag() -> Option<String> {
 
 /// The system UI language's best translation (English when there is none).
 fn system_lang() -> Lang {
-    #[cfg(target_os = "macos")]
     {
         if let Some(tag) = rf_mac::encoding::preferred_language_tag() {
             return match_tag(&tag);
@@ -165,7 +164,6 @@ pub fn set(lang: Lang) {
     #[cfg(not(test))]
     ACTIVE.store(code, Ordering::Relaxed);
     rf_core::format::set_english(true);
-    #[cfg(target_os = "macos")]
     rf_mac::localized::set_label_translator(td);
 }
 

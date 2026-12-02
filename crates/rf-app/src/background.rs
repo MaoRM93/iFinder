@@ -26,7 +26,7 @@ fn labels() -> rf_mac::tray::Labels {
         open: t!("Brysk'ı aç").into(),
         new_window: t!("Yeni pencere").into(),
         settings: t!("Ayarlar").into(),
-        quit: if cfg!(target_os = "macos") { crate::i18n::tx("Çık", "Quit") } else { t!("Çıkış") }.into(),
+        quit: crate::i18n::tx("Çık", "Quit").into(),
     }
 }
 
@@ -62,15 +62,11 @@ pub fn sync_tray(on: bool) {
 
 /// A deliberate full exit; the Finder helper has an independent opt-in lifetime.
 pub(crate) fn quit_app(cx: &mut App) {
-    #[cfg(target_os = "macos")]
     cx.defer(|cx| on_tray(rf_mac::tray::TrayEvent::Quit, cx));
-    #[cfg(not(target_os = "macos"))]
-    crate::quit_when_idle(cx);
 }
 
 /// Routes tray clicks to the app (call once at startup).
 pub fn init(cx: &mut App) {
-    #[cfg(target_os = "macos")]
     {
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         rf_mac::finder_replace::start(move || { let _ = tx.unbounded_send(()); });
@@ -99,7 +95,6 @@ fn on_tray(e: rf_mac::tray::TrayEvent, cx: &mut App) {
     match e {
         TrayEvent::Open => {
             // Ordering a window does not activate its app when another macOS app is in front.
-            #[cfg(target_os = "macos")]
             cx.activate(true);
             // bring an open main window forward (not whichever window comes first: that can be a pop-up), or open one (restoring
             // the last session)
@@ -143,4 +138,27 @@ pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
         OpPhase::Cancelled | OpPhase::Running => return,
     };
     rf_mac::tray::notify(head, &body);
+}
+
+
+/// Render from the last completed probe. Only one protected-file read may be pending.
+pub fn full_disk_access(cx: &mut App) -> Option<bool> {
+    use std::cell::Cell;
+    use std::time::Instant;
+    thread_local! {
+        static RESULT: Cell<Option<(Instant, bool)>> = const { Cell::new(None) };
+        static PENDING: Cell<bool> = const { Cell::new(false) };
+    }
+    let last = RESULT.get();
+    if last.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(2)) && !PENDING.replace(true) {
+        cx.spawn(async move |cx| {
+            let granted = cx.background_executor().spawn(async { rf_mac::has_full_disk_access() }).await;
+            PENDING.set(false);
+            RESULT.set(Some((Instant::now(), granted)));
+            if last.map(|(_, granted)| granted) != Some(granted) {
+                cx.update(|cx| cx.refresh_windows());
+            }
+        }).detach();
+    }
+    last.map(|(_, granted)| granted)
 }

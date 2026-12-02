@@ -77,19 +77,13 @@ struct PlayerUi {
     started: bool,
     /// The video's screen rect last sent to the host.
     rect: Option<[i32; 4]>,
-    state: Option<rf_mac::preview_host::MediaState>,
     /// The seek bar's bounds (window coordinates), for click-to-seek.
     bar: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     _poll: Option<Task<()>>,
 }
 
-/// A closing window (or tab) must not leave audio playing: the app can stay in the tray.
 impl Drop for Preview {
-    fn drop(&mut self) {
-        if self.player.as_ref().is_some_and(|p| p.started) {
-            rf_mac::sta::run(|_| rf_mac::preview_host::hide());
-        }
-    }
+    fn drop(&mut self) {}
 }
 
 enum Extra {
@@ -307,6 +301,11 @@ impl Preview {
         self.occluded = occluded;
     }
 
+    /// Whether a separate OS-hosted preview window is currently active.
+    pub fn has_host(&self) -> bool {
+        self.host.is_some()
+    }
+
     /// The window moved: re-send the host position on the next frame.
     pub fn invalidate_host(&mut self) {
         if let Some((_, r)) = &mut self.host {
@@ -325,123 +324,30 @@ impl Preview {
     }
 
     fn hide_host(&mut self) {
-        if self.host.take().is_some() {
-            rf_mac::sta::run(|_| rf_mac::preview_host::hide());
-        }
+        let _ = self.host.take();
     }
 
     /// Stops our player (and hides its video).
     fn stop_player(&mut self) {
-        if self.player.take().is_some_and(|p| p.started) {
-            rf_mac::sta::run(|_| rf_mac::preview_host::hide());
-        }
+        let _ = self.player.take();
     }
 
-    /// Audio / video with no Windows preview handler: our own player.
-    fn playable(&self, path: &Path, e: &Entry) -> bool {
-        !e.is_dir() && !e.is_cloud_placeholder() && matches!(icons::category(e), Category::Video | Category::Audio) && rf_mac::preview_host::is_playable(path)
-    }
-
-    fn owner(window: &Window) -> Option<isize> {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
-            _ => None,
-        }
-    }
-
-    fn screen_rect(bounds: Bounds<Pixels>, window: &Window) -> [i32; 4] {
-        let scale = window.scale_factor();
-        let origin = window.bounds().origin;
-        [
-            ((f32::from(origin.x) + f32::from(bounds.origin.x)) * scale).round() as i32,
-            ((f32::from(origin.y) + f32::from(bounds.origin.y)) * scale).round() as i32,
-            ((f32::from(origin.x) + f32::from(bounds.origin.x + bounds.size.width)) * scale).round() as i32,
-            ((f32::from(origin.y) + f32::from(bounds.origin.y + bounds.size.height)) * scale).round() as i32,
-        ]
+    /// Audio / video preview host is Windows-only; on macOS DirectLook handles media playback.
+    fn playable(&self, _path: &Path, _e: &Entry) -> bool {
+        false
     }
 
     /// Play / pause pressed.
-    fn player_toggle(&mut self, video: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, _)) = self.target.clone() else { return };
-        let Some(owner) = Self::owner(window) else { return };
-        let pl = self.player.get_or_insert_with(|| PlayerUi { path: path.clone(), started: false, rect: None, state: None, bar: Default::default(), _poll: None });
-        let playing = pl.state.is_some_and(|s| s.playing);
-        if playing {
-            rf_mac::sta::run(|_| rf_mac::preview_host::media_pause());
-        } else if !video {
-            // audio: no window to show
-            pl.started = true;
-            rf_mac::sta::run(move |_| rf_mac::preview_host::media_play(owner, &path, None));
-        } else if pl.started {
-            let rect = pl.rect.map(|r| rf_mac::RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] });
-            rf_mac::sta::run(move |_| rf_mac::preview_host::media_play(owner, &path, rect));
-        } else {
-            // the video box takes its place on the next frame and starts playback there
-            pl.started = true;
-        }
-        if pl._poll.is_none() {
-            pl._poll = Some(cx.spawn(async move |this, cx| {
-                // stops after ~2 s without playback (idle: no wake-ups); Play starts it again
-                let mut idle = 0u32;
-                loop {
-                    cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
-                    let (tx, rx) = futures::channel::oneshot::channel();
-                    rf_mac::sta::run(move |_| {
-                        let _ = tx.send(rf_mac::preview_host::media_state());
-                    });
-                    let st = rx.await.ok().flatten();
-                    idle = if st.is_some_and(|s| s.playing) { 0 } else { idle + 1 };
-                    let alive = this.update(cx, |pv, cx| {
-                        let Some(pl) = pv.player.as_mut() else { return false };
-                        if pl.state != st {
-                            pl.state = st;
-                            cx.notify();
-                        }
-                        if idle >= 8 {
-                            pl._poll = None; // drops this task after the update
-                            return false;
-                        }
-                        true
-                    });
-                    if !matches!(alive, Ok(true)) {
-                        break;
-                    }
-                }
-            }));
-        }
-        cx.notify();
-    }
+    fn player_toggle(&mut self, _video: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
 
     /// Keeps the video window over `bounds`; the first call starts playback.
-    fn place_video(&mut self, path: PathBuf, bounds: Bounds<Pixels>, window: &Window) {
-        if self.occluded {
-            return;
-        }
-        let r = Self::screen_rect(bounds, window);
-        let Some(owner) = Self::owner(window) else { return };
-        let Some(pl) = self.player.as_mut().filter(|p| p.path == path && p.started) else { return };
-        if pl.rect == Some(r) {
-            return;
-        }
-        let first = pl.rect.is_none();
-        pl.rect = Some(r);
-        let rect = rf_mac::RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] };
-        rf_mac::sta::run(move |_| {
-            if first {
-                rf_mac::preview_host::media_play(owner, &path, Some(rect));
-            } else {
-                rf_mac::preview_host::media_reposition(rect);
-            }
-        });
-    }
+    fn place_video(&mut self, _path: PathBuf, _bounds: Bounds<Pixels>, _window: &Window) {}
 
     /// Play / pause, a seek bar and the time, under the visual.
     fn render_player_bar(&self, p: &Palette, video: bool, cx: &mut Context<Self>) -> AnyElement {
-        let st = self.player.as_ref().and_then(|pl| pl.state);
-        let playing = st.is_some_and(|s| s.playing);
-        let (pos, dur) = st.map_or((0.0, 0.0), |s| (s.position, s.duration));
-        let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let playing = false;
+        let (pos, dur) = (0.0f64, 0.0f64);
+        let frac = 0.0f32;
         let clock = |t: f64| {
             let t = t.max(0.0) as u64;
             if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) }
@@ -502,17 +408,8 @@ impl Preview {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            let Some(b) = bar_for_click.get() else { return };
-                            let w = f32::from(b.size.width).max(1.0);
-                            let f = ((f32::from(e.position.x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0) as f64;
-                            if this.player.as_ref().is_some_and(|pl| pl.started) {
-                                rf_mac::sta::run(move |_| rf_mac::preview_host::media_seek(f));
-                                if let Some(st) = this.player.as_mut().and_then(|pl| pl.state.as_mut()) {
-                                    st.position = st.duration * f;
-                                }
-                                cx.notify();
-                            }
+                        cx.listener(move |_this, _e: &MouseDownEvent, _, _cx| {
+                            let _ = &bar_for_click;
                         }),
                     ),
             )
@@ -526,83 +423,13 @@ impl Preview {
             .into_any_element()
     }
 
-    /// Whether `path` should go to a Windows preview handler (Office, PDF, video, fonts…):
-    /// everything we don't preview ourselves, when a handler is registered.
-    fn wants_handler(&mut self, path: &Path, e: &Entry, cx: &mut Context<Self>) -> bool {
-        if e.is_dir() || e.is_cloud_placeholder() || matches!(icons::category(e), Category::Image) || is_text_like(e) {
-            return false;
-        }
-        let ext = e.ext.to_string();
-        if ext.is_empty() {
-            return false;
-        }
-        // Design files show the picture saved inside them (their thumbnail): CorelDRAW's preview
-        // handler draws only the page, an empty sheet when the design sits beside it. Adobe's
-        // handler for Illustrator / EPS draws the artwork itself, so it stays when installed.
-        if rf_mac::design::is_design_ext(&ext) && !matches!(ext.as_str(), "ai" | "eps" | "epsf") {
-            return false;
-        }
-        match self.handlers.get(&ext) {
-            Some(v) => *v,
-            None => {
-                self.handlers.insert(ext.clone(), false);
-                let p = path.to_path_buf();
-                let task = cx.background_spawn(async move { rf_mac::preview_host::handler_for(&p).is_some() });
-                cx.spawn(async move |this, cx| {
-                    let ok = task.await;
-                    let _ = this.update(cx, |pv, cx| {
-                        pv.handlers.insert(ext, ok);
-                        if ok {
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-                false
-            }
-        }
+    /// Windows preview handlers are not used on macOS.
+    fn wants_handler(&mut self, _path: &Path, _e: &Entry, _cx: &mut Context<Self>) -> bool {
+        false
     }
 
     /// Shows / moves the hosted preview over `bounds` (window coordinates).
-    fn place_host(&mut self, path: PathBuf, bounds: Bounds<Pixels>, window: &Window) {
-        if self.occluded {
-            return;
-        }
-        let scale = window.scale_factor();
-        let origin = window.bounds().origin;
-        let r = [
-            ((f32::from(origin.x) + f32::from(bounds.origin.x)) * scale).round() as i32,
-            ((f32::from(origin.y) + f32::from(bounds.origin.y)) * scale).round() as i32,
-            ((f32::from(origin.x) + f32::from(bounds.origin.x + bounds.size.width)) * scale).round() as i32,
-            ((f32::from(origin.y) + f32::from(bounds.origin.y + bounds.size.height)) * scale).round() as i32,
-        ];
-        if self.host.as_ref().is_some_and(|(p, rr)| *p == path && *rr == r) {
-            return;
-        }
-        let same_file = self.host.as_ref().is_some_and(|(p, _)| *p == path);
-        self.host = Some((path.clone(), r));
-        let owner = {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-                _ => return,
-            }
-        };
-        let dark = Palette::for_window(window).dark;
-        let rect = rf_mac::RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] };
-        rf_mac::sta::run(move |_| {
-            if same_file {
-                rf_mac::preview_host::reposition(rect);
-            } else {
-                let colors = if dark {
-                    rf_mac::preview_host::Colors { background: 0x2B2B2B, text: 0xF0F0F0 }
-                } else {
-                    rf_mac::preview_host::Colors { background: 0xF9F9F9, text: 0x1B1B1B }
-                };
-                rf_mac::preview_host::show(owner, &path, rect, &colors);
-            }
-        });
-    }
+    fn place_host(&mut self, _path: PathBuf, _bounds: Bounds<Pixels>, _window: &Window) {}
 
     /// The lines of the property block, in order (label, value): the same for the pane at the right and at the bottom.
     fn property_rows(&self, path: &Path, e: &Entry, cx: &App) -> Vec<(&'static str, String)> {
@@ -706,7 +533,7 @@ impl Preview {
                     let all = crate::archive_view::list_inside(&p, Path::new("")).ok()?;
                     let total = all.len();
                     let mut v: Vec<(String, bool, u64)> = all.into_iter().map(|e| (e.name.to_string(), e.is_dir(), e.size)).collect();
-                    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+                    v.sort_by_cached_key(|(name, is_dir, _)| (!*is_dir, name.to_lowercase()));
                     v.truncate(200);
                     Some(Extra::Archive(v, total))
                 }))

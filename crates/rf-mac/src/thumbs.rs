@@ -69,19 +69,35 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
 
 /// Rasterizes an SVG string at `size`x`size` pixels into straight-alpha BGRA.
 pub fn render_svg_to_bgra(svg: &str, size: u32) -> Option<Bgra> {
-    let size = size.max(1);
+    render_svg_rect_to_bgra(svg, size, size)
+}
+
+/// Rasterizes an SVG string at `width`x`height` pixels into straight-alpha BGRA.
+pub fn render_svg_rect_to_bgra(svg: &str, width: u32, height: u32) -> Option<Bgra> {
+    let width = width.max(1);
+    let height = height.max(1);
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
     let svg_size = tree.size();
-    let sx = size as f32 / svg_size.width().max(1.0);
-    let sy = size as f32 / svg_size.height().max(1.0);
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    let sx = width as f32 / svg_size.width().max(1.0);
+    let sy = height as f32 / svg_size.height().max(1.0);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(sx, sy), &mut pixmap.as_mut());
     let mut data = pixmap.take();
     for px in data.chunks_exact_mut(4) {
         px.swap(0, 2); // RGBA -> BGRA
     }
     straighten_bgra(&mut data);
-    Some(Bgra { width: size, height: size, data })
+    Some(Bgra { width, height, data })
+}
+
+/// Renders the iFinder brand wordmark SVG (`1295x280`) for the About page.
+pub fn brand_wordmark(dark: bool) -> Option<Bgra> {
+    let svg = if dark {
+        include_str!("../assets/brand/iFinder-dark.svg")
+    } else {
+        include_str!("../assets/brand/iFinder-light.svg")
+    };
+    render_svg_rect_to_bgra(svg, 518, 112)
 }
 
 /// Renders the bundled Applications folder artwork for the sidebar.
@@ -120,10 +136,16 @@ fn get_image_while(path: &Path, size: u32, kind: Kind, cancel: &dyn Fn() -> bool
             return Ok(bgra);
         }
     }
-    // Folders (and macOS bundle directories) keep their system icons.
+    // Folders (and macOS bundle directories) keep their system icons,
+    // except folders whose exact name is "此电脑" which use the Windows 11 icon.
     if path.is_dir() {
         if cancel() {
             anyhow::bail!("cancelled");
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some("此电脑")
+            && let Some(bgra) = crate::file_icons::win11_quick_icon("computer")
+        {
+            return Ok(bgra);
         }
         return icon_for(path, size);
     }
@@ -348,6 +370,28 @@ fn quick_look(path: &Path, size: u32, cancel: &dyn Fn() -> bool) -> anyhow::Resu
     }
 }
 
+fn clear_outer_border(bgra: &mut Bgra, border: u32) {
+    let w = bgra.width as usize;
+    let h = bgra.height as usize;
+    let b = border as usize;
+    if w == 0 || h == 0 || b == 0 {
+        return;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            if y < b || y + b >= h || x < b || x + b >= w {
+                let idx = (y * w + x) * 4;
+                if idx + 3 < bgra.data.len() {
+                    bgra.data[idx] = 0;
+                    bgra.data[idx + 1] = 0;
+                    bgra.data[idx + 2] = 0;
+                    bgra.data[idx + 3] = 0;
+                }
+            }
+        }
+    }
+}
+
 /// The icon the Finder draws for `path`, through `NSWorkspace`. This runs on the calling worker:
 /// `NSWorkspace` is documented as safe from any thread, and the `NSImage` it returns is created
 /// and consumed on this one (no main-queue round trip, no TIFF encoding on the UI thread).
@@ -356,6 +400,7 @@ fn icon_for(path: &Path, size: u32) -> anyhow::Result<Bgra> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSString, NSPoint, NSRect, NSSize};
 
+    let pad = if size >= 96 { 2 } else { 1 };
     // (an autorelease pool for this worker thread: the AppKit objects here have no main run loop)
     objc2::rc::autoreleasepool(|_| {
         let ws = NSWorkspace::sharedWorkspace();
@@ -365,8 +410,9 @@ fn icon_for(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         img.setSize(NSSize::new(s, s));
         let mut rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(s, s));
         if let Some(cg) = unsafe { img.CGImageForProposedRect_context_hints(&mut rect, None, None) }
-            && let Some(b) = cg_image_to_bgra(Retained::as_ptr(&cg) as *mut c_void, size)
+            && let Some(mut b) = cg_image_to_bgra(Retained::as_ptr(&cg) as *mut c_void, size)
         {
+            clear_outer_border(&mut b, pad);
             return Ok(b);
         }
         // Last resort: the image's TIFF, decoded here (still off the UI thread). TIFF carries every
@@ -374,7 +420,9 @@ fn icon_for(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         let data = img.TIFFRepresentation().ok_or_else(|| anyhow::anyhow!("ikon alınamadı"))?;
         let img = image::load_from_memory(&data.to_vec())?;
         let thumb = img.thumbnail(size.max(1), size.max(1)).to_rgba8();
-        Ok(rgba_to_bgra(&thumb))
+        let mut b = rgba_to_bgra(&thumb);
+        clear_outer_border(&mut b, pad);
+        Ok(b)
     })
 }
 // ------------------------------------------------------------------ the worker pool
@@ -712,7 +760,7 @@ mod tests {
         let pool = ThumbPool::new(1, move |r| {
             let _ = tx.send(r);
         });
-        let t1 = pool.request(Request::new(7, path.clone(), 64, Kind::Icon));
+        let t1 = pool.request(Request::new(7, path.clone(), 64, Kind::Thumbnail));
         let t2 = pool.request(Request::new(7, path.clone(), 64, Kind::Icon));
         assert_eq!(t1, t2, "both asks belong to the same generation");
         std::thread::sleep(Duration::from_millis(50));

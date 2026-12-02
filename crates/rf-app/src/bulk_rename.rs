@@ -279,14 +279,30 @@ fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Sta
         .child(
             div()
                 .size(px(16.))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(4.))
                 .border_1()
                 .border_color(if on { p.accent } else { p.text_tertiary })
-                .when(on, |d| d.bg(p.accent))
-                .when(on, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))),
+                .when(on, |d| {
+                    d.child(
+                        div()
+                            .size_full()
+                            .rounded(px(3.))
+                            .bg(p.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))
+                            .with_animation(
+                                SharedString::from(format!("br-chk-in-{id}")),
+                                Animation::new(std::time::Duration::from_millis(140)).with_easing(ease_out_quint()),
+                                |el, t| el.opacity(t),
+                            ),
+                    )
+                }),
         )
         .child(label)
 }

@@ -157,7 +157,6 @@ fn prepare_install(cx: &mut App) {
                     &crate::look::ipc::app_name(),
                     &crate::look::ipc::Msg::Quit.encode(),
                 );
-                rf_mac::indexer::stop();
             })
             .await;
         cx.update(|_| {

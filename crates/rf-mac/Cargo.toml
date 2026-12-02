@@ -9,7 +9,7 @@ publish.workspace = true
 name = "ifinder-finder-agent"
 path = "src/bin/finder_agent.rs"
 
-# The macOS platform layer; rf-win re-exports it on macOS, so `rf-app` keeps saying rf_win::.
+# The macOS platform layer.
 [dependencies]
 rf-core.workspace = true
 anyhow.workspace = true

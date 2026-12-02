@@ -708,15 +708,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "block-padding"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
-dependencies = [
- "hybrid-array",
-]
-
-[[package]]
 name = "block2"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -848,15 +839,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
 dependencies = [
  "cipher 0.4.4",
-]
-
-[[package]]
-name = "cbc"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
-dependencies = [
- "cipher 0.5.2",
 ]
 
 [[package]]
@@ -1831,16 +1813,6 @@ dependencies = [
  "libc",
  "thiserror 1.0.69",
  "winapi",
-]
-
-[[package]]
-name = "filetime"
-version = "0.2.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
-dependencies = [
- "cfg-if",
- "libc",
 ]
 
 [[package]]
@@ -3821,7 +3793,7 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
- "block-padding 0.3.3",
+ "block-padding",
  "generic-array",
 ]
 
@@ -3831,7 +3803,6 @@ version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b5cf4372d022092674a83b8febf5865f7a573cc0c5baec5e49c879b6a20978f"
 dependencies = [
- "block-padding 0.4.2",
  "hybrid-array",
 ]
 
@@ -4284,12 +4255,6 @@ dependencies = [
  "lyon_path",
  "num-traits",
 ]
-
-[[package]]
-name = "lzma-rust2"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1c46f3fcd2e888afdb01a07efc071cb21300e07c68d32c3e8b01b5c8cb1fcaa"
 
 [[package]]
 name = "lzma-rust2"
@@ -5192,7 +5157,7 @@ dependencies = [
  "async-io",
  "async-lock",
  "blocking",
- "cbc 0.1.2",
+ "cbc",
  "cipher 0.4.4",
  "digest 0.10.7",
  "endi",
@@ -5893,7 +5858,7 @@ dependencies = [
  "deflate64",
  "flate2",
  "hmac 0.12.1",
- "lzma-rust2 0.25.0",
+ "lzma-rust2",
  "ppmd-rust",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -6163,9 +6128,9 @@ dependencies = [
  "raw-window-handle",
  "rf-archive",
  "rf-core",
+ "rf-everything",
  "rf-mac",
  "rf-player",
- "rustdecoder",
  "serde",
  "serde_json",
  "smallvec",
@@ -6181,7 +6146,6 @@ name = "rf-archive"
 version = "101.0.0"
 dependencies = [
  "anyhow",
- "bzip2",
  "crc32fast",
  "flate2",
  "hadris-fs",
@@ -6190,10 +6154,7 @@ dependencies = [
  "hadris-storage",
  "hadris-udf",
  "libc",
- "lzma-rust2 0.25.0",
  "rarchive",
- "sevenz-rust2",
- "tar",
  "zip",
  "zstd",
 ]
@@ -6214,6 +6175,14 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rf-everything"
+version = "101.0.0"
+dependencies = [
+ "dirs 6.0.0",
+ "parking_lot",
 ]
 
 [[package]]
@@ -6425,17 +6394,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
-]
-
-[[package]]
-name = "rustdecoder"
-version = "101.0.0"
-dependencies = [
- "crc32fast",
- "flate2",
- "log",
- "rayon",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6783,22 +6741,6 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
-]
-
-[[package]]
-name = "sevenz-rust2"
-version = "0.24.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30146010a60b5773ef63f7b0033576c7a0487ecc87a30d97b787ca8e27c85140"
-dependencies = [
- "aes 0.9.4",
- "cbc 0.2.1",
- "crc32fast",
- "getrandom 0.4.3",
- "js-sys",
- "lzma-rust2 0.23.0",
- "sha2 0.11.1",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -7434,16 +7376,6 @@ dependencies = [
  "core-foundation-sys",
  "libc",
  "objc",
-]
-
-[[package]]
-name = "tar"
-version = "0.4.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
-dependencies = [
- "filetime",
- "libc",
 ]
 
 [[package]]

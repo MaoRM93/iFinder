@@ -54,15 +54,8 @@ fn open_settings() {
 }
 
 /// macOS has only Brysk's menu-bar item; DirectLook stays a background helper.
-#[cfg(target_os = "macos")]
 fn tray_wanted(_: &App) -> bool {
     false
-}
-
-/// Windows retains DirectLook's optional standalone tray icon.
-#[cfg(not(target_os = "macos"))]
-fn tray_wanted(cx: &App) -> bool {
-    cx.global::<LookSettings>().look_tray_icon && !cx.global::<crate::settings::Settings>().run_in_background
 }
 
 fn sync_tray(cx: &App) {
@@ -140,7 +133,6 @@ pub fn main() {
     // macOS: a preview helper, not a program of its own — Accessory policy keeps it out of the
     // Dock and the app switcher (GPUI otherwise starts every app as Regular). Its preview
     // window still shows and takes focus.
-    #[cfg(target_os = "macos")]
     let app = app.with_windowing(gpui_kit::WindowingRequest::Headless);
     app.run(move |cx| {
         gpui_kit::init(cx);

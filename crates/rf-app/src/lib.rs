@@ -1,11 +1,9 @@
 //! Brysk ve DirectLook'un ortak kodu; iki program da bu kütüphaneyi kullanır.
 
 mod actions;
-mod aliases;
 mod background;
 mod maceverything;
 mod fast_start;
-mod donate;
 mod archive_view;
 mod bulk_rename;
 mod command_palette;
@@ -35,14 +33,10 @@ mod logfile;
 mod layouts;
 pub mod look;
 mod image_cache;
-#[cfg(target_os = "macos")]
 mod menu_mac;
 #[path = "installer_mac.rs"]
 mod installer;
-mod open_rules_page;
 mod ops;
-#[path = "organizer_mac.rs"]
-mod organizer;
 #[path = "picker_mac.rs"]
 mod picker;
 mod nav_touch;
@@ -50,7 +44,6 @@ mod ui_stall;
 mod places;
 mod settings;
 mod settings_merge;
-mod shellless;
 mod select_box;
 mod settings_view;
 mod share;
@@ -62,13 +55,9 @@ mod tags;
 mod undo;
 mod preview;
 mod preview_trace;
-#[path = "properties_view_mac.rs"]
-mod properties_view;
-mod quick_search;
 mod run_names;
-mod search_pipe;
 mod hotkey_field;
-mod recycle_settings_view;
+mod quick_search;
 mod recycle_text;
 mod recycle_view;
 mod rtl;
@@ -130,6 +119,33 @@ pub fn open_main_window(
     open_main_window_made(start, ipc, bounds, cx);
 }
 
+fn saved_window_bounds(cx: &mut App) -> WindowBounds {
+    let saved = cx.try_global::<settings::Settings>().and_then(|s| s.window);
+    if let Some([_x, _y, w, h, max]) = saved
+        && w.is_finite()
+        && h.is_finite()
+    {
+        let (max_w, max_h) = cx
+            .primary_display()
+            .or_else(|| cx.displays().into_iter().next())
+            .map(|d| {
+                let s = d.bounds().size;
+                (f32::from(s.width).max(720.), f32::from(s.height).max(420.))
+            })
+            .unwrap_or((3840., 2160.));
+        let w = w.clamp(720., max_w);
+        let h = h.clamp(420., max_h);
+        let centered = WindowBounds::centered(size(px(w), px(h)), cx);
+        if max >= 0.5
+            && let WindowBounds::Windowed(b) = centered
+        {
+            return WindowBounds::Maximized(b);
+        }
+        return centered;
+    }
+    WindowBounds::centered(size(px(1280.), px(800.)), cx)
+}
+
 /// [`open_main_window`], saying whether the window was made (a second launch waits for that answer: see `rf_mac::handover`).
 pub fn open_main_window_made(
     start: Option<Location>,
@@ -138,7 +154,7 @@ pub fn open_main_window_made(
     cx: &mut App,
 ) -> bool {
     let options = WindowOptions {
-        window_bounds: Some(bounds.unwrap_or_else(|| WindowBounds::centered(size(px(1280.), px(800.)), cx))),
+        window_bounds: Some(bounds.unwrap_or_else(|| saved_window_bounds(cx))),
         window_min_size: Some(size(px(720.), px(420.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
         titlebar: Some(titlebar_options()),
@@ -163,14 +179,12 @@ pub fn open_main_window_made(
 /// The first launch on macOS: explains Full Disk Access (recommended so Brysk can browse all
 /// folders, Trash, and protected locations without repeated prompts) and optional Finder Dock
 /// integration.
-#[cfg(target_os = "macos")]
-fn mac_onboarding(cx: &mut App) {
+fn mac_onboarding(needs_fda: bool, cx: &mut App) {
     use crate::i18n::tx;
     use crate::prompt::{Button, Kind};
     use std::cell::Cell;
     use std::rc::Rc;
     let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
-    let needs_fda = !rf_mac::has_full_disk_access();
     let message = if needs_fda {
         tx(
             "Tam Disk Erişimi önerilir",
@@ -212,8 +226,7 @@ fn mac_onboarding(cx: &mut App) {
 /// Quits now, or once running copy/move/delete operations finish (closing the window must not
 /// cut a copy in half). A window opened meanwhile (second launch) cancels the quit.
 pub(crate) fn quit_when_idle(cx: &mut App) {
-    // (an app or file the quick search is still starting counts as running work)
-    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching();
+    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running());
     if running(cx) == 0 {
         save_and_quit(cx);
         return;
@@ -238,8 +251,7 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
     .detach();
 }
 
-/// The session/placement save on window close runs on a helper thread; write once more here,
-/// synchronously, so quitting cannot cut it off (a small file, only at exit).
+/// Finish persistence on a worker while the event loop can still service native callbacks.
 fn save_and_quit(cx: &mut App) {
     // The quit and a second launch's request meet here (GitHub issue 15): a request that was taken and is not acted on yet stops the
     // quit (it opens a window, and that keeps the process); once the quit goes ahead, requests are refused with `leaving` and the
@@ -250,19 +262,19 @@ fn save_and_quit(cx: &mut App) {
         return;
     }
     rf_mac::handover::trace("quit: leaving, requests are refused from now on");
-    cx.global::<settings::Settings>().clone().save();
-    // the search index keeps its place in the change journal (or its changes): the next start
-    // then catches up instead of walking the drives; bounded, quitting must not hang on it
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        rf_mac::indexer::stop();
-        let _ = tx.send(());
+    static FINALIZING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if FINALIZING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let settings = cx.global::<settings::Settings>().clone();
+    let finish = cx.background_spawn(async move {
+        settings.save();
+        maceverything::shutdown();
     });
-    // (kept on the UI thread and before the process ends on purpose: the index must be at rest when the next process opens it, and
-    // a launch meanwhile is told `leaving` and waits for the mutex; the trace gives the real time of this wait)
-    let stopped = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
-    rf_mac::handover::trace(&format!("quit: index stopped {}, ending", if stopped { "in time" } else { "late (2 s limit)" }));
-    cx.quit();
+    cx.spawn(async move |cx| {
+        finish.await;
+        cx.update(|cx| cx.quit());
+    }).detach();
 }
 
 /// The variable a restarted Brysk is started with: the process id of the one that is ending (see [`restart`]).
@@ -277,8 +289,6 @@ pub(crate) fn restart(cx: &mut App) {
     let pid = std::process::id().to_string();
     std::thread::spawn(move || {
         rf_mac::single_instance::send_to(&look::ipc::app_name(), &look::ipc::Msg::Quit.encode());
-        #[cfg(windows)]
-        dock::control::stop_for_update();
         // (no folder: the new process opens the last session; its working directory is never the installation folder)
         let dir = std::env::temp_dir();
         if let Err(e) = std::process::Command::new(&me).env(AFTER_EXIT_ENV, &pid).current_dir(dir).spawn() {
@@ -303,18 +313,6 @@ fn wait_for_the_old_one() {
     let Some(pid) = std::env::var(AFTER_EXIT_ENV).ok().and_then(|p| p.trim().parse::<u32>().ok()) else { return };
     // (not inherited by what this process starts)
     unsafe { std::env::remove_var(AFTER_EXIT_ENV) };
-    #[cfg(windows)]
-    {
-        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-        // SAFETY: a handle to wait on, closed right after
-        unsafe {
-            if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-                let _ = WaitForSingleObject(h, 10_000);
-                let _ = windows::Win32::Foundation::CloseHandle(h);
-            }
-        }
-    }
-    #[cfg(not(windows))]
     let _ = pid;
 }
 
@@ -351,7 +349,6 @@ pub(crate) fn start_mark(step: &str) {
 /// Finder starts an app with a bare `/usr/bin:/bin:/usr/sbin:/sbin`; Homebrew's `git`, `gh`
 /// and the tools "Open Terminal" expects live elsewhere. Put the usual macOS locations in
 /// front once, so this process and every child it starts can find them.
-#[cfg(target_os = "macos")]
 fn extend_macos_path() {
     let mut dirs: Vec<std::path::PathBuf> = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         .into_iter()
@@ -380,17 +377,11 @@ fn extend_macos_path() {
 
 pub fn main() {
     start_mark("main");
-    #[cfg(target_os = "macos")]
     extend_macos_path();
     wait_for_the_old_one();
     // Not in the installation folder: the updater renames it, and Windows refuses while it is a working directory of this process
     // or of anything this process starts (`rf_mac::ownfolder`). Before everything else, so that every child inherits the way out.
     rf_mac::ownfolder::leave();
-    // `--shell-probe`: what the shell host finds, windowless and read-only, before anything else is done (see shell::probe)
-    #[cfg(windows)]
-    if std::env::args().nth(1).as_deref() == Some(shell::probe::ARG) {
-        std::process::exit(shell::probe::run());
-    }
     // Velopack (installer / updater): first, it may run an install hook and exit
     installer::startup();
     // the id Velopack gives the Start menu / taskbar shortcuts: a pin survives updates
@@ -428,12 +419,6 @@ pub fn main() {
         .format_timestamp_millis()
         .init();
     start_mark("logging");
-    // a copy of this exe showing the update window while the installed one is replaced
-    #[cfg(windows)]
-    if std::env::args().nth(1).as_deref() == Some(update_splash::ARG) {
-        update_splash::run();
-        return;
-    }
 
     // As default file manager we also receive shell namespaces (Control Panel = "::{…}") and
     // non-folders: hand those back to Explorer so nothing becomes unreachable.
@@ -446,46 +431,17 @@ pub fn main() {
     let open_look_settings = settings_arg.is_some();
     // `--pick <pipe>`: an app's Open/Save dialog (rustyfiles_dialog.dll) asks for a file
     let pick = (std::env::args().nth(1).as_deref() == Some("--pick")).then(|| std::env::args().nth(2)).flatten();
-    // `--bar-preview`: our taskbar, as an ordinary window (see taskbar_preview)
-    // `--desktop-preview`: our desktop, as an ordinary window (see shell::desktop); treated like the bar preview everywhere below
-    #[cfg(windows)]
-    let desktop_preview = std::env::args().nth(1).as_deref() == Some(shell::desktop::args::ARG);
-    #[cfg(not(windows))]
     let desktop_preview = false;
-    // `--switcher-preview`: our window switcher, shown once (see shell::switcher); also treated like the bar preview below
-    #[cfg(windows)]
-    let switcher_preview = std::env::args().nth(1).as_deref() == Some(shell::switcher::ARG);
-    #[cfg(not(windows))]
     let switcher_preview = false;
     let bar_preview = desktop_preview || switcher_preview || std::env::args().nth(1).as_deref() == Some("--bar-preview");
-    // `--quick-search`: the quick search window, as its hotkey opens it (a shortcut of the
-    // user's own can run this)
-    let quick_search = std::env::args().nth(1).as_deref() == Some(quick_search::LAUNCH_ARG);
-    // `--dock`: the dock (see dock/), a process of its own that lives beside the main Brysk. `--shell` is the same process under
-    // its new name, the shell host (see shell/): the one with the desktop cover, the shell mode and the probe.
-    #[cfg(windows)]
-    let dock = shell::is_host_arg(std::env::args().nth(1).as_deref());
-    #[cfg(not(windows))]
     let dock = false;
-    // `--snip`: our own screen snip and nothing else (see snip/): no window of the app, no forwarding to a running copy
-    #[cfg(windows)]
-    let snip_only = snip::is_arg(std::env::args().nth(1).as_deref());
-    #[cfg(not(windows))]
     let snip_only = false;
-    // `--no-window`: the main app with no window, started by the dock so that its search has the file index (see search_pipe)
-    let no_window = std::env::args().nth(1).as_deref() == Some(search_pipe::START_ARG);
-    if bar_preview || dock {
-        quick_search::disable_hotkey();
-    }
     if dock {
         // before the settings are loaded: the dock owns no tray icon, no name index and no hotkey
         background::DOCK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
-        // which mode it runs in: found by looking at the shell window (read-only); only logged for now
-        #[cfg(windows)]
-        shell::note_host_start(&std::env::args().skip(1).collect::<Vec<_>>());
     }
     let arg = std::env::args().nth(1).map(|a| a.trim().trim_matches('"').to_string()).filter(|a| !a.is_empty());
-    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !dock && !no_window && !snip_only);
+    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !dock && !snip_only);
     // jump list task "New window"
     let new_window = arg.as_deref() == Some(rf_mac::jumplist::NEW_WINDOW_ARG);
     let arg = arg.filter(|_| !new_window);
@@ -536,38 +492,12 @@ pub fn main() {
             if is_dir == Some(false) && !archive {
                 // macOS has no Explorer to hand a file back to: open its folder with the file
                 // selected, which is what the Finder does for "Reveal in Finder".
-                #[cfg(target_os = "macos")]
+                let p = PathBuf::from(&arg);
+                if p.is_file()
+                    && let (Some(dir), Some(name)) = (p.parent(), p.file_name())
                 {
-                    let p = PathBuf::from(&arg);
-                    if p.is_file()
-                        && let (Some(dir), Some(name)) = (p.parent(), p.file_name())
-                    {
-                        start = Some(Location::Path(dir.to_path_buf()));
-                        *workspace::START_SELECT.lock().unwrap() = Some(name.to_string_lossy().into_owned());
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    // Explorer opens folders through the verb we took over: what we just handed it may
-                    // come straight back. Never ping-pong; a path is then shown here (with its error).
-                    rf_mac::handover::trace("main: not a folder for us (or a namespace we do not list): to Explorer unless it just came from there");
-                    if !rf_mac::default_fm::forwarded_recently(&arg) {
-                        rf_mac::default_fm::note_forward(&arg);
-                        rf_mac::handover::trace("main: handed to Explorer, this process ends");
-                        let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
-                        return;
-                    }
-                    if shell_namespace {
-                        return;
-                    }
-                    // a file that came back (an archive type Windows browses but we don't, e.g. .cpio):
-                    // its folder, with the file selected
-                    let p = PathBuf::from(&arg);
-                    if let (Some(dir), Some(name)) = (p.parent().filter(|_| p.is_file()), p.file_name()) {
-                        start = Some(Location::Path(dir.to_path_buf()));
-                        *workspace::START_SELECT.lock().unwrap() = Some(name.to_string_lossy().into_owned());
-                        select = Some(arg.clone());
-                    }
+                    start = Some(Location::Path(dir.to_path_buf()));
+                    *workspace::START_SELECT.lock().unwrap() = Some(name.to_string_lossy().into_owned());
                 }
             }
             if start.is_none() {
@@ -625,9 +555,6 @@ pub fn main() {
             let (tx, rx) = std::sync::mpsc::channel();
             let dir = dir.clone();
             std::thread::spawn(move || {
-                #[cfg(windows)]
-                let _ = tx.send(rf_mac::shell_window::wait_for_select(&dir, SHELL_SELECT_WAIT));
-                #[cfg(not(windows))]
                 let _ = (&dir, &tx);
             });
             Some(rx)
@@ -643,8 +570,6 @@ pub fn main() {
         _ if open_look_settings => look::ipc::ToApp::OpenSettings.encode(),
         _ if pick.is_some() => format!("{}{}", picker::PICK_PREFIX, pick.as_deref().unwrap_or_default()),
         _ if new_window => rf_mac::jumplist::NEW_WINDOW_ARG.to_string(),
-        _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
-        _ if no_window => search_pipe::START_MSG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
         Some(Location::Path(p)) => p.to_string_lossy().into_owned(),
         Some(Location::RecycleBin) => "shell:RecycleBinFolder".to_string(),
@@ -658,24 +583,6 @@ pub fn main() {
     };
     // RUSTYFILES_MULTI_INSTANCE=1 skips forwarding (automated tests run several copies).
     let multi = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || bar_preview || dock || snip_only;
-    // the dock is a single instance of its own group: a second `--dock` greets the first and ends; the guard lives to the end
-    #[cfg(windows)]
-    let dock_instance = if dock {
-        #[cfg(windows)]
-        match dock::acquire() {
-            Some(held) => Some(held),
-            None => {
-                // (this used to end the process without a word)
-                shell::exits::log_exit(shell::exits::Exit::AnotherHost, "");
-                return;
-            }
-        }
-        #[cfg(not(windows))]
-        None
-    } else {
-        None
-    };
-    #[cfg(not(windows))]
     let dock_instance: Option<((), ())> = None;
     let (_dock_guard, mut dock_messages) = match dock_instance {
         Some((guard, rx)) => (Some(guard), Some(rx)),
@@ -697,7 +604,7 @@ pub fn main() {
             rf_mac::single_instance::Role::Primary(guard) => Some(guard),
         }
     };
-    let primary_instance = _instance.is_some() && pick.is_none() && !quick_search && !bar_preview && !dock;
+    let _primary_instance = _instance.is_some() && pick.is_none() && !bar_preview && !dock;
     let (ipc_tx, ipc_rx) = futures::channel::mpsc::unbounded::<String>();
     // second launches: each comes with the acknowledgement it waits for (the other senders of ipc_tx need none)
     let (launch_tx, launch_rx) = futures::channel::mpsc::unbounded::<(String, rf_mac::handover::Ack)>();
@@ -710,23 +617,22 @@ pub fn main() {
         });
     }
     if !multi {
-        // the dock's file search has a pipe of its own (an older main app never sees its requests as launch arguments)
-        search_pipe::serve(ipc_tx.clone());
         rf_mac::handover::serve(move |m, ack| {
             let _ = launch_tx.unbounded_send((m, ack));
         });
     }
 
     // (the first window on the CPU renderer or on the card: what this machine was like the last time, see `fast_start`)
-    fast_start::before_app(!dock && !bar_preview && pick.is_none() && !quick_search && !snip_only && !no_window && !open_look_settings);
+    fast_start::before_app(!dock && !bar_preview && pick.is_none() && !snip_only && !open_look_settings);
     start_mark("before the app");
     let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     // macOS: closing the window with "run in the background" on leaves the app alive;
     // clicking the Dock icon (or opening it again) has to bring a window back. GPUI's
     // application delegate reports exactly that reopen request (and only when no window is
     // visible), so it is registered on the application, before the event loop starts.
-    #[cfg(target_os = "macos")]
     application.on_reopen(|cx| {
+        // The initial launch will open its window once the preferences are available.
+        if cx.try_global::<settings::Settings>().is_none() { return; }
         if let Some(w) = workspace::main_windows(cx).into_iter().next() {
             let _ = w.update(cx, |_, window, _| window.activate_window());
         } else {
@@ -734,25 +640,27 @@ pub fn main() {
             open_main_window(None, None, None, cx);
         }
     });
-    #[cfg(target_os = "macos")]
     {
         let tx = ipc_tx.clone();
         application.on_open_urls(move |urls| {
             let tx = tx.clone();
             std::thread::spawn(move || {
                 for url in urls {
-                    if let Some(path) = rf_mac::shell::external_folder_target(&url) {
-                        let _ = tx.unbounded_send(path.to_string_lossy().into_owned());
+                    if let Some((path, is_dir)) = rf_mac::shell::external_path_target(&url) {
+                        let msg = if is_dir {
+                            path.to_string_lossy().into_owned()
+                        } else {
+                            format!("{}{}", workspace::SELECT_PREFIX, path.to_string_lossy())
+                        };
+                        let _ = tx.unbounded_send(msg);
                     }
                 }
             });
         });
     }
-    application.run(move |cx| {
-        start_mark("app running");
-        gpui_kit::init(cx);
-        ui_stall::start(cx);
-        cx.set_global(settings::Settings::load());
+    let initialize = move |settings: settings::Settings, cx: &mut App| {
+        settings.apply_side_effects();
+        cx.set_global(settings);
         start_mark("settings loaded");
         rf_core::sort::set_turkish_collation(rf_mac::encoding::user_locale_is_turkish());
         // eski kod sayfalı metinlerin tahmini: Türkçe olmayan sistemde Türkçe ipucu verilmez
@@ -771,16 +679,12 @@ pub fn main() {
         cx.set_global(status_center::OpsGlobal(ops));
         actions::bind(cx);
         actions::bind_user(cx);
-        #[cfg(target_os = "macos")]
         menu_mac::install(cx);
         keymap_editor::init(cx);
         if let Some(page) = &settings_arg {
             settings_view::open_page(
                 match page.as_str() {
-                    "speed" => settings_view::Page::Speed,
                     "general" => settings_view::Page::General,
-                    "dock" => settings_view::Page::Dock,
-                    "filetypes" => settings_view::Page::FileTypes,
                     _ => settings_view::Page::Look,
                 },
                 cx,
@@ -794,56 +698,29 @@ pub fn main() {
         if let Some(d) = settings::local_data_dir() {
             rf_mac::foldersize::shared_cache().persist(d.join("foldersizes.bin"));
         }
-        #[cfg(windows)]
-        let bounds = restored_bounds(cx);
         // The macOS window opens centred on the screen, like a freshly launched app, not at
         // the place the last session left it.
-        #[cfg(not(windows))]
         let bounds = None;
         match pick.clone() {
             // started only to answer a dialog: no main window
             Some(pipe) => picker::begin(pipe, cx),
-            #[cfg(windows)]
-            None if desktop_preview => {
-                let args: Vec<String> = std::env::args().skip(1).collect();
-                shell::desktop::open_preview(shell::desktop::args::parse(&args, std::env::var(shell::desktop::args::ENV_DIR).ok().as_deref()), cx)
-            }
-            // (when no window could be made the process would stay with nothing on the screen and no tray icon: it ends here)
-            #[cfg(windows)]
-            None if switcher_preview => {
-                if !shell::switcher::open_preview(cx) {
-                    cx.quit();
-                }
-            }
-            #[cfg(windows)]
-            None if bar_preview => taskbar_preview::open(cx),
-            // the dock: three islands, no main window
-            #[cfg(windows)]
-            None if dock => dock::run(dock_messages.take(), cx),
-            // the screen snip alone: it ends by itself when it is over
-            #[cfg(windows)]
-            None if snip_only => snip::run_standalone(cx),
-            // started for the quick search only: no main window (it quits when that closes,
-            // unless running in the background)
-            None if quick_search => quick_search::toggle(cx),
-            // started by the dock for its file search: no window, no tray icon; it ends by itself when nobody searches for a while
-            None if no_window => search_pipe::watch_idle(cx),
             None => {
                 let first_run = cx.global::<settings::Settings>().first_start_ms == 0;
                 installer::count_start(cx);
-                donate::refresh();
                 start_mark("opening the window");
                 open_main_window(if open_look_settings { Some(Location::Settings) } else { start }, None, bounds, cx);
                 start_mark("window opened");
                 fast_start::remember(cx);
+                maceverything::start_background();
+                quick_search::init(cx);
                 // a copy or move cut off last time: ask to carry it on
                 status_center::offer_resume(cx);
-                #[cfg(target_os = "macos")]
                 if first_run && pick.is_none() && !cfg!(debug_assertions) {
                     crate::settings::update(cx, |s| s.first_start_ms = chrono::Utc::now().timestamp_millis());
                     cx.spawn(async move |cx| {
                         cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
-                        cx.update(mac_onboarding);
+                        let granted = cx.background_executor().spawn(async { rf_mac::has_full_disk_access() }).await;
+                        cx.update(|cx| mac_onboarding(!granted, cx));
                     })
                     .detach();
                 }
@@ -860,22 +737,9 @@ pub fn main() {
             cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
             return;
         }
-        // the dock, when the setting is on (a separate process, started off the UI thread; it keeps running without us)
-        // (not for a picker or the quick search started on their own, not for a test copy)
-        if pick.is_none() && !quick_search && !multi {
-            #[cfg(windows)]
-            dock::control::start_if_wanted(cx.global::<settings::Settings>());
-            // Win+E for the default file manager while no dock takes it (issue 44: Windows' newer Win+E skips the registry)
-            #[cfg(windows)]
-            shell::keylayer::watch_main(cx);
-        }
         // updates from GitHub Releases (installed copies only)
         installer::set_beta_updates(cx.global::<settings::Settings>().beta_updates);
         installer::spawn_checks(cx, |cx| cx.refresh_windows());
-        // DirectLook ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil)
-        if cx.global::<settings::Settings>().directlook_enabled && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview {
-            look::ipc::send(look::ipc::Msg::Wake, true);
-        }
         // "Safely remove" / eject: let go of a drive when Windows asks (see rf_mac::removal)
         {
             let (tx, mut rx) = futures::channel::mpsc::unbounded::<(char, std::sync::mpsc::Sender<()>)>();
@@ -921,7 +785,6 @@ pub fn main() {
         // linger invisibly and swallow every later launch through the single-instance pipe).
         // With "run in the background" on, the app stays in the notification area instead.
         background::init(cx);
-        #[cfg(target_os = "macos")]
         {
             cx.on_action(|_: &crate::actions::CheckForUpdates, cx| {
                 installer::check();
@@ -949,20 +812,23 @@ pub fn main() {
                 background::quit_app(cx);
             });
         }
-        quick_search::init(cx);
-        // the folder organizer's watchers (only if a rule runs by itself); not in helper processes
-        if primary_instance {
-            organizer::init(cx);
-        }
         // GPUI would quit by itself when the last window closes (QuitMode::Default on Windows):
         // that cut running copies in half and makes background mode impossible. We decide.
         cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
         cx.on_window_closed(move |cx, _| last_window::settle(cx, switcher_preview))
         .detach();
         cx.activate(true);
+    };
+    application.run(move |cx| {
+        start_mark("app running");
+        gpui_kit::init(cx);
+        ui_stall::start(cx);
+        cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+        let preferences = cx.background_spawn(async { settings::Settings::read_startup() });
+        cx.spawn(async move |cx| {
+            let settings = preferences.await;
+            cx.update(|cx| initialize(settings, cx));
+        }).detach();
     });
     rf_mac::handover::trace("main: event loop ended");
-    // (the host's process says why it ended when no earlier line did)
-    #[cfg(windows)]
-    shell::exits::after_run();
 }

@@ -25,10 +25,7 @@ pub fn open_at(hwnd: isize, paths: Vec<PathBuf>, anchor: Option<[f32; 4]>, cx: &
     let ready = cx.background_executor().spawn(async move { rf_mac::share::prepare(&paths) });
     cx.spawn(async move |_| match ready.await {
         Ok(items) => {
-            #[cfg(target_os = "macos")]
             let shown = rf_mac::share::show_at(hwnd, items, &title, anchor);
-            #[cfg(not(target_os = "macos"))]
-            let shown = { let _ = anchor; rf_mac::share::show(hwnd, items, &title) };
             if let Err(e) = shown {
                 log::warn!("share: {e:#}");
             }

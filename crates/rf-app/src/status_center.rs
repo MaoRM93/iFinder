@@ -588,7 +588,7 @@ pub fn start_with_id(
     let mut tracker = Tracker::new(
         Box::new(move |t, d, cur| {
             // ~20 updates/s max; item names always go through.
-            let mut l = last.lock().unwrap();
+            let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
             if cur.is_some() || l.elapsed() >= Duration::from_millis(50) || d >= t {
                 *l = Instant::now();
                 let _ = ptx.unbounded_send(Ev::Progress(t, d, cur));
@@ -616,8 +616,7 @@ pub fn start_with_id(
         .name("rf-op".into())
         .spawn(move || {
             rf_mac::shell::ensure_com();
-            // (a failure the shell's absence causes gets a sentence that says so: shellless.rs)
-            let r = work(tracker).map_err(|e| crate::shellless::op_failure_text(&e));
+            let r = work(tracker).map_err(|e| e.to_string());
             let _ = tx.unbounded_send(Ev::Done(r));
         })
         .ok();
@@ -802,14 +801,14 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
                 },
                 &t.cancel,
             )?;
-            *out.lock().unwrap() = got.arrived;
+            *out.lock().unwrap_or_else(|e| e.into_inner()) = got.arrived;
             if got.failed > 0 {
                 anyhow::bail!("{unread} ({}): {}", got.failed, got.first_error.unwrap_or_default());
             }
             Ok(!got.cancelled)
         },
         Some(Box::new(move |_, cx| {
-            let list = std::mem::take(&mut *arrived.lock().unwrap());
+            let list = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
             let names: Vec<String> = list.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
             crate::workspace::select_in_open_views(&arrived_dest, &names, cx);
             after(list, cx)
@@ -848,7 +847,7 @@ fn transfer_inner(
     let top = dest.clone();
     let arrived_dest = dest.clone();
     let on_done: Option<OnDone> = Some(Box::new(move |_, cx: &mut App| {
-        let list = std::mem::take(&mut *arrived.lock().unwrap());
+        let list = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
         let names: Vec<String> = list.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
         crate::workspace::select_in_open_views(&arrived_dest, &names, cx);
         if let Some(f) = after {
@@ -874,7 +873,7 @@ fn transfer_inner(
         } else {
             fileops::transfer_tracked(kind, &sources, &dest, t.clone())
         };
-        let pairs = t.results.lock().unwrap().clone();
+        let pairs = t.results.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // what now sits directly in the destination: the new item, or the folder a merge went into
         let mut tops: Vec<std::path::PathBuf> = Vec::new();
         for (_, dst) in &pairs {
@@ -885,9 +884,9 @@ fn transfer_inner(
                 }
             }
         }
-        *landed.lock().unwrap() = tops;
+        *landed.lock().unwrap_or_else(|e| e.into_inner()) = tops;
         if record && !pairs.is_empty() {
-            *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
+            *marker.lock().unwrap_or_else(|e| e.into_inner()) = pairs.first().map(|(_, made)| made.clone());
             crate::undo::push(crate::undo::UndoOp::Transferred { kind, pairs });
         }
         r
@@ -1151,20 +1150,6 @@ pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::
     });
 }
 
-/// RAR through WinRAR's Rar.exe (`level` 0…9).
-pub fn compress_rar(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, level: u32, password: Option<String>) {
-    let title = format!("{} {} → {}", t!("Sıkıştırılıyor:"), crate::i18n::items(sources.len()), short(&dest));
-    start(cx, title, move |t| {
-        let cancel = t.cancel.clone();
-        let mut prog = archive_progress(&t);
-        match rf_archive::compress_rar(&sources, &dest, level, password.as_deref(), &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => Ok(true),
-            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
-            Err(e) => Err(e),
-        }
-    });
-}
-
 pub fn compress(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format) {
     compress_level(cx, sources, dest, format, 5)
 }
@@ -1207,9 +1192,9 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
         } else {
             fileops::delete_tracked(&paths, permanent, t.clone())
         };
-        let pairs = t.results.lock().unwrap().clone();
+        let pairs = t.results.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if record && !permanent && !pairs.is_empty() {
-            *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
+            *marker.lock().unwrap_or_else(|e| e.into_inner()) = pairs.first().map(|(_, bin)| bin.clone());
             crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
         }
         r
@@ -1242,17 +1227,7 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
     LAST.with(|l| l.set((state, windows.len())));
     for w in windows {
         let _ = w.update(cx, |_, window, _| {
-            #[cfg(windows)]
-            {
-                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                if let Ok(RawWindowHandle::Win32(h)) = HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-                    rf_mac::taskbar_progress::set(h.hwnd.get(), state);
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = (window, state);
-            }
+            let _ = (window, state);
         });
     }
 }
@@ -2110,7 +2085,7 @@ static TOAST_CLOSED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(No
 pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
     let crate::installer::State::Ready(v) = crate::installer::state() else { return None };
     // file dialogs of other apps don't get it
-    if picker || TOAST_CLOSED.lock().unwrap().as_deref() == Some(v.as_str()) {
+    if picker || TOAST_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(v.as_str()) {
         return None;
     }
     let ver = v.clone();
@@ -2181,7 +2156,7 @@ pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
                             .hover(|s| s.bg(p.hover))
                             .child(t!("Sonra"))
                             .on_click(move |_, window, _| {
-                                *TOAST_CLOSED.lock().unwrap() = Some(ver.clone());
+                                *TOAST_CLOSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(ver.clone());
                                 window.refresh();
                             }),
                     )

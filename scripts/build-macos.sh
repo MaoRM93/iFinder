@@ -41,12 +41,19 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp LICENSE NOTICE "$APP/Contents/Resources/"
 cp packaging/macos/Sparkle-LICENSE "$APP/Contents/Resources/"
+cp packaging/macos/7zz-LICENSE "$APP/Contents/Resources/"
 mkdir -p "$APP/Contents/Frameworks"
 ditto target/sparkle/Sparkle.framework "$APP/Contents/Frameworks/Sparkle.framework"
 xattr -cr "$APP"
 ./scripts/sign-sparkle.sh "$APP"
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
 cp "$BIN/ifinder" "$APP/Contents/MacOS/ifinder"
+cp packaging/macos/bin/7zz "$APP/Contents/MacOS/7zz"
+chmod +x "$APP/Contents/MacOS/7zz"
+if [ -f scripts/bundle-macos-dependencies.py ]; then
+    python3 scripts/bundle-macos-dependencies.py "$APP"
+    python3 scripts/bundle-macos-dependencies.py --verify "$APP"
+fi
 if [ "$PROFILE_DIR" != debug ]; then
     cp "$BIN/ifinder-finder-agent" "$APP/Contents/MacOS/ifinder-finder-agent"
     mkdir -p "$APP/Contents/Library/LaunchAgents"
@@ -101,8 +108,14 @@ else
     SIGN_FLAGS="--force"
 fi
 xattr -cr "$APP"
+for lib in "$APP/Contents/Frameworks/"*.dylib; do
+    # shellcheck disable=SC2086
+    [ ! -f "$lib" ] || codesign $SIGN_FLAGS --sign "${CODESIGN_ID:--}" "$lib"
+done
 # shellcheck disable=SC2086
 codesign $SIGN_FLAGS --sign "${CODESIGN_ID:--}" "$APP/Contents/Helpers/DirectLook.app"
+# shellcheck disable=SC2086
+codesign $SIGN_FLAGS --sign "${CODESIGN_ID:--}" "$APP/Contents/MacOS/7zz"
 if [ "$PROFILE_DIR" != debug ]; then
     # shellcheck disable=SC2086
     codesign $SIGN_FLAGS --sign "${CODESIGN_ID:--}" --identifier com.ifinder.app.finder-agent "$APP/Contents/MacOS/ifinder-finder-agent"

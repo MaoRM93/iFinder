@@ -208,10 +208,12 @@ extern "C" fn render(
     let buffer = &mut list.m_buffers[0];
     let out = buffer.m_data as *mut f32;
     let channels = shared.channels;
-    let want = frames as usize * channels;
-    if out.is_null() {
+    let cap = (buffer.m_data_byte_size as usize) / std::mem::size_of::<f32>();
+    let want = (frames as usize).saturating_mul(channels).min(cap);
+    if out.is_null() || cap == 0 {
         return 0;
     }
+    let slice = unsafe { std::slice::from_raw_parts_mut(out, cap) };
     let volume = f32::from_bits(shared.volume.load(Ordering::Relaxed));
     let mut made = 0usize;
     {
@@ -219,16 +221,14 @@ extern "C" fn render(
         while made < want {
             match q.pop_front() {
                 Some(s) => {
-                    unsafe { out.add(made).write(s * volume) };
+                    slice[made] = s * volume;
                     made += 1;
                 }
                 None => break,
             }
         }
     }
-    for i in made..want {
-        unsafe { out.add(i).write(0.0) };
-    }
+    slice[made..want].fill(0.0);
     shared.played.fetch_add(frames as u64, Ordering::Relaxed);
     0
 }

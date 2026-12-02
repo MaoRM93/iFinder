@@ -93,7 +93,10 @@ pub fn type_label(e: &Entry) -> String {
         return t!("Uygulama").into();
     }
     if e.is_package() {
-        return t!("Paket").into();
+        let suffix = e.name.rsplit_once('.').map_or("", |(_, ext)| ext);
+        return document_format_label(&suffix.to_ascii_lowercase())
+            .unwrap_or_else(|| t!("Paket"))
+            .into();
     }
     type_label_of(e.is_dir(), &e.ext)
 }
@@ -102,6 +105,9 @@ pub fn type_label(e: &Entry) -> String {
 pub fn type_label_of(dir: bool, ext: &str) -> String {
     if dir {
         return t!("Dosya klasörü").into();
+    }
+    if let Some(label) = document_format_label(ext) {
+        return label.into();
     }
     match ext {
         "" => t!("Dosya").into(),
@@ -112,4 +118,19 @@ pub fn type_label_of(dir: bool, ext: &str) -> String {
         "zip" => t!("Sıkıştırılmış (zip) klasör").into(),
         ext => format!("{} {}", ext.to_uppercase(), t!("Dosyası")),
     }
+}
+
+fn document_format_label(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "epub" | "ibooks" => t!("E-kitap"),
+        "pages" => t!("Pages belgesi"),
+        "numbers" => t!("Numbers hesap tablosu"),
+        "key" => t!("Keynote sunusu"),
+        "rtfd" | "textbundle" => t!("RTFD belgesi"),
+        "pkg" | "mpkg" => t!("Yükleyici paketi"),
+        "photoslibrary" => t!("Fotoğraf arşivi"),
+        "xcodeproj" => t!("Xcode projesi"),
+        "xcworkspace" => t!("Xcode çalışma alanı"),
+        _ => return None,
+    })
 }

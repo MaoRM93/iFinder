@@ -59,3 +59,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Archive engines
+---------------
+iFinder bundles the unmodified official 7-Zip console executable (`7zz` 26.06,
+universal arm64/x86_64) from https://github.com/ip7z/7zip (source tag 26.06).
+7-Zip is licensed under the GNU LGPL-2.1-or-later, BSD-3-Clause, BSD-2-Clause,
+and the 7-Zip unRAR restriction notice; the full license text is included in
+Contents/Resources/7zz-LICENSE inside the application bundle.
+
+iFinder also links against the macOS system `libarchive` library
+(`/usr/lib/libarchive.2.dylib`), which is licensed under the BSD-2-Clause License.

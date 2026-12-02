@@ -50,24 +50,23 @@ mod names;
 mod timeconv;
 mod edit;
 mod iso;
+mod libarchive_ffi;
 mod own;
 mod parwrite;
 mod rar;
+mod sevenzip;
 mod volume;
-mod winrar;
 mod zipwrite;
 
 pub use edit::{EditStats, add, create_dir, delete, is_editable, rename};
+pub use sevenzip::{sevenzip_exe, test as test_archive};
 pub use volume::volume_set;
-pub use winrar::{compress_rar, rar_exe};
 use volume::{open_source, source_len};
 
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-#[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
@@ -75,7 +74,8 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 
 const CHUNK: usize = 256 * 1024;
-const REPARSE_POINT: u32 = 0x400;
+/// Maximum total decompressed bytes per extraction (16 GiB) to guard against zip bombs.
+pub(crate) const MAX_EXTRACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Returned (inside `anyhow::Error`, detect with `downcast_ref::<Cancelled>()`) when the
 /// `cancelled` callback fired.
@@ -240,9 +240,146 @@ pub struct CompressStats {
 
 // ---------------------------------------------------------------- format detection
 
+/// Underlying engine selected for an archive format/operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    NativeZip,
+    SevenZip,
+    Libarchive,
+    NativeIso,
+    NativeRar,
+}
+
+/// Capabilities supported for a given archive path or creation format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatCapabilities {
+    pub engine: Engine,
+    pub can_list: bool,
+    pub can_extract: bool,
+    pub can_create: bool,
+    pub can_edit: bool,
+    pub can_test: bool,
+    pub supports_password: bool,
+    pub supports_volumes: bool,
+}
+
+/// Queries engine capabilities for an existing archive path.
+pub fn capabilities(path: &Path) -> Option<FormatCapabilities> {
+    let kind = kind_of(path)?;
+    Some(match kind {
+        Kind::Zip => FormatCapabilities {
+            engine: Engine::NativeZip,
+            can_list: true,
+            can_extract: true,
+            can_create: true,
+            can_edit: edit::is_editable(path),
+            can_test: sevenzip::sevenzip_exe().is_some(),
+            supports_password: true,
+            supports_volumes: true,
+        },
+        Kind::SevenZ => FormatCapabilities {
+            engine: Engine::SevenZip,
+            can_list: true,
+            can_extract: true,
+            can_create: true,
+            can_edit: edit::is_editable(path),
+            can_test: true,
+            supports_password: true,
+            supports_volumes: true,
+        },
+        Kind::Rar => FormatCapabilities {
+            engine: Engine::SevenZip,
+            can_list: true,
+            can_extract: true,
+            can_create: false,
+            can_edit: false,
+            can_test: true,
+            supports_password: true,
+            supports_volumes: true,
+        },
+        Kind::Zipx | Kind::Cab | Kind::Wim | Kind::Dmg | Kind::Arj | Kind::Lzh => FormatCapabilities {
+            engine: Engine::SevenZip,
+            can_list: true,
+            can_extract: true,
+            can_create: false,
+            can_edit: false,
+            can_test: true,
+            supports_password: matches!(kind, Kind::Zipx | Kind::Arj),
+            supports_volumes: false,
+        },
+        Kind::Iso => FormatCapabilities {
+            engine: Engine::NativeIso,
+            can_list: true,
+            can_extract: true,
+            can_create: false,
+            can_edit: false,
+            can_test: sevenzip::sevenzip_exe().is_some(),
+            supports_password: false,
+            supports_volumes: true,
+        },
+        k if is_tar(k) || matches!(k, Kind::Cpio | Kind::Deb | Kind::Rpm | Kind::Xar) => FormatCapabilities {
+            engine: Engine::Libarchive,
+            can_list: true,
+            can_extract: true,
+            can_create: matches!(k, Kind::Tar | Kind::TarGz | Kind::TarZst),
+            can_edit: edit::is_editable(path),
+            can_test: false,
+            supports_password: false,
+            supports_volumes: true,
+        },
+        _ => FormatCapabilities {
+            engine: Engine::Libarchive,
+            can_list: true,
+            can_extract: true,
+            can_create: false,
+            can_edit: false,
+            can_test: false,
+            supports_password: false,
+            supports_volumes: false,
+        },
+    })
+}
+
+/// Queries engine capabilities for a creation [`Format`].
+pub fn capabilities_for_format(format: Format) -> FormatCapabilities {
+    match format {
+        Format::Zip => FormatCapabilities {
+            engine: Engine::NativeZip,
+            can_list: true,
+            can_extract: true,
+            can_create: true,
+            can_edit: true,
+            can_test: true,
+            supports_password: true,
+            supports_volumes: true,
+        },
+        Format::SevenZ => FormatCapabilities {
+            engine: Engine::SevenZip,
+            can_list: true,
+            can_extract: true,
+            can_create: true,
+            can_edit: true,
+            can_test: true,
+            supports_password: true,
+            supports_volumes: true,
+        },
+        Format::Tar | Format::TarGz | Format::TarZst => FormatCapabilities {
+            engine: Engine::Libarchive,
+            can_list: true,
+            can_extract: true,
+            can_create: true,
+            can_edit: true,
+            can_test: false,
+            supports_password: false,
+            supports_volumes: true,
+        },
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Zip,
+    Zipx,
     SevenZ,
     Tar,
     TarGz,
@@ -255,6 +392,15 @@ enum Kind {
     Bz2,
     Rar,
     Iso,
+    Cab,
+    Wim,
+    Dmg,
+    Cpio,
+    Deb,
+    Rpm,
+    Xar,
+    Arj,
+    Lzh,
 }
 
 /// (suffix, kind) — longest suffixes first.
@@ -268,9 +414,19 @@ const SUFFIXES: &[(&str, Kind)] = &[
     (".tgz", Kind::TarGz),
     (".tzst", Kind::TarZst),
     (".txz", Kind::TarXz),
+    (".zipx", Kind::Zipx),
+    (".cpio", Kind::Cpio),
     (".zip", Kind::Zip),
     (".rar", Kind::Rar),
     (".iso", Kind::Iso),
+    (".cab", Kind::Cab),
+    (".wim", Kind::Wim),
+    (".dmg", Kind::Dmg),
+    (".deb", Kind::Deb),
+    (".rpm", Kind::Rpm),
+    (".xar", Kind::Xar),
+    (".arj", Kind::Arj),
+    (".lzh", Kind::Lzh),
     (".7z", Kind::SevenZ),
     (".tar", Kind::Tar),
     (".gz", Kind::Gz),
@@ -286,7 +442,12 @@ const SUFFIXES: &[(&str, Kind)] = &[
 
 /// Extensions (without dot) that [`list`] / [`extract`] can read.
 pub fn formats() -> &'static [&'static str] {
-    &["zip", "7z", "rar", "iso", "tar", "tar.gz", "tgz", "tar.zst", "tzst", "tar.xz", "txz", "tar.bz2", "tbz2", "tbz", "gz", "xz", "zst", "bz2", "001", "cbz", "cbr", "cb7", "cbt"]
+    &[
+        "zip", "zipx", "7z", "rar", "iso", "tar", "tar.gz", "tgz", "tar.zst", "tzst",
+        "tar.xz", "txz", "tar.bz2", "tbz2", "tbz", "gz", "xz", "zst", "bz2",
+        "cab", "wim", "dmg", "cpio", "deb", "rpm", "xar", "arj", "lzh",
+        "001", "cbz", "cbr", "cb7", "cbt",
+    ]
 }
 
 /// Whether `path` has an extension we can read.
@@ -327,17 +488,35 @@ fn kind_of(path: &Path) -> Option<Kind> {
     kind_of_name(&n)
 }
 
-/// Detects zip / 7z / rar by magic bytes.
+/// Detects archive format by magic bytes (for `.001` split sets or misnamed files).
 fn sniff_kind(path: &Path) -> Option<Kind> {
     let mut f = File::open(path).ok()?;
-    let mut b = [0u8; 6];
-    f.read_exact(&mut b).ok()?;
-    if &b == b"7z\xBC\xAF\x27\x1C" {
+    let mut b = [0u8; 8];
+    let n = f.read(&mut b).ok()?;
+    if n >= 6 && &b[..6] == b"7z\xBC\xAF\x27\x1C" {
         Some(Kind::SevenZ)
-    } else if b[0] == b'P' && b[1] == b'K' && matches!((b[2], b[3]), (3, 4) | (5, 6)) {
+    } else if n >= 4 && b[0] == b'P' && b[1] == b'K' && matches!((b[2], b[3]), (3, 4) | (5, 6)) {
         Some(Kind::Zip)
-    } else if &b == b"Rar!\x1a\x07" {
+    } else if n >= 6 && &b[..6] == b"Rar!\x1a\x07" {
         Some(Kind::Rar)
+    } else if n >= 6 && &b[..6] == b"\xFD7zXZ\x00" {
+        Some(Kind::Xz)
+    } else if n >= 4 && &b[..4] == b"\x28\xB5\x2F\xFD" {
+        Some(Kind::Zst)
+    } else if n >= 3 && &b[..3] == b"\x1F\x8B\x08" {
+        Some(Kind::Gz)
+    } else if n >= 3 && &b[..3] == b"BZh" {
+        Some(Kind::Bz2)
+    } else if n >= 8 && &b[..8] == b"MSCF\x00\x00\x00\x00" {
+        Some(Kind::Cab)
+    } else if n >= 8 && &b[..8] == b"MSWIM\x00\x00\x00" {
+        Some(Kind::Wim)
+    } else if n >= 4 && &b[..4] == b"xar!" {
+        Some(Kind::Xar)
+    } else if n >= 8 && &b[..8] == b"!<arch>\n" {
+        Some(Kind::Deb)
+    } else if n >= 4 && &b[..4] == b"\xED\xAB\xEE\xDB" {
+        Some(Kind::Rpm)
     } else {
         None
     }
@@ -509,22 +688,28 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
-/// Opens the (decompressed) byte stream of a tar / single-file archive.
+/// Opens the byte stream of a libarchive-handled or single-file archive.
+/// Note: system `libarchive` on macOS does not include `zstd`, so `.tar.zst` / `.zst` are
+/// decoded via the `zstd` crate before feeding `libarchive`.
 fn open_stream(kind: Kind, path: &Path, counter: Rc<Cell<u64>>) -> Result<Box<dyn Read>> {
     let f = open_source(path).with_context(|| format!("Arşiv açılamadı: {}", path.display()))?;
     let raw = BufReader::with_capacity(CHUNK, Counting { inner: f, n: counter });
     Ok(match kind {
-        Kind::Tar => Box::new(raw),
-        Kind::TarGz | Kind::Gz => Box::new(BufReader::with_capacity(CHUNK, flate2::read::MultiGzDecoder::new(raw))),
         Kind::TarZst | Kind::Zst => Box::new(BufReader::with_capacity(CHUNK, zstd::Decoder::with_buffer(raw)?)),
-        Kind::TarXz | Kind::Xz => Box::new(BufReader::with_capacity(CHUNK, lzma_rust2::XzReader::new(raw, true))),
-        Kind::TarBz2 | Kind::Bz2 => Box::new(BufReader::with_capacity(CHUNK, bzip2::read::MultiBzDecoder::new(raw))),
-        Kind::Zip | Kind::SevenZ | Kind::Rar | Kind::Iso => unreachable!("not a stream format"),
+        _ => Box::new(raw),
     })
 }
 
 fn is_tar(kind: Kind) -> bool {
     matches!(kind, Kind::Tar | Kind::TarGz | Kind::TarZst | Kind::TarXz | Kind::TarBz2)
+}
+
+fn is_libarchive_container(kind: Kind) -> bool {
+    is_tar(kind) || matches!(kind, Kind::Cpio | Kind::Deb | Kind::Rpm | Kind::Xar)
+}
+
+fn is_sevenzip_only(kind: Kind) -> bool {
+    matches!(kind, Kind::SevenZ | Kind::Rar | Kind::Zipx | Kind::Cab | Kind::Wim | Kind::Dmg | Kind::Arj | Kind::Lzh)
 }
 
 fn mtime_ms(t: SystemTime) -> i64 {
@@ -536,46 +721,8 @@ fn zip_mtime(dt: Option<zip::DateTime>) -> Option<SystemTime> {
     timeconv::dos_local_to_systemtime(d.year(), d.month(), d.day(), d.hour(), d.minute(), d.second())
 }
 
-fn nt_mtime(e: &sevenz_rust2::ArchiveEntry) -> Option<SystemTime> {
-    if !e.has_last_modified_date {
-        return None;
-    }
-    let ticks: u64 = e.last_modified_date.into();
-    (ticks > 0).then(|| SystemTime::from(e.last_modified_date))
-}
-
 fn tar_mtime(secs: u64) -> Option<SystemTime> {
-    (secs > 0).then(|| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
-}
-
-fn sz_password(opts: &Options) -> sevenz_rust2::Password {
-    match opts.pw() {
-        Some(p) => sevenz_rust2::Password::new(p),
-        None => sevenz_rust2::Password::empty(),
-    }
-}
-
-/// Reads the 7z header. Header-encrypted archives need the password already here.
-fn open_7z_archive(path: &Path, opts: &Options) -> Result<sevenz_rust2::Archive> {
-    let mut src = BufReader::new(open_source(path).with_context(|| format!("Arşiv açılamadı: {}", path.display()))?);
-    sevenz_rust2::Archive::read(&mut src, &sz_password(opts)).map_err(|e| map_7z_pw(e, opts))
-}
-
-/// Whether any block of the archive uses AES (content encrypted).
-fn sz_is_encrypted(ar: &sevenz_rust2::Archive) -> bool {
-    ar.blocks.iter().any(|b| b.coders.iter().any(|c| c.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256))
-}
-
-/// Maps a 7z error; password-related failures become [`PasswordError`].
-fn map_7z_pw(e: sevenz_rust2::Error, opts: &Options) -> anyhow::Error {
-    use sevenz_rust2::Error as E;
-    match e {
-        E::PasswordRequired => PasswordError::Required.into(),
-        E::MaybeBadPassword(_) => if opts.pw().is_some() { PasswordError::Wrong } else { PasswordError::Required }.into(),
-        // A wrong password on header-encrypted archives shows up as garbage in the header.
-        E::NextHeaderCrcMismatch | E::ChecksumVerificationFailed if opts.pw().is_some() => PasswordError::Wrong.into(),
-        e => map_7z(e),
-    }
+    (secs > 0).then(|| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs)).unwrap_or(std::time::UNIX_EPOCH))
 }
 
 // ---------------------------------------------------------------- list
@@ -607,62 +754,38 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
                 .collect())
         }
         Kind::Zip => {
-            let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context("Zip dosyası okunamadı")?;
-            let mut out = Vec::with_capacity(za.len());
-            for i in 0..za.len() {
-                let f = za.by_index_raw(i).context("Zip girdisi okunamadı")?;
-                out.push(ArchiveEntry {
-                    path: f.name().map(|n| names::entry_name(f.name_raw(), n).into_owned()).unwrap_or_default(),
-                    size: f.size(),
-                    packed: f.compressed_size(),
-                    is_dir: f.is_dir(),
-                    modified_ms: zip_mtime(f.last_modified()).map_or(0, mtime_ms),
-                    encrypted: f.encrypted(),
-                });
+            if let Ok(mut za) = zip::ZipArchive::new(BufReader::new(open_source(path)?)) {
+                let mut out = Vec::with_capacity(za.len());
+                for i in 0..za.len() {
+                    let f = za.by_index_raw(i).context("Zip girdisi okunamadı")?;
+                    out.push(ArchiveEntry {
+                        path: f.name().map(|n| names::entry_name(f.name_raw(), n).into_owned()).unwrap_or_default(),
+                        size: f.size(),
+                        packed: f.compressed_size(),
+                        is_dir: f.is_dir(),
+                        modified_ms: zip_mtime(f.last_modified()).map_or(0, mtime_ms),
+                        encrypted: f.encrypted(),
+                    });
+                }
+                Ok(out)
+            } else {
+                sevenzip::list(path, opts)
             }
-            Ok(out)
         }
-        Kind::SevenZ if own_archive(path, opts)?.is_some() => Ok(own_entries(&own_archive(path, opts)?.unwrap())),
-        Kind::SevenZ => {
-            let ar = open_7z_archive(path, opts)?;
-            Ok(ar
-                .files
-                .iter()
-                .filter(|e| !e.is_anti_item)
-                .map(|e| ArchiveEntry {
-                    path: e.name.clone(),
-                    size: if e.is_directory { 0 } else { e.size },
-                    packed: e.compressed_size,
-                    is_dir: e.is_directory,
-                    modified_ms: nt_mtime(e).map_or(0, mtime_ms),
-                    encrypted: false,
-                })
-                .collect())
+        k if is_sevenzip_only(k) => {
+            if k == Kind::Rar {
+                // Fast pure-Rust listing when rarchive supports it; fall back to 7zz for RAR7 / old encryption / etc.
+                if let Ok(entries) = rar::list(path, opts) {
+                    return Ok(entries);
+                }
+            }
+            sevenzip::list(path, opts)
         }
-        Kind::Rar => rar::list(path, opts),
-        Kind::Iso => iso::list(path, opts),
-        k if is_tar(k) => {
-            let mut out = Vec::new();
+        Kind::Iso => iso::list(path, opts).or_else(|_| sevenzip::list(path, opts)),
+        k if is_libarchive_container(k) => {
             let counter = Rc::new(Cell::new(0));
             let stream = open_stream(k, path, counter)?;
-            let mut ar = tar::Archive::new(stream);
-            for e in ar.entries().context("Tar okunamadı")? {
-                let e = e.context("Tar girdisi okunamadı")?;
-                let h = e.header();
-                let t = h.entry_type();
-                if !(t.is_file() || t.is_dir() || t.is_contiguous()) {
-                    continue;
-                }
-                out.push(ArchiveEntry {
-                    path: String::from_utf8_lossy(&e.path_bytes()).into_owned(),
-                    size: if t.is_dir() { 0 } else { h.size().unwrap_or(0) },
-                    packed: 0,
-                    is_dir: t.is_dir(),
-                    modified_ms: h.mtime().ok().and_then(tar_mtime).map_or(0, mtime_ms),
-                    encrypted: false,
-                });
-            }
-            Ok(out)
+            libarchive_ffi::list_archive(stream)
         }
         k => {
             // Single compressed file.
@@ -670,10 +793,7 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
             let packed = source_len(path)?;
             let size = match k {
                 Kind::Gz => gzip_isize(path).unwrap_or(0),
-                _ => {
-                    let mut s = open_stream(k, path, Rc::new(Cell::new(0)))?;
-                    io::copy(&mut s, &mut io::sink()).context("Sıkıştırılmış dosya okunamadı")?
-                }
+                _ => 0,
             };
             Ok(vec![ArchiveEntry {
                 path: single_name(path),
@@ -702,16 +822,14 @@ pub fn needs_password(path: &Path) -> Result<bool> {
             }
             Ok(false)
         }
-        Kind::SevenZ if matches!(rarchive::Archive::open(path), Err(rarchive::Error::NeedPassword)) => Ok(true),
-        Kind::SevenZ if own_archive(path, &Options::default()).ok().flatten().is_some() => {
-            Ok(own_archive(path, &Options::default())?.unwrap().needs_password())
+        k if is_sevenzip_only(k) => {
+            if k == Kind::Rar {
+                if let Ok(b) = rar::needs_password(path) {
+                    return Ok(b);
+                }
+            }
+            sevenzip::needs_password(path)
         }
-        Kind::SevenZ => match open_7z_archive(path, &Options::default()) {
-            Ok(ar) => Ok(sz_is_encrypted(&ar)),
-            Err(e) if e.downcast_ref::<PasswordError>().is_some() => Ok(true),
-            Err(e) => Err(e),
-        },
-        Kind::Rar => rar::needs_password(path),
         _ => Ok(false),
     }
 }
@@ -746,8 +864,14 @@ pub fn check_password(path: &Path, opts: &Options) -> Result<()> {
             }
             Ok(())
         }
-        Kind::Rar => rar::check_password(path, opts),
-        Kind::SevenZ if own_archive(path, opts)?.is_some() => own_archive(path, opts)?.unwrap().verify_password().map_err(own::map_err),
+        k if is_sevenzip_only(k) => {
+            if k == Kind::Rar {
+                if let Ok(()) = rar::check_password(path, opts) {
+                    return Ok(());
+                }
+            }
+            sevenzip::check_password(path, opts)
+        }
         _ => list_with(path, opts).map(|_| ()),
     }
 }
@@ -764,10 +888,6 @@ fn single_name(path: &Path) -> String {
     let n = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, _) = split_name(&n);
     if stem.is_empty() { "çıktı".to_string() } else { stem.to_string() }
-}
-
-fn map_7z(e: sevenz_rust2::Error) -> anyhow::Error {
-    anyhow::Error::new(e).context("7z arşivi okunamadı")
 }
 
 // ---------------------------------------------------------------- extract
@@ -809,7 +929,13 @@ fn restore_links(dest: &Path, links: Vec<(PathBuf, PathBuf)>, stats: &mut Extrac
         loop {
             match std::os::unix::fs::symlink(&target, &path) {
                 Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => path = unique_path(&wanted, true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let next = unique_path(&wanted, true);
+                    if next == path {
+                        return Err(e.into());
+                    }
+                    path = next;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -912,7 +1038,13 @@ impl<'a> Extractor<'a> {
         let mut file = loop {
             match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => target = unique_path(&wanted, true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let next = unique_path(&wanted, true);
+                    if next == target {
+                        return Err(e).with_context(|| format!("Dosya oluşturulamadı: {}", target.display()));
+                    }
+                    target = next;
+                }
                 Err(e) => return Err(e).with_context(|| format!("Dosya oluşturulamadı: {}", target.display())),
             }
         };
@@ -935,9 +1067,13 @@ impl<'a> Extractor<'a> {
                 if k == 0 {
                     break;
                 }
+                let next_done = self.done.checked_add(k as u64);
+                if next_done.is_none_or(|d| d > MAX_EXTRACT_BYTES) {
+                    bail!("Arşiv çıkarım boyut sınırını aşıyor");
+                }
                 w.write_all(&self.buf[..k]).with_context(|| format!("Yazılamadı: {}", target.display()))?;
                 n += k as u64;
-                self.done += k as u64;
+                self.done = next_done.unwrap();
                 self.emit(display, false);
             }
             w.flush()?;
@@ -996,10 +1132,15 @@ pub fn extract_with(
     fs::create_dir_all(dest_dir).with_context(|| format!("Klasör oluşturulamadı: {}", dest_dir.display()))?;
     match kind {
         Kind::Zip => extract_zip(archive, dest_dir, opts, progress, cancelled),
-        Kind::SevenZ => extract_7z(archive, dest_dir, opts, progress, cancelled),
-        Kind::Rar => rar::extract(archive, dest_dir, opts, progress, cancelled),
-        Kind::Iso => iso::extract(archive, dest_dir, opts, progress, cancelled),
-        k if is_tar(k) => extract_tar(k, archive, dest_dir, opts, progress, cancelled),
+        k if is_sevenzip_only(k) => sevenzip::extract(archive, dest_dir, opts, progress, cancelled),
+        Kind::Iso => iso::extract(archive, dest_dir, opts, progress, cancelled)
+            .or_else(|_| sevenzip::extract(archive, dest_dir, opts, progress, cancelled)),
+        k if is_libarchive_container(k) => {
+            let total = source_len(archive)?;
+            let counter = Rc::new(Cell::new(0u64));
+            let stream = open_stream(k, archive, counter.clone())?;
+            libarchive_ffi::extract_archive(stream, total, counter, dest_dir, opts, progress, cancelled)
+        }
         k => extract_single(k, archive, dest_dir, progress, cancelled),
     }
 }
@@ -1018,7 +1159,11 @@ fn extract_zip(
         }
         return own::extract(a, dest, &Only::new(&opts.only), progress, cancelled);
     }
-    let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context("Zip dosyası okunamadı")?;
+    let za_res = zip::ZipArchive::new(BufReader::new(open_source(archive)?));
+    let mut za = match za_res {
+        Ok(za) => za,
+        Err(_) => return sevenzip::extract(archive, dest, opts, progress, cancelled),
+    };
     // Validate every name first so a hostile archive writes nothing at all.
     let mut total = 0u64;
     let mut first_encrypted = None;
@@ -1028,7 +1173,7 @@ fn extract_zip(
         if f.encrypted() && !f.is_dir() && first_encrypted.is_none() {
             first_encrypted = Some(i);
         }
-        total += f.size();
+        total = total.saturating_add(f.size());
     }
     let pw = opts.pw().map(|p| p.as_bytes());
     if let Some(i) = first_encrypted {
@@ -1071,16 +1216,6 @@ fn extract_zip(
     Ok(ex.stats)
 }
 
-/// The archive through our own decoder when it can do all of it; password problems come
-/// back as [`PasswordError`] (archives with encrypted names need the password to open).
-fn own_archive(path: &Path, opts: &Options) -> Result<Option<rarchive::Archive>> {
-    match rarchive::Archive::open_with_password(path, opts.pw()) {
-        Ok(a) if a.can_extract() => Ok(Some(a)),
-        Err(e @ (rarchive::Error::NeedPassword | rarchive::Error::BadPassword)) => Err(own::map_err(e)),
-        _ => Ok(None),
-    }
-}
-
 /// An archive's members as listed by our own reader.
 fn own_entries(a: &rarchive::Archive) -> Vec<ArchiveEntry> {
     a.entries()
@@ -1121,149 +1256,6 @@ fn zip_open<'a, R: Read + Seek>(
     })
 }
 
-fn extract_7z(
-    archive: &Path,
-    dest: &Path,
-    opts: &Options,
-    progress: &mut dyn FnMut(Progress),
-    cancelled: &dyn Fn() -> bool,
-) -> Result<ExtractStats> {
-    if let Some(a) = own_archive(archive, opts)?.filter(|a| !cfg!(unix) || !a.entries().iter().any(|e| e.is_link)) {
-        if a.needs_password() {
-            a.verify_password().map_err(own::map_err)?;
-        }
-        return own::extract(a, dest, &Only::new(&opts.only), progress, cancelled);
-    }
-    let ar = open_7z_archive(archive, opts)?;
-    let encrypted = sz_is_encrypted(&ar);
-    if encrypted && opts.pw().is_none() {
-        return Err(PasswordError::Required.into());
-    }
-    let mut reader = sevenz_rust2::ArchiveReader::from_archive(ar, open_source(archive)?, sz_password(opts));
-    let mut total = 0u64;
-    for e in &reader.archive().files {
-        sanitize(&e.name)?;
-        if !e.is_directory {
-            total += e.size;
-        }
-    }
-    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(&opts.only));
-    let mut links = Vec::new();
-    let mut failure: Option<anyhow::Error> = None;
-    let res = reader.for_each_entries(|e, r| {
-        let mut step = || -> Result<()> {
-            if e.is_anti_item {
-                return Ok(());
-            }
-            let Some(rel) = sanitize(&e.name)? else { return Ok(()) };
-            if cfg!(unix) && e.has_windows_attributes && (e.windows_attributes >> 16) & 0o170000 == 0o120000 {
-                #[cfg(unix)]
-                if ex.only.wants(&rel) {
-                    use std::os::unix::ffi::OsStringExt;
-                    let mut target = Vec::new();
-                    r.take(16 * 1024).read_to_end(&mut target)?;
-                    links.push((rel, PathBuf::from(std::ffi::OsString::from_vec(target))));
-                }
-            } else if e.has_windows_attributes && e.windows_attributes & REPARSE_POINT != 0 {
-                ex.stats.skipped += 1;
-            } else if e.is_directory {
-                ex.dir(&rel, &e.name)?;
-            } else {
-                ex.file_mode(&rel, &e.name, r, nt_mtime(e), e.has_windows_attributes.then_some(e.windows_attributes >> 16).filter(|m| *m != 0))?;
-            }
-            Ok(())
-        };
-        match step() {
-            Ok(()) => Ok(true),
-            Err(err) => {
-                failure = Some(err);
-                Ok(false)
-            }
-        }
-    });
-    if let Some(e) = failure {
-        return Err(if encrypted && ex.read_failed { PasswordError::Wrong.into() } else { e });
-    }
-    res.map_err(|e| map_7z_pw(e, opts))?;
-    restore_links(dest, links, &mut ex.stats, cancelled)?;
-    ex.emit("", true);
-    Ok(ex.stats)
-}
-
-fn extract_tar(
-    kind: Kind,
-    archive: &Path,
-    dest: &Path,
-    opts: &Options,
-    progress: &mut dyn FnMut(Progress),
-    cancelled: &dyn Fn() -> bool,
-) -> Result<ExtractStats> {
-    let total = source_len(archive)?;
-    let counter = Rc::new(Cell::new(0u64));
-    let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(&opts.only));
-    let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
-    // small files are written by a pool while the stream keeps decoding (see parwrite)
-    let mut links = Vec::new();
-    let pw = parwrite::ParWriter::new(parwrite::threads());
-    let res = (|| -> Result<()> {
-        for e in ar.entries().context("Tar okunamadı")? {
-            let mut e = e.context("Tar girdisi okunamadı")?;
-            pw.check()?;
-            let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
-            let t = e.header().entry_type();
-            let mt = e.header().mtime().ok().and_then(tar_mtime);
-            if t.is_dir() {
-                if let Some(rel) = sanitize(&name)? {
-                    ex.dir(&rel, &name)?;
-                }
-            } else if t.is_file() || t.is_contiguous() {
-                let Some(rel) = sanitize(&name)? else { continue };
-                let size = e.header().size().unwrap_or(u64::MAX);
-                if !ex.only.wants(&rel) {
-                    // not selected: the tar reader skips its data
-                    continue;
-                }
-                if size <= parwrite::SMALL {
-                    ex.check_cancel()?;
-                    let mut data = Vec::with_capacity(size as usize);
-                    if let Err(err) = e.read_to_end(&mut data) {
-                        ex.read_failed = true;
-                        return Err(anyhow::Error::new(err).context(format!("Arşiv girdisi okunamadı: {name}")));
-                    }
-                    ex.emit(&name, false);
-                    pw.submit_mode(safe_destination(dest, &rel)?, data, mt, e.header().mode().ok())?;
-                } else {
-                    let mode = e.header().mode().ok();
-                    ex.file_mode(&rel, &name, &mut e, mt, mode)?;
-                }
-            } else if t.is_symlink() {
-                if let Some(rel) = sanitize(&name)? {
-                    if cfg!(unix) && ex.only.wants(&rel) {
-                        if let Some(target) = e.link_name()? { links.push((rel, target.into_owned())); }
-                    } else { ex.stats.skipped += 1; }
-                }
-            } else if t.is_hard_link() {
-                sanitize(&name)?;
-                ex.stats.skipped += 1;
-            }
-            // pax / GNU metadata entries are consumed by the tar crate itself.
-        }
-        Ok(())
-    })();
-    if res.is_err() {
-        pw.abandon();
-        drop(pw);
-        return res.map(|_| ex.stats);
-    }
-    let (files, bytes, renamed) = pw.finish()?;
-    ex.stats.files += files;
-    ex.stats.bytes += bytes;
-    ex.stats.renamed += renamed;
-    restore_links(dest, links, &mut ex.stats, cancelled)?;
-    ex.emit("", true);
-    Ok(ex.stats)
-}
-
 fn extract_single(
     kind: Kind,
     archive: &Path,
@@ -1272,14 +1264,20 @@ fn extract_single(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
     let meta = fs::metadata(archive)?;
+    let total = source_len(archive)?;
     let counter = Rc::new(Cell::new(0u64));
-    let mut ex = Extractor::new(dest, source_len(archive)?, Some(counter.clone()), progress, cancelled);
-    let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
-    let rel = sanitize(&name)?.context("Geçersiz dosya adı")?;
-    ex.file(&rel, &name, &mut s, meta.modified().ok())?;
-    ex.emit("", true);
-    Ok(ex.stats)
+    let stream = open_stream(kind, archive, counter.clone())?;
+    if kind == Kind::Zst {
+        // Zst is already decoded by `open_stream` via the `zstd` crate.
+        let mut ex = Extractor::new(dest, total, Some(counter), progress, cancelled);
+        let rel = sanitize(&name)?.context("Geçersiz dosya adı")?;
+        let mut s = stream;
+        ex.file(&rel, &name, &mut s, meta.modified().ok())?;
+        ex.emit("", true);
+        return Ok(ex.stats);
+    }
+    libarchive_ffi::extract_single_raw(stream, total, counter, &name, meta.modified().ok(), dest, progress, cancelled)
 }
 
 // ---------------------------------------------------------------- compress
@@ -1308,12 +1306,6 @@ impl Item {
     }
 }
 
-#[cfg(windows)]
-fn is_reparse(m: &fs::Metadata) -> bool {
-    m.file_attributes() & REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
 fn is_reparse(m: &fs::Metadata) -> bool {
     // APFS/HFS+ have no reparse points; symbolic links are followed/kept as links elsewhere.
     let _ = m;
@@ -1480,10 +1472,8 @@ pub fn compress_with(
 
     let res = match format {
         Format::Zip => write_zip(&items, &part, level, password, &mut ctx),
-        Format::SevenZ => write_7z(&items, &part, level, password, opts.dict_size, &mut ctx),
-        Format::TarZst => write_tar_zst(&items, &part, level, &mut ctx),
-        Format::Tar => write_tar(&items, &part, &mut ctx),
-        Format::TarGz => write_tar_gz(&items, &part, level, &mut ctx),
+        Format::SevenZ => sevenzip::compress_7z(sources, &part, level, password, opts.dict_size, &mut ctx),
+        Format::TarZst | Format::Tar | Format::TarGz => libarchive_ffi::write_tar(format, &items, &part, level, &mut ctx),
     };
     match res {
         Ok(()) => {
@@ -1658,218 +1648,9 @@ fn write_zip(items: &[Item], part: &Path, level: u32, password: Option<&str>, ct
     Ok(())
 }
 
-fn sz_content_methods(level: u32, password: Option<&str>) -> Vec<sevenz_rust2::EncoderConfiguration> {
-    sz_content_methods_mt(level, password, false, None)
-}
-
-/// `mt`: LZMA2 in independent chunks on several threads (for big solid blocks).
-fn sz_content_methods_mt(level: u32, password: Option<&str>, mt: bool, dict: Option<u64>) -> Vec<sevenz_rust2::EncoderConfiguration> {
-    use sevenz_rust2::{EncoderConfiguration, EncoderMethod, encoder_options::*};
-    let cfg = if level == 0 {
-        EncoderConfiguration::new(EncoderMethod::COPY)
-    } else {
-        let dict = dict.map(|d| d.clamp(DICT_MIN, DICT_MAX));
-        let mut opts = match sz_threads(level, dict) {
-            (t, chunk) if mt && t > 1 => Lzma2Options::from_level_mt(level, t, chunk),
-            _ => Lzma2Options::from_level(level),
-        };
-        if let Some(d) = dict {
-            opts.set_dictionary_size(d as u32);
-        }
-        EncoderConfiguration::new(EncoderMethod::LZMA2).with_options(EncoderOptions::Lzma2(opts))
-    };
-    match password {
-        // AES first, then the compressor (the order the sevenz-rust2 docs use); the header is
-        // encrypted too (default), so names are hidden.
-        Some(pw) => vec![AesEncoderOptions::new(pw.into()).into(), cfg],
-        None => vec![cfg],
-    }
-}
-
-fn sz_entry(item: &Item) -> sevenz_rust2::ArchiveEntry {
-    let mut entry = sevenz_rust2::ArchiveEntry::from_path(&item.path, item.name.clone());
-    if let Some(mode) = item.mode() {
-        entry.has_windows_attributes = true;
-        entry.windows_attributes = (mode << 16) | 0x8000 | if item.is_dir { 0x10 } else { 0x20 };
-        entry.is_directory = item.is_dir;
-        entry.has_stream = !item.is_dir;
-        entry.size = item.size;
-    }
-    entry
-}
-
-fn sz_put<W: Write + Seek>(sw: &mut sevenz_rust2::ArchiveWriter<W>, item: &Item, ctx: &mut CompressCtx) -> Result<()> {
-    if (ctx.cancelled)() {
-        ctx.was_cancelled = true;
-        bail!("iptal");
-    }
-    let entry = sz_entry(item);
-    if item.is_dir {
-        sw.push_archive_entry::<&[u8]>(entry, None).map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
-    } else {
-        let src = feed(item, ctx)?;
-        sw.push_archive_entry(entry, Some(src))
-            .map_err(|e| anyhow::Error::new(e).context(format!("7z'ye eklenemedi: {}", item.path.display())))?;
-    }
-    Ok(())
-}
-
-/// A source file opened on its first read and closed at its end (a solid block takes the
-/// readers of all its files up front: thousands of open handles otherwise). Reports
-/// progress and honours cancellation from the calling thread.
-struct LazySource<'a, 'b> {
-    path: PathBuf,
-    file: Option<Box<dyn Read + Send>>,
-    finished: bool,
-    ctx: &'a std::cell::RefCell<&'a mut CompressCtx<'b>>,
-}
-
-impl Read for LazySource<'_, '_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.finished {
-            return Ok(0);
-        }
-        {
-            let mut c = self.ctx.borrow_mut();
-            if (c.cancelled)() {
-                c.was_cancelled = true;
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "iptal"));
-            }
-        }
-        if self.file.is_none() {
-            let f = source_reader(&self.path)?;
-            self.file = Some(f);
-            self.ctx.borrow_mut().current = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        }
-        let n = self.file.as_mut().unwrap().read(buf)?;
-        if n == 0 {
-            self.file = None;
-            self.finished = true;
-        }
-        let mut c = self.ctx.borrow_mut();
-        c.done += n as u64;
-        c.emit(false);
-        Ok(n)
-    }
-}
-
-/// LZMA2 threads and chunk size: 7-Zip-style, each chunk (4 × the dictionary, 32 MB at
-/// least) is compressed on its own thread. The encoder needs ~11 × the dictionary per thread,
-/// so the thread count keeps that near 1 GB.
-fn sz_threads(level: u32, dict: Option<u64>) -> (u32, u64) {
-    let dict: u64 = dict.unwrap_or([1 << 18, 1 << 20, 1 << 21, 1 << 22, 1 << 22, 1 << 23, 1 << 23, 1 << 24, 1 << 25, 1 << 26][level.min(9) as usize]);
-    let chunk = (dict * 4).max(32 << 20);
-    let per_thread = dict * 11 + chunk;
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get()) as u64;
-    let threads = cores.min((1u64 << 30) / per_thread).clamp(1, 32);
-    (threads as u32, chunk)
-}
-
 /// The 7z dictionary sizes a caller may ask for ([`CompressOptions::dict_size`]).
 pub const DICT_MIN: u64 = 64 << 10;
 pub const DICT_MAX: u64 = 1 << 30;
-
-/// Files per solid block at most (bytes): one damaged block or one file to extract never
-/// means decoding everything.
-const SOLID_BLOCK: u64 = 1 << 30;
-
-fn write_7z(items: &[Item], part: &Path, level: u32, password: Option<&str>, dict: Option<u64>, ctx: &mut CompressCtx) -> Result<()> {
-    use sevenz_rust2::{ArchiveEntry, SourceReader};
-    let mut sw = sevenz_rust2::ArchiveWriter::create(part).map_err(|e| anyhow::Error::new(e).context("7z oluşturulamadı"))?;
-    sw.set_content_methods(sz_content_methods_mt(level, password, true, dict));
-    // folders and empty files carry no data
-    for item in items.iter().filter(|i| i.is_dir || i.size == 0) {
-        if (ctx.cancelled)() {
-            ctx.was_cancelled = true;
-            bail!("iptal");
-        }
-        let entry = sz_entry(item);
-        sw.push_archive_entry::<&[u8]>(entry, None).map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
-    }
-    // the rest solid (like 7-Zip), in blocks; LZMA2 compresses each block on several threads
-    let files: Vec<&Item> = items.iter().filter(|i| !i.is_dir && i.size > 0).collect();
-    let cell = std::cell::RefCell::new(ctx);
-    let mut start = 0;
-    while start < files.len() {
-        let mut end = start;
-        let mut bytes = 0u64;
-        while end < files.len() && (end == start || bytes + files[end].size <= SOLID_BLOCK) {
-            bytes += files[end].size;
-            end += 1;
-        }
-        let block = &files[start..end];
-        let entries: Vec<ArchiveEntry> = block.iter().map(|i| sz_entry(i)).collect();
-        let readers: Vec<SourceReader<LazySource>> =
-            block.iter().map(|i| SourceReader::new(LazySource { path: i.path.clone(), file: None, finished: false, ctx: &cell })).collect();
-        let r = sw.push_archive_entries(entries, readers);
-        if cell.borrow().was_cancelled {
-            bail!("iptal");
-        }
-        r.map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
-        start = end;
-    }
-    sw.finish()?.flush()?;
-    Ok(())
-}
-
-fn tar_put<W: Write>(tb: &mut tar::Builder<W>, item: &Item, ctx: &mut CompressCtx) -> Result<()> {
-    if (ctx.cancelled)() {
-        ctx.was_cancelled = true;
-        bail!("iptal");
-    }
-    let meta = fs::symlink_metadata(&item.path).with_context(|| format!("Okunamadı: {}", item.path.display()))?;
-    let mut h = tar::Header::new_gnu();
-    h.set_metadata(&meta);
-    if let Some(target) = item.link() {
-        h.set_entry_type(tar::EntryType::Symlink);
-        h.set_size(0);
-        tb.append_link(&mut h, &item.name, target)?;
-    } else if item.is_dir {
-        h.set_entry_type(tar::EntryType::Directory);
-        h.set_size(0);
-        tb.append_data(&mut h, format!("{}/", item.name), io::empty())?;
-    } else {
-        h.set_entry_type(tar::EntryType::Regular);
-        h.set_size(item.size);
-        let src = feed(item, ctx)?;
-        tb.append_data(&mut h, &item.name, BufReader::with_capacity(CHUNK, src))
-            .with_context(|| format!("Eklenemedi: {}", item.path.display()))?;
-    }
-    Ok(())
-}
-
-fn write_tar_zst(items: &[Item], part: &Path, level: u32, ctx: &mut CompressCtx) -> Result<()> {
-    let mut enc = zstd::Encoder::new(BufWriter::with_capacity(CHUNK, File::create(part)?), zstd_level(level))?;
-    let _ = enc.long_distance_matching(level >= 7);
-    // zstd's own worker threads (it compresses jobs of ~a few MB in parallel)
-    let _ = enc.multithread(std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16) as u32);
-    let mut tb = tar::Builder::new(enc);
-    for item in items {
-        tar_put(&mut tb, item, ctx)?;
-    }
-    let enc = tb.into_inner()?;
-    enc.finish()?.flush()?;
-    Ok(())
-}
-
-fn write_tar(items: &[Item], part: &Path, ctx: &mut CompressCtx) -> Result<()> {
-    let mut tb = tar::Builder::new(BufWriter::with_capacity(CHUNK, File::create(part)?));
-    for item in items {
-        tar_put(&mut tb, item, ctx)?;
-    }
-    tb.into_inner()?.flush()?;
-    Ok(())
-}
-
-fn write_tar_gz(items: &[Item], part: &Path, level: u32, ctx: &mut CompressCtx) -> Result<()> {
-    let enc = flate2::write::GzEncoder::new(BufWriter::with_capacity(CHUNK, File::create(part)?), flate2::Compression::new(level.min(9)));
-    let mut tb = tar::Builder::new(enc);
-    for item in items {
-        tar_put(&mut tb, item, ctx)?;
-    }
-    tb.into_inner()?.finish()?.flush()?;
-    Ok(())
-}
 
 // ---------------------------------------------------------------- tests
 
@@ -2138,15 +1919,12 @@ mod tests {
         // tar.gz
         let tgz = out.join("p.tar.gz");
         {
-            let enc = flate2::write::GzEncoder::new(File::create(&tgz).unwrap(), flate2::Compression::default());
-            let mut tb = tar::Builder::new(enc);
-            let mut h = tar::Header::new_gnu();
-            h.set_size(3);
-            h.set_mode(0o644);
-            tb.append_data(&mut h, "k/x.txt", &b"abc"[..]).unwrap();
-            tb.into_inner().unwrap().finish().unwrap();
+            let k_dir = out.join("k");
+            fs::create_dir_all(&k_dir).unwrap();
+            fs::write(k_dir.join("x.txt"), b"abc").unwrap();
+            compress(&[k_dir], &tgz, Format::TarGz, 5, &mut |_| {}, &|| false).unwrap();
         }
-        assert_eq!(list(&tgz).unwrap()[0].path, "k/x.txt");
+        assert!(list(&tgz).unwrap().iter().any(|e| e.path == "k/x.txt"));
         let dest = smart_extract_dir(&tgz);
         assert_eq!(dest.file_name().unwrap(), "p");
         extract(&tgz, &dest, &mut |_| {}, &|| false).unwrap();
@@ -2681,42 +2459,33 @@ mod tests {
 
     // ------------------------------------------------------------ editing
 
-    fn make_tar_variant(path: &Path, kind: &str, root: &Path) {
+    fn make_tar_variant(path: &Path, kind_str: &str, root: &Path) {
         let items = collect(&[root.to_path_buf()], &[]).unwrap();
-        let mut sink = |_: Progress| {};
-        let mut ctx = CompressCtx {
-            progress: &mut sink,
-            cancelled: &|| false,
-            done: 0,
-            total: 0,
-            last_emit: 0,
-            was_cancelled: false,
-            current: String::new(),
+        let kind = match kind_str {
+            "tar" => Kind::Tar,
+            "tar.gz" => Kind::TarGz,
+            "tar.xz" => Kind::TarXz,
+            "tar.bz2" => Kind::TarBz2,
+            _ => unreachable!(),
         };
         let f = BufWriter::new(File::create(path).unwrap());
-        macro_rules! fill {
-            ($w:expr) => {{
-                let mut tb = tar::Builder::new($w);
-                for i in &items {
-                    tar_put(&mut tb, i, &mut ctx).unwrap();
-                }
-                tb.into_inner().unwrap()
-            }};
-        }
-        match kind {
-            "tar" => fill!(f).flush().unwrap(),
-            "tar.gz" => {
-                fill!(flate2::write::GzEncoder::new(f, flate2::Compression::new(3))).finish().unwrap().flush().unwrap()
-            }
-            "tar.xz" => {
-                fill!(lzma_rust2::XzWriter::new(f, lzma_rust2::XzOptions::with_preset(1)).unwrap())
-                    .finish()
-                    .unwrap()
-                    .flush()
-                    .unwrap()
-            }
-            _ => unreachable!(),
-        }
+        let mut iter = items.iter().map(|item| {
+            Ok(libarchive_ffi::TarWriteEntry {
+                name: item.name.clone(),
+                is_dir: item.is_dir,
+                size: item.size,
+                mtime: item.mtime,
+                mode: item.mode(),
+                symlink: item.link().map(|l| l.to_string_lossy().into_owned()),
+                reader: if item.is_dir || item.link().is_some() {
+                    None
+                } else {
+                    Some(Box::new(File::open(&item.path)?))
+                },
+            })
+        });
+        let mut w = libarchive_ffi::write_tar_kind(kind, &mut iter, f, 5).unwrap();
+        w.flush().unwrap();
     }
 
     fn paths_of(arch: &Path, opts: &Options) -> Vec<String> {
@@ -2827,29 +2596,22 @@ mod tests {
         edit_roundtrip("e.tar.zst", &make_with(Format::TarZst), &Options::default());
     }
 
-    /// tar.bz2 (we don't create it): made here with the tar + bzip2 crates, then the same
+    /// tar.bz2 (we don't create it in UI): made here via libarchive, then the same
     /// list / extract / add / delete round trip as the others.
     #[test]
     fn edit_tar_bz2() {
-        let make = |arch: &Path, root: &Path| {
-            let f = fs::File::create(arch).unwrap();
-            let enc = bzip2::write::BzEncoder::new(f, bzip2::Compression::new(6));
-            let mut b = tar::Builder::new(enc);
-            let name = root.file_name().unwrap().to_string_lossy().into_owned();
-            b.append_dir_all(&name, root).unwrap();
-            b.into_inner().unwrap().finish().unwrap();
-        };
-        edit_roundtrip("e.tar.bz2", &make, &Options::default());
+        edit_roundtrip("e.tar.bz2", &|arch, root| make_tar_variant(arch, "tar.bz2", root), &Options::default());
     }
 
     #[test]
     fn single_bz2_file() {
         let d = tmp("bz2one");
-        let arch = d.join("not defteri.txt.bz2");
+        let raw_file = d.join("not defteri.txt");
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 97) as u8).collect();
-        let mut enc = bzip2::write::BzEncoder::new(fs::File::create(&arch).unwrap(), bzip2::Compression::new(9));
-        std::io::Write::write_all(&mut enc, &data).unwrap();
-        enc.finish().unwrap();
+        fs::write(&raw_file, &data).unwrap();
+        let arch = d.join("not defteri.txt.bz2");
+        let st = std::process::Command::new("/usr/bin/bzip2").arg("-k").arg(&raw_file).status().unwrap();
+        assert!(st.success());
         assert!(is_supported(&arch));
         let out = d.join("çıktı");
         extract(&arch, &out, &mut |_| {}, &|| false).unwrap();

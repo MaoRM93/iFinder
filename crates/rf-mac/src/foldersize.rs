@@ -75,10 +75,15 @@ impl FolderSizeCache {
     }
 
     pub fn get(&self, dir: &Path) -> Option<FolderSize> {
-        let mtime = dir_mtime(dir)?;
-        let map = self.map.lock().unwrap();
-        let e = map.get(&key(dir))?;
-        (!e.provisional && e.mtime == Some(mtime)).then_some(e.size)
+        let (expected, size) = {
+            let map = self.map.lock().unwrap();
+            let entry = map.get(&key(dir))?;
+            if entry.provisional {
+                return None;
+            }
+            (entry.mtime?, entry.size)
+        };
+        (dir_mtime(dir)? == expected).then_some(size)
     }
 
     pub fn provisional(&self, dir: &Path) -> Option<FolderSize> {
@@ -116,6 +121,7 @@ impl FolderSizeCache {
             cur = anc.parent();
         }
         let mut map = self.map.lock().unwrap();
+        self.seq.fetch_add(1, Ordering::Relaxed);
         let before = map.len();
         map.retain(|p, _| *p != k && !p.starts_with(&prefix) && !ancestors.contains(p));
         if map.len() != before {
@@ -124,7 +130,9 @@ impl FolderSizeCache {
     }
 
     pub fn clear(&self) {
-        self.map.lock().unwrap().clear();
+        let mut map = self.map.lock().unwrap();
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        map.clear();
         self.dirty.store(true, Ordering::Relaxed);
     }
 
@@ -145,28 +153,34 @@ impl FolderSizeCache {
     }
 
     /// Where the cache lives: loaded now, written on a timer when something changed.
-    pub fn persist(&self, path: PathBuf) {
-        if let Some(loaded) = read_cache(&path) {
-            for (k, s) in loaded {
-                let mtime = dir_mtime(Path::new(&k));
-                self.insert_at(Path::new(&k), s, mtime, true);
-            }
-        }
-        // what was just read is not a change to write back
-        self.dirty.store(false, Ordering::Relaxed);
+    pub fn persist(&'static self, path: PathBuf) {
         *self.path.lock().unwrap() = Some(path.clone());
-        let me = self as *const FolderSizeCache as usize;
-        std::thread::Builder::new().name("foldersize-save".into()).spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(30));
-            // SAFETY: `shared_cache()` is a process-lifetime `OnceLock`.
-            let cache = unsafe { &*(me as *const FolderSizeCache) };
-            if !cache.dirty.swap(false, Ordering::Relaxed) {
-                continue;
+        std::thread::Builder::new().name("foldersize-save".into()).spawn(move || {
+            if let Some(rows) = read_cache(&path) {
+                let mut restored = HashMap::new();
+                let skip = rows.len().saturating_sub(self.capacity);
+                for (seq, (k, size)) in rows.into_iter().skip(skip).enumerate() {
+                    restored.insert(k, CacheEntry {
+                        mtime: None, size, seq: seq as u64, provisional: true,
+                    });
+                }
+                let mut map = self.map.lock().unwrap();
+                // A measurement, invalidation or clear since launch takes precedence.
+                if self.seq.load(Ordering::Relaxed) == 1 && !self.dirty.load(Ordering::Relaxed) {
+                    self.seq.store(restored.len() as u64 + 1, Ordering::Relaxed);
+                    *map = restored;
+                }
             }
-            if let Some(p) = cache.path.lock().unwrap().clone()
-                && cache.save_to(&p, PERSIST_LIMIT).is_err()
-            {
-                cache.dirty.store(true, Ordering::Relaxed);
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                if !self.dirty.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                if let Some(p) = self.path.lock().unwrap().clone()
+                    && self.save_to(&p, PERSIST_LIMIT).is_err()
+                {
+                    self.dirty.store(true, Ordering::Relaxed);
+                }
             }
         }).ok();
     }
@@ -283,16 +297,28 @@ impl SizeBatch {
             slots: dirs.iter().map(|d| Slot { bytes: AtomicU64::new(0), done: AtomicBool::new(false), seed: shared_cache().provisional(d), result: Mutex::new(None) }).collect(),
             stop: AtomicBool::new(false),
         });
-        for (i, dir) in dirs.into_iter().enumerate() {
+        let dirs = Arc::new(dirs);
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers = dirs.len().min(4);
+        for _ in 0..workers {
             let batch = b.clone();
+            let dirs = dirs.clone();
+            let next = next.clone();
             std::thread::Builder::new().name("foldersize".into()).spawn(move || {
-                let _permit = walk_gate().enter();
-                let mut size = FolderSize::default();
-                walk(&dir, &mut size, &batch);
-                shared_cache().insert(&dir, size);
-                batch.slots[i].bytes.store(size.bytes, Ordering::Relaxed);
-                *batch.slots[i].result.lock().unwrap() = Some(size);
-                batch.slots[i].done.store(true, Ordering::Release);
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(dir) = dirs.get(i) else { break };
+                    if batch.stop.load(Ordering::Relaxed) { break; }
+                    let _permit = walk_gate().enter();
+                    if batch.stop.load(Ordering::Relaxed) { break; }
+                    let mut size = FolderSize::default();
+                    walk(dir, &mut size, &batch);
+                    if batch.stop.load(Ordering::Relaxed) { break; }
+                    shared_cache().insert(dir, size);
+                    batch.slots[i].bytes.store(size.bytes, Ordering::Relaxed);
+                    *batch.slots[i].result.lock().unwrap() = Some(size);
+                    batch.slots[i].done.store(true, Ordering::Release);
+                }
             }).ok();
         }
         b

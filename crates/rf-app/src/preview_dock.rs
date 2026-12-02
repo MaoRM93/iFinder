@@ -205,10 +205,10 @@ impl Workspace {
             return;
         }
         self.preview_dock.height = h;
-        cx.update_global::<crate::settings::Settings, _>(|s, _| s.preview_height = h);
         self.preview_dock.save = Some(cx.spawn(async move |_, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             cx.update(|cx| {
+                cx.update_global::<crate::settings::Settings, _>(|s, _| s.preview_height = h);
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
                 std::thread::spawn(move || snapshot.save());
             });

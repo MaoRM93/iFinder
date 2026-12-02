@@ -333,6 +333,9 @@ impl FolderView {
         // no wider than the room left: a column that no longer fits is hidden
         let most = (f32::from(cur) + self.spare_width(cx)).clamp(f32::from(cur).min(600.), 600.);
         widths[ix] = (f32::from(sw) - (f32::from(e.event.position.x) - sx)).clamp(70., most.max(70.)).round() as u16;
+        if self.props.live.as_ref().is_some_and(|cur| cur.get(ix) == Some(&widths[ix])) {
+            return;
+        }
         self.props.live = Some(widths);
         self.props.save_gen += 1;
         let generation = self.props.save_gen;
@@ -849,6 +852,10 @@ impl FolderView {
             fixed(t!("Oluşturma tarihi"), c.created, |s| s.columns.created = !s.columns.created),
             fixed(t!("Tür"), c.kind, |s| s.columns.kind = !s.columns.kind),
             fixed(t!("Boyut"), c.size, |s| s.columns.size = !s.columns.size),
+            Item::Separator,
+            fixed(t!("Eşitle"), c.sync, |s| s.columns.sync = !s.columns.sync),
+            fixed(t!("Dosya etiketi"), c.tags, |s| s.columns.tags = !s.columns.tags),
+            fixed(t!("Git durumu"), c.git, |s| s.columns.git = !s.columns.git),
         ];
         let chosen = self.props_chosen(cx);
         if !chosen.is_empty() {
@@ -868,12 +875,6 @@ impl FolderView {
                 );
             }
         }
-        items.push(Item::Separator);
-        // (opened after the menu has closed, so the chooser takes the focus the menu gives back)
-        #[cfg(windows)]
-        items.push(Item::action(t!("Diğer sütunlar…"), MenuIcon::Lucide(L::Columns3), |window, cx| {
-            window.defer(cx, crate::prop_chooser::open)
-        }));
         fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);
     }
 

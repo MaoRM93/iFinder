@@ -236,63 +236,28 @@ pub fn save_tracked(cell: &BaselineCell, path: &Path, mine: Table, default_base:
     saved
 }
 
-/// A mutex shared by every process of the user's session that saves this file, so that two saves do not read-modify-write at the
-/// same moment. Waits at most three seconds; if it cannot be had the save goes on without it (the window for a lost change is the few
-/// milliseconds between a read and a rename, against a settings file that would never be saved at all).
-#[cfg(windows)]
-struct FileLock(windows::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl FileLock {
-    fn acquire(path: &Path) -> Option<FileLock> {
-        use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
-        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-        use windows::core::PCWSTR;
-        let key = path.to_string_lossy().to_lowercase();
-        let mut h: u32 = 0x811c_9dc5;
-        for b in key.bytes() {
-            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
-        }
-        let name = rf_mac::wide::wide(format!("Local\\Brysk-settings-{h:08x}"));
-        let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.ok()?;
-        let got = unsafe { WaitForSingleObject(handle, 3_000) };
-        if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
-            Some(FileLock(handle))
-        } else {
-            log::warn!("settings: the save lock could not be had in 3 s; saving without it");
-            let _ = unsafe { CloseHandle(handle) };
-            None
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::ReleaseMutex;
-        unsafe {
-            let _ = ReleaseMutex(self.0);
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
 /// macOS: a `flock` on the settings file itself, held for the read-modify-write.
-#[cfg(not(windows))]
 struct FileLock(std::fs::File);
 
-#[cfg(not(windows))]
 impl FileLock {
     fn acquire(path: &Path) -> Option<FileLock> {
         use std::os::unix::io::AsRawFd;
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(path.with_extension("lock")).ok()?;
-        let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        (r == 0).then_some(FileLock(f))
+        loop {
+            let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+            if r == 0 {
+                return Some(FileLock(f));
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return None;
+            }
+        }
     }
 }
 
-#[cfg(not(windows))]
 impl Drop for FileLock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd;

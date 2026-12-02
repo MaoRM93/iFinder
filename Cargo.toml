@@ -6,7 +6,7 @@ members = [
     "crates/rf-core",
     "crates/rf-archive",
     "crates/rf-player",
-    "crates/rustdecoder",
+    "crates/rf-everything",
 ]
 
 [workspace.package]
@@ -19,7 +19,7 @@ publish = false
 rf-core = { path = "crates/rf-core" }
 rf-mac = { path = "crates/rf-mac" }
 rf-player = { path = "crates/rf-player" }
-rustdecoder = { path = "crates/rustdecoder" }
+rf-everything = { path = "crates/rf-everything" }
 # FilmCraft (MIT OR Apache-2.0): saf Rust kapsayıcı ve kodek çözücüleri, sabit commit.
 filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
@@ -43,24 +43,20 @@ image = { version = "0.25", default-features = false }
 rayon = "1"
 dirs = "6"
 chrono = "0.4"
-natord = "1"
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
 crc32fast = "1"
 regex = "1"
 rf-archive = { path = "crates/rf-archive" }
-tar = { version = "0.4", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 zstd = { version = "0.14", default-features = false, features = ["zstdmt"] }
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "aes-crypto"] }
-sevenz-rust2 = { version = "0.24", default-features = false, features = ["compress", "aes256"] }
 hadris-iso = { version = "3.0.0-rc.3", default-features = false, features = ["std", "sync"] }
 hadris-fs = "3.0.0-rc.3"
 hadris-io = "3.0.0-rc.3"
 hadris-udf = { version = "3.0.0-rc.3", default-features = false, features = ["std", "sync"] }
 hadris-storage = "3.0.0-rc.3"
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "encoder"] }
 
 [profile.dev]
 # Keep debug builds snappy: optimize deps, keep our code debuggable.
@@ -82,10 +78,8 @@ panic = "abort"
 strip = true
 debug = false
 
-# Iterating on optimized builds: release without LTO, incremental. A one-line change in rf-app
-# took 144 s with --release (thin LTO links the two exes) against ~10 s in dev (measured by the
-# rustbuilder session). Speed numbers and published builds still come from --release.
-#   cargo build --profile fast -p rf-app   →   target/fast/rustyfiles.exe
+# Iterating on optimized builds: release without LTO, incremental.
+#   cargo build --profile fast -p rf-app   →   target/fast/ifinder
 [profile.fast]
 inherits = "release"
 lto = false

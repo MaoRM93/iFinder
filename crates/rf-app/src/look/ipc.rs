@@ -12,7 +12,7 @@ pub const APP: &str = "directlook";
 pub fn app_name() -> String {
     match std::env::var("RUSTYFILES_LOOK_INSTANCE") {
         Ok(x) if !x.is_empty() => format!("{APP}-{x}"),
-        _ if cfg!(all(target_os = "macos", debug_assertions)) => format!("{APP}-debug"),
+        _ if cfg!(debug_assertions) => format!("{APP}-debug"),
         _ => APP.to_string(),
     }
 }
@@ -114,9 +114,6 @@ impl ToApp {
 /// directlook(.exe): bu programın yanında (pakette: `Contents/Helpers/DirectLook.app`).
 pub fn exe() -> Option<PathBuf> {
     let me = std::env::current_exe().ok()?;
-    #[cfg(windows)]
-    let p = me.with_file_name("directlook.exe");
-    #[cfg(not(windows))]
     let p = {
         // Brysk.app/Contents/MacOS/Brysk → Contents/Helpers/DirectLook.app/…
         let mut helper = None;
@@ -135,12 +132,10 @@ pub fn exe() -> Option<PathBuf> {
 /// Hiç beklemez: arka planda yapılır.
 pub fn send(msg: Msg, start: bool) {
     std::thread::spawn(move || {
-        #[cfg(target_os = "macos")]
         let _serial = {
             static SEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
             SEND.lock().unwrap_or_else(|e| e.into_inner())
         };
-        #[cfg(target_os = "macos")]
         if start && let Some(exe) = exe() && rf_mac::single_instance::peer_is_stale(&app_name(), &exe) == Some(true) {
             log::info!("directlook: replacing helper from an older build");
             rf_mac::single_instance::send_to(&app_name(), &Msg::Quit.encode());
@@ -179,7 +174,7 @@ mod tests {
     use super::{Msg, ToApp};
     use crate::look::ShowOpts;
 
-    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[cfg(debug_assertions)]
     #[test]
     fn debug_directlook_does_not_use_the_release_channel() {
         assert_ne!(super::app_name(), super::APP);

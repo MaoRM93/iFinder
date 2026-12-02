@@ -6,17 +6,9 @@
 
 /// `text` with its shortcut words in this platform's form.
 pub fn hint(text: &str) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        mac(text)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        text.to_string()
-    }
+    mac(text)
 }
 
-#[cfg(target_os = "macos")]
 fn mac(text: &str) -> String {
     let mut s = text.to_string();
     // Keys whose macOS binding differs from the Explorer one (or which macOS itself owns).
@@ -49,7 +41,7 @@ fn mac(text: &str) -> String {
     if s == "Del" { "⌘⌫".into() } else { s }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::mac;
 

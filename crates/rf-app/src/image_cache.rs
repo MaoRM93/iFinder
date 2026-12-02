@@ -87,41 +87,17 @@ fn forget_pending(thumb_use: &mut HashMap<u64, (u64, usize)>, thumb_cost: &mut u
 /// Queues a picture and returns the stamp its answer will carry. macOS stampes every request
 /// with the pool's generation; the Windows pool keeps no generations (0 is its only stamp).
 fn request_picture(pool: &ThumbPool, make: impl FnOnce() -> Request) -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        pool.request(make())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        pool.request(make());
-        0
-    }
+    pool.request(make())
 }
 
-/// Tells the pool a queued picture is no longer wanted (its slot was evicted). Only macOS has
-/// per-request cancellation; the Windows pool drops the oldest backlog by itself.
+/// Tells the pool a queued picture is no longer wanted (its slot was evicted).
 fn cancel_picture(pool: &ThumbPool, key: u64, stamp: u64) {
-    #[cfg(target_os = "macos")]
-    {
-        pool.cancel(key, stamp);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pool, key, stamp);
-    }
+    pool.cancel(key, stamp);
 }
 
 /// The stamp an answer carries, when the platform has generations (see [`request_picture`]).
 fn answer_stamp(r: &Response) -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        Some(r.token)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = r;
-        None
-    }
+    Some(r.token)
 }
 
 /// The key of a file's picture. The preview pane's picture (made by the pool's urgent lane) has a key space of its own:
@@ -183,10 +159,7 @@ impl ImageCache {
         // (Quick Look and AppKit work happens in other processes, so a few more than the core count
         // keeps the grid filling while one worker waits; still a handful, not one thread per tile.
         // Windows' shell decodes in these threads: keep its old count.)
-        #[cfg(target_os = "macos")]
         let workers = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(2, 6)).unwrap_or(3);
-        #[cfg(not(target_os = "macos"))]
-        let workers = std::thread::available_parallelism().map(|n| (n.get() / 4).clamp(2, 4)).unwrap_or(2);
         let pool = ThumbPool::new(workers, move |r| {
             let _ = tx.unbounded_send(r);
         });
@@ -529,9 +502,10 @@ impl ImageCache {
 fn own_picture(e: &Entry) -> bool {
     #[cfg(target_os = "macos")]
     if e.is_dir() || e.link || e.is_alias() { return true; }
+    if e.link || e.is_alias() { return true; }
     if e.is_dir() {
         // macOS packages carry the application's/plug-in's own icon (NSWorkspace draws it).
-        e.is_package() || folder_has_own_icon(e.attrs)
+        e.is_package() || folder_has_own_icon(e.attrs) || e.name.as_ref() == "此电脑"
     } else {
         has_unique_icon(&e.ext)
     }

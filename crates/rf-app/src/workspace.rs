@@ -212,11 +212,14 @@ pub struct Workspace {
     picker: Option<std::rc::Rc<crate::picker::PickSession>>,
     /// Window width from the last frame (breadcrumb collapsing).
     viewport_w: f32,
+    /// Window height from the last frame (used to avoid re-rendering on pure window moves).
+    viewport_h: f32,
     address_width: f32,
     last_session: Vec<String>,
     /// A tab or pane was opened, closed, moved or navigated: the session key is built again at the
     /// next frame. (It used to be built, with a clone of every pane's path, on every frame.)
     session_dirty: bool,
+    opening_window: bool,
     _bulk_sub: Option<Subscription>,
     _palette_sub: Option<Subscription>,
     /// The FolderEvent subscription of each open pane, so closing a tab drops it with the view
@@ -250,7 +253,7 @@ fn update_jump_list(places: &crate::places::Places) {
         .collect();
     let labels = [t!("Yeni pencere"), t!("Yeni sekme"), t!("Sabitlenenler"), t!("Son klasörler")];
     {
-        let mut last = LAST.lock().unwrap();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_ref() == Some(&(pins.clone(), recent.clone(), labels)) {
             return;
         }
@@ -274,7 +277,7 @@ fn update_jump_list(places: &crate::places::Places) {
         if let Err(e) = rf_mac::jumplist::set(&exe, &tasks, &cats) {
             // (not written: the next look at the places writes it, even when nothing has changed by then)
             if TURN.load(Relaxed) == turn {
-                *LAST.lock().unwrap() = None;
+                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             // one warning in a run of the app: where the list cannot be written at all (a policy), every try would add a line
             if WARNED.swap(true, Relaxed) {
@@ -295,7 +298,6 @@ const JUMP_LIST_SETTLE: std::time::Duration = std::time::Duration::from_millis(4
 /// double click made five windows. 0.8.2 made those five one request; with this a second request is harmless whoever sends it.
 /// Says whether the request is taken care of (see `route_ipc_shown`).
 pub fn show_settings(cx: &mut App) -> bool {
-    #[cfg(target_os = "macos")]
     cx.activate(true);
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (handle, ws) in list.into_iter().rev() {
@@ -476,7 +478,7 @@ fn step_quick_look(forward: bool, cx: &mut App) {
             .ok();
         if let Some(target) = done {
             if let Some((path, e)) = target {
-                *LOOK_FOLLOWED.lock().unwrap() = Some(path.clone());
+                *LOOK_FOLLOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
                 crate::archive_view::look_send(path, e.size, true);
             }
             return;
@@ -506,10 +508,10 @@ static PENDING_NAMED: std::sync::Mutex<Option<crate::settings::NamedSession>> = 
 /// Opens the session saved as `name` in a new window.
 pub fn open_named_session(name: &str, cx: &mut App) {
     let Some(session) = cx.global::<crate::settings::Settings>().saved_sessions.iter().find(|s| s.name == name).cloned() else { return };
-    *PENDING_NAMED.lock().unwrap() = Some(session);
+    *PENDING_NAMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
     crate::open_main_window(None, None, None, cx);
     // (a window that could not open leaves nothing waiting for the next one)
-    PENDING_NAMED.lock().unwrap().take();
+    PENDING_NAMED.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 /// The saved sessions after saving `session`: one of the same name is replaced where it stood, a new name goes at the end.
@@ -562,10 +564,6 @@ pub fn route_ipc(msg: String, cx: &mut App) {
 /// [`route_ipc`], saying whether the request is taken care of: false only when it needed a window and none could be made. The
 /// launch of a second process waits for this answer (see `rf_mac::handover`) and shows the folder itself on false.
 pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
-    // the dock's file search asks this app over the pipe (the dock does not hold the name index), and a window-less start greets it
-    if crate::search_pipe::handle_private(&msg, cx.global::<crate::settings::Settings>().name_index) {
-        return true;
-    }
     if let Some(pipe) = msg.strip_prefix(crate::picker::PICK_PREFIX) {
         crate::picker::begin(pipe.to_string(), cx);
         return true;
@@ -573,7 +571,7 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     match crate::look::ipc::ToApp::decode(&msg) {
         Some(crate::look::ipc::ToApp::LookClosed) => {
             crate::folder_view::QUICK_LOOK_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
-            *LOOK_FOLLOWED.lock().unwrap() = None;
+            *LOOK_FOLLOWED.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return true;
         }
         Some(crate::look::ipc::ToApp::Step(forward)) => {
@@ -587,7 +585,6 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         None => {}
     }
     // File/reveal requests must activate the application as well as ordering its window.
-    #[cfg(target_os = "macos")]
     cx.activate(true);
     if let Some(file) = msg.strip_prefix(SELECT_HERE_PREFIX) {
         if !select_in_open_folder(std::path::Path::new(file), cx) {
@@ -598,12 +595,6 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     if msg.trim() == rf_mac::jumplist::NEW_WINDOW_ARG {
         return crate::open_main_window_made(Some(Location::Home), None, None, cx);
     }
-    if msg.trim() == crate::quick_search::LAUNCH_ARG {
-        crate::quick_search::toggle(cx);
-        return true;
-    }
-    #[cfg(windows)]
-    crate::shell::desktop::open::mark("main: the line to open a place arrived");
     let (loc, select) = parse_launch(&msg);
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (handle, ws) in list.into_iter().rev() {
@@ -621,16 +612,11 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
             })
             .is_ok();
         if ok {
-            #[cfg(windows)]
-            crate::shell::desktop::open::mark("main: the place is open in a new tab and the window asked to come forward");
             return true;
         }
     }
-    *START_SELECT.lock().unwrap() = select;
-    let made = crate::open_main_window_made(Some(loc), None, None, cx);
-    #[cfg(windows)]
-    crate::shell::desktop::open::mark("main: a new window was made for the place");
-    made
+    *START_SELECT.lock().unwrap_or_else(|e| e.into_inner()) = select;
+    crate::open_main_window_made(Some(loc), None, None, cx)
 }
 
 /// Puts a search at the front of the remembered ones (once, whatever its case; ten are kept).
@@ -698,7 +684,6 @@ impl Workspace {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Dosya adı")));
 
         let mut subs = Vec::new();
-        #[cfg(target_os = "macos")]
         subs.push(cx.observe_window_activation(window, |_, window, _| {
             if window.is_window_active() { rf_mac::finder_replace::retry(); }
         }));
@@ -771,7 +756,6 @@ impl Workspace {
             }
             if let InputEvent::Change = ev {
                 let q = input.read(cx).value().to_string();
-                #[cfg(target_os = "macos")]
                 if this.search_mode {
                     this.schedule_search(q, cx);
                     return;
@@ -837,9 +821,19 @@ impl Workspace {
         })
         .detach();
         // the hosted preview (its own window) follows the app window when it moves
-        cx.observe_window_bounds(window, |this: &mut Self, _, cx| {
-            this.preview.update(cx, |pv, _| pv.invalidate_host());
-            cx.notify();
+        cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
+            let has_host = this.preview.update(cx, |pv, _| {
+                let h = pv.has_host();
+                if h {
+                    pv.invalidate_host();
+                }
+                h
+            });
+            let vp = window.viewport_size();
+            let (w, h) = (f32::from(vp.width), f32::from(vp.height));
+            if has_host || (w - this.viewport_w).abs() > 0.5 || (h - this.viewport_h).abs() > 0.5 {
+                cx.notify();
+            }
         })
         .detach();
         let ws = cx.entity().downgrade();
@@ -924,10 +918,12 @@ impl Workspace {
             sidebar_ext_drag: false,
             side_tree: Default::default(),
             picker: None,
-            viewport_w: 1300.,
+            viewport_w: f32::from(window.viewport_size().width),
+            viewport_h: f32::from(window.viewport_size().height),
             address_width: 0.,
             last_session: Vec::new(),
             session_dirty: true,
+            opening_window: true,
             _bulk_sub: None,
             _palette_sub: None,
             _view_subs: Vec::new(),
@@ -935,12 +931,12 @@ impl Workspace {
         };
         match start {
             Some(loc) => {
-                let select = START_SELECT.lock().unwrap().take();
+                let select = START_SELECT.lock().unwrap_or_else(|e| e.into_inner()).take();
                 this.open_tab_selecting(loc, select, window, cx)
             }
             // a saved session asked for by name (`open_named_session`): its tabs, its split panes, its active tab
-            None if PENDING_NAMED.lock().unwrap().is_some() => {
-                let named = PENDING_NAMED.lock().unwrap().take().unwrap_or_default();
+            None if PENDING_NAMED.lock().unwrap_or_else(|e| e.into_inner()).is_some() => {
+                let named = PENDING_NAMED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
                 for t in &named.tabs {
                     this.open_tab(session_place(t), window, cx);
                 }
@@ -977,6 +973,7 @@ impl Workspace {
         // at. WHY: `open_tab` started it for the first tab too, so every new window spent its first third of a second growing its
         // tab and sliding the "+" in (seen frame by frame, 2026-11-16: the folder is listed in the first picture, the tab strip moves
         // for 280 ms more), and the speed test, which waits for the picture to stand still, counted that as "not open yet".
+        this.opening_window = false;
         this.tab_anim = None;
         this
     }
@@ -1161,7 +1158,7 @@ impl Workspace {
     fn new_view(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) -> Entity<FolderView> {
         let places = self.places.clone();
         let images = self.images.clone();
-        let tab = cx.new(|cx| FolderView::new(loc, places, images, cx));
+        let tab = cx.new(|cx| FolderView::new(loc, places, images, self.opening_window, cx));
         if let Some(pk) = self.picker.clone() {
             tab.update(cx, |v, cx| v.set_picking(pk.patterns(), pk.folders_only(), cx));
         }
@@ -1242,7 +1239,7 @@ impl Workspace {
         // slides out from behind it. Purely visual: the tab is already open and usable.
         let animate = crate::settings::animations();
         cx.set_reduce_motion(!animate);
-        if animate {
+        if animate && !self.opening_window {
             self.tab_anim_serial += 1;
             let serial = self.tab_anim_serial;
             self.tab_anim = Some((view, serial));
@@ -1360,6 +1357,7 @@ impl Workspace {
         // the active index may stay the same while the tab under it changes: re-scroll
         self.tab_scrolled_to = None;
         if self.tabs.len() <= 1 {
+            self.save_session(Some(window.window_bounds()), cx);
             window.remove_window();
             return;
         }
@@ -1549,7 +1547,9 @@ impl Workspace {
             let entries = listing.await;
             let _ = this.update_in(cx, |_, window, cx| {
                 let me = cx.entity().downgrade();
-                let folder = MenuIcon::Tinted(L::Folder, crate::theme::kind_color(crate::icons::Category::Folder, true));
+                let folder = crate::folder_view::win11_icon("folder")
+                    .map(MenuIcon::Image)
+                    .unwrap_or_else(|| MenuIcon::Tinted(L::Folder, crate::theme::kind_color(crate::icons::Category::Folder, true)));
                 let items: Vec<Item> = if entries.is_empty() {
                     vec![Item::action(t!("(alt klasör yok)"), MenuIcon::None, |_, _| {}).enabled(false)]
                 } else {
@@ -1571,37 +1571,15 @@ impl Workspace {
         .detach();
     }
 
-    /// Boşluk: DirectLook'a (ayrı süreç) aç/kapat iletisi; macOS'ta varsayılan olarak sistem Quick Look'u açar.
+    /// Space: opens the focused item in macOS system Preview / Quick Look.
     fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
-        use std::sync::atomic::Ordering;
-        if !cx.global::<crate::settings::Settings>().directlook_enabled {
-            #[cfg(target_os = "macos")]
-            if let Some((path, _)) = self.active_tab().read(cx).preview_target() {
-                std::thread::spawn(move || {
-                    if let Err(e) = rf_mac::quick_actions::quick_look(&[path]) {
-                        log::warn!("quick_look: {e:#}");
-                    }
-                });
-            }
-            return;
+        if let Some((path, _)) = self.active_tab().read(cx).preview_target() {
+            std::thread::spawn(move || {
+                if let Err(e) = rf_mac::quick_actions::quick_look(&[path]) {
+                    log::warn!("quick_look: {e:#}");
+                }
+            });
         }
-        let open = crate::folder_view::QUICK_LOOK_OPEN.load(Ordering::Relaxed);
-        let target = self.active_tab().read(cx).preview_target().map(|(p, e)| (p, e.size));
-        match (open, target) {
-            (true, _) => {
-                crate::look::ipc::send(crate::look::ipc::Msg::Close, false);
-                crate::folder_view::QUICK_LOOK_OPEN.store(false, Ordering::Relaxed);
-                *LOOK_FOLLOWED.lock().unwrap() = None;
-            }
-            (false, Some((path, size))) => {
-                *LOOK_FOLLOWED.lock().unwrap() = Some(path.clone());
-                // an item inside an archive is extracted first
-                crate::archive_view::look_send(path, size, false);
-                crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
-            }
-            (false, None) => {}
-        }
-        cx.notify();
     }
 
     fn release_drive(&mut self, letter: char, cx: &mut Context<Self>) {
@@ -1946,14 +1924,6 @@ impl Workspace {
     /// Folder completions for the address text, computed off the UI thread (network paths can
     /// be slow); stale answers are dropped with the task.
     fn update_suggestions(&mut self, text: String, cx: &mut Context<Self>) {
-        // "@pro": the matching folder aliases
-        if text.trim_start().starts_with(crate::aliases::PREFIX) && !text.contains(['\\', '/']) {
-            self._addr_task = None;
-            self.addr_suggest = crate::aliases::matches(&text).into_iter().map(|(_, p)| p).take(8).collect();
-            self.addr_sel = None;
-            cx.notify();
-            return;
-        }
         let expanded = expand_env(text.trim());
         if !rf_mac::complete::completable(&expanded) {
             self.clear_suggestions();
@@ -1991,7 +1961,7 @@ impl Workspace {
             // The separator is the platform's: `\` in Explorer's address bar, `/` on macOS.
             // An app bundle completes to itself: a slash would ask to browse its inside.
             let package = p.file_name().is_some_and(|n| rf_core::is_package_name(&n.to_string_lossy()));
-            let sep = if cfg!(windows) { '\\' } else { '/' };
+            let sep = '/';
             let text = if package {
                 p.to_string_lossy().into_owned()
             } else {
@@ -2032,7 +2002,7 @@ impl Workspace {
         self._live_search = None;
         let root = match self.active_tab().read(cx).location() {
             Location::Search { root, .. } => Some(root.clone()),
-            Location::Home if cfg!(target_os = "macos") => dirs::home_dir(),
+            Location::Home => dirs::home_dir(),
             l => l.path().map(Path::to_path_buf),
         };
         let (false, Some(root)) = (q.is_empty(), root) else { return };
@@ -2041,7 +2011,6 @@ impl Workspace {
         self.focus_active(window, cx);
     }
 
-    #[cfg(target_os = "macos")]
     fn schedule_search(&mut self, q: String, cx: &mut Context<Self>) {
         self._live_search = None;
         let tab = self.active_tab().clone();
@@ -2084,7 +2053,6 @@ impl Workspace {
         ], window, cx);
     }
 
-    #[cfg(target_os = "macos")]
     fn eject_volume(path: PathBuf, cx: &mut App) {
         crate::status_center::start(cx, t!("Diski çıkar").into(), move |_| {
             rf_mac::drives::eject(&path)?;
@@ -2141,7 +2109,6 @@ impl Workspace {
         if !self.editing_address || self.addr_suggest.is_empty() {
             return None;
         }
-        let alias_mode = self.address.read(cx).value().trim_start().starts_with(crate::aliases::PREFIX);
         let mut list = v_flex()
             .absolute()
             .top(px(38.))
@@ -2170,10 +2137,7 @@ impl Workspace {
                     .hover(|s| s.bg(p.hover))
                     .cursor_pointer()
                     .child(Icon::new(L::Folder).size(px(14.)).text_color(p.accent))
-                    .children(alias_mode.then(|| crate::aliases::name_of(path)).flatten().map(|n| {
-                        div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).child(format!("@{n}"))
-                    }))
-                    .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().when(alias_mode, |d| d.text_color(p.text_secondary)).child(path.to_string_lossy().into_owned()))
+                    .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(path.to_string_lossy().into_owned()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -2215,12 +2179,8 @@ impl Workspace {
 
     fn render_titlebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let popups_open = self.popups_open(cx);
-        #[cfg(target_os = "macos")]
         let update_available = self.picker.is_none() && matches!(crate::installer::state(), crate::installer::State::Available(_));
-        #[cfg(target_os = "macos")]
         let content_width = (self.viewport_w - 80. - if update_available { 166. } else { 8. }).max(0.);
-        #[cfg(not(target_os = "macos"))]
-        let content_width = (self.viewport_w - 150.).max(200.);
         let mut tabs = h_flex()
             .id("tabs")
             // content-sized, shrinks (and scrolls) only when there is not enough room, so the
@@ -2283,7 +2243,15 @@ impl Workspace {
                         ))
                     })
                     .when(!active, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
-                    .child(Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(if active { p.accent } else { p.text_secondary }))
+                    .child(if icon == L::Folder {
+                        let kind = tab_dir.as_deref().map(crate::folder_view::win11_kind_for_path).unwrap_or("folder");
+                        match crate::folder_view::win11_icon(kind) {
+                            Some(im) => img(im).size(px(15.)).flex_shrink_0().into_any_element(),
+                            None => Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(if active { p.accent } else { p.text_secondary }).into_any_element(),
+                        }
+                    } else {
+                        Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(if active { p.accent } else { p.text_secondary }).into_any_element()
+                    })
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
                     .child(
                         div()
@@ -2422,9 +2390,8 @@ impl Workspace {
                     .child(tabs)
                     .child(new_tab),
             )
-            .when(cfg!(target_os = "macos"), |bar| {
-                #[cfg(target_os = "macos")]
-                { bar.when(update_available, |bar| bar.child(
+            .when(update_available, |bar| {
+                bar.child(
                     h_flex().w(px(158.)).h_full().flex_shrink_0().items_center().pr_2().child(
                         h_flex().id("titlebar-update").role(Role::Button)
                             .aria_label(crate::i18n::tx("Güncelleme var", "Update available"))
@@ -2437,9 +2404,7 @@ impl Workspace {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(|_, _, cx| { cx.stop_propagation(); crate::installer::check(); cx.refresh_windows(); })
                     )
-                )) }
-                #[cfg(not(target_os = "macos"))]
-                { bar }
+                )
             })
     }
 
@@ -2464,17 +2429,17 @@ impl Workspace {
             return;
         }
         *cur = w;
-        cx.update_global::<crate::settings::Settings, _>(|s, _| {
-            if sidebar {
-                s.sidebar_width = w;
-            } else {
-                s.preview_width = w;
-            }
-        });
-        // write once the drag has settled
+        // write once the drag has settled (avoid broadcasting Settings::update_global on every drag frame)
         self._width_save = Some(cx.spawn(async move |_, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             let _ = cx.update(|cx| {
+                cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                    if sidebar {
+                        s.sidebar_width = w;
+                    } else {
+                        s.preview_width = w;
+                    }
+                });
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
                 std::thread::spawn(move || snapshot.save());
             });
@@ -2520,8 +2485,6 @@ impl Workspace {
     /// The sidebar's folder menu at `at`; `classic`: Windows' own menu (extended verbs) instead of ours.
     fn sidebar_menu_at(&mut self, path: PathBuf, classic: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
-        #[cfg(windows)]
-        use crate::fluent_menu::Sub;
         if classic {
             // the classic Explorer menu, extended verbs included
             let p2 = path.clone();
@@ -2571,21 +2534,20 @@ impl Workspace {
                     let _ = rf_mac::shell::open_terminal(&p);
                 });
             })),
-            #[cfg(target_os = "macos")]
             if self.places.read(cx).drives.iter().any(|d| d.root == path && d.root.parent() == Some(Path::new("/Volumes"))) {
                 Item::action(t!("Diski çıkar"), MenuIcon::Lucide(L::LogOut), with(|_, p, _, cx| Self::eject_volume(p, cx))).hint("Cmd+E")
             } else {
                 Item::Separator
             },
-            // our Properties window (a drive gets its own page there)
-            Item::action(if cfg!(target_os = "macos") { t!("Bilgi Al") } else { t!("Özellikler") }, MenuIcon::Lucide(L::Info), with(|ws, p, _, cx| {
-                crate::properties_view::open(vec![p], ws.images.clone(), cx);
+            // System Get Info window
+            Item::action(t!("Bilgi Al"), MenuIcon::Lucide(L::Info), with(|_, p, _, _| {
+                std::thread::spawn(move || {
+                    if let Err(e) = rf_mac::shell::show_info(&[p]) {
+                        log::warn!("show_info: {e:#}");
+                    }
+                });
             }))
             .hint("Alt+Enter"),
-            #[cfg(windows)]
-            Item::Separator,
-            #[cfg(windows)]
-            Item::Sub { label: t!("Diğer seçenekleri göster").into(), icon: MenuIcon::Lucide(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None } },
         ];
         // a drive can be taken off the lists of places (it comes back from Settings > Files and folders)
         let mut items = items;
@@ -2632,10 +2594,14 @@ impl Workspace {
                 })),
                 Quick::new(
                     L::Info,
-                    if cfg!(target_os = "macos") { t!("Bilgi Al  (Cmd+I)") } else { t!("Özellikler  (Alt+Enter)") },
+                    t!("Bilgi Al  (Cmd+I)"),
                     true,
-                    with(|ws, p, _, cx| {
-                        crate::properties_view::open(vec![p], ws.images.clone(), cx)
+                    with(|_, p, _, _| {
+                        std::thread::spawn(move || {
+                            if let Err(e) = rf_mac::shell::show_info(&[p]) {
+                                log::warn!("show_info: {e:#}");
+                            }
+                        });
                     }),
                 ),
             ]
@@ -2657,7 +2623,7 @@ impl Workspace {
             vec![
                 crate::prompt::Button::new(t!("Yeniden adlandır"), crate::prompt::Kind::Primary, move |text, _, cx| {
                     let value = text.unwrap_or_default();
-                    let name = if cfg!(windows) { value.trim().to_string() } else { value.to_string() };
+                    let name = value.to_string();
                     rf_core::rename::validate(&name).map_err(|e| e.to_string())?;
                     if name == old {
                         return Ok(());
@@ -2715,6 +2681,10 @@ impl Workspace {
 
     /// Folders dropped on the sidebar's pin area get pinned (files are ignored, as in Explorer).
     fn pin_dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        self.pin_dropped_at(paths, None, cx);
+    }
+
+    fn pin_dropped_at(&mut self, paths: &ExternalPaths, index: Option<usize>, cx: &mut Context<Self>) {
         self.sidebar_ext_drag = false;
         let dirs: Vec<PathBuf> = paths
             .paths()
@@ -2726,10 +2696,17 @@ impl Workspace {
             return;
         }
         let mut list = self.current_pins(cx);
+        let mut insert_at = index.unwrap_or(list.len()).min(list.len());
         for d in dirs {
-            if !list.contains(&d) {
-                list.push(d);
+            if let Some(old_ix) = list.iter().position(|p| p == &d) {
+                list.remove(old_ix);
+                if old_ix < insert_at {
+                    insert_at = insert_at.saturating_sub(1);
+                }
             }
+            let pos = insert_at.min(list.len());
+            list.insert(pos, d);
+            insert_at = pos + 1;
         }
         crate::settings::update(cx, |s| s.pinned = Some(list));
         self.places.update(cx, |p, cx| p.refresh(cx));
@@ -3025,6 +3002,7 @@ impl Workspace {
                 .items_center()
                 .rounded(theme::RADIUS_SM)
                 .text_sm()
+                .font_weight(FontWeight::NORMAL)
                 .text_color(if enabled { p.text } else { p.text_tertiary })
                 .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx)))
                 .child(crate::dual_icons::render(icon, px(16.), enabled, p.dark, None))
@@ -3103,7 +3081,7 @@ impl Workspace {
                     .when(!filter_on, |d| d.hover(|s| s.bg(p.hover)))
                     .when(in_folder, |d| d.on_click(cx.listener(|this, _, window, cx| this.toggle_filter_bar(window, cx))))
                     .when(!in_folder, |d| d.text_color(p.text_tertiary))
-                    .child(crate::dual_icons::render(L::ListFilter, px(16.), in_folder, p.dark, None))
+                    .child(crate::dual_icons::render(L::ListFilter, px(15.), in_folder, p.dark, None))
             }))
             .children(on("sort").then(|| drop("cb-sort", L::ArrowUpDown, None, "Sırala ve gruplandır", in_folder, cx, |_, _| crate::ctx_menu::BarMenu::Sort)))
             .children(on("view").then(|| {
@@ -3122,7 +3100,7 @@ impl Workspace {
                     .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Önizleme bölmesi  (Alt+P)")).build(w, cx))
                     .when(preview_open, |d| d.bg(p.selection).text_color(p.accent))
                     .when(!preview_open, |d| d.hover(|s| s.bg(p.hover)))
-                    .child(Icon::new(L::PanelRight).size(px(16.)))
+                    .child(Icon::new(L::PanelRight).size(px(15.)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_preview(cx);
                     }))
@@ -3291,22 +3269,14 @@ impl Workspace {
                     .flex_shrink_0()
                     .child({
                         let sz = px(if rail { 20. } else { 18. });
-                        let is_apps = target3.path().is_some_and(|path| {
-                            path == Path::new("/Applications")
-                                || dirs::home_dir().is_some_and(|h| path == h.join("Applications"))
-                        });
+                        let kind = target3.path().map(crate::folder_view::win11_kind_for_path);
+                        let is_apps = kind == Some("apps");
                         let is_tag = matches!(target3, Location::Tag(_));
                         let is_pinned = target3.path().is_some_and(|path| {
                             self.places.read(cx).pinned.iter().any(|f| f.path == path)
                         });
-                        let custom = if is_pinned {
-                            let kind = target3.path().map(crate::folder_view::win11_kind_for_path).unwrap_or("folder");
-                            static PIN_ICONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, Option<std::sync::Arc<RenderImage>>>>> = std::sync::OnceLock::new();
-                            let mut cache = PIN_ICONS.get_or_init(Default::default).lock().unwrap();
-                            cache.entry(kind).or_insert_with(|| {
-                                rf_mac::file_icons::win11_quick_icon(kind)
-                                    .and_then(|b| crate::image_cache::to_render_image(&b))
-                            }).clone()
+                        let custom = if is_pinned || kind == Some("icloud") {
+                            crate::folder_view::win11_icon(kind.unwrap_or("folder"))
                         } else if is_apps {
                             static APP_ICON_LIGHT: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
                             static APP_ICON_DARK: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
@@ -3323,7 +3293,7 @@ impl Workspace {
                                 | (((rgba.g * 255.0).round() as u32) << 8)
                                 | ((rgba.b * 255.0).round() as u32);
                             let map = TAG_ICONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-                            let mut guard = map.lock().unwrap();
+                            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
                             guard
                                 .entry(key)
                                 .or_insert_with(|| {
@@ -3465,68 +3435,83 @@ impl Workspace {
             p,
             cx,
         ));
-        // dropping folders on the header pins them
-        col = col.child(
-            div()
-                .id("sb-pin-header")
-                .rounded(theme::RADIUS_SM)
-                .child(header(t!("Sabitlenenler")))
-                .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.pin_dropped(paths, cx))),
-        );
+        let hidden = cx.global::<crate::settings::Settings>().sidebar_hidden.clone();
+        let shown = |k: &str| !hidden.iter().any(|h| h == k);
         let accent = p.accent;
         // the open folder is already a selected row of the sidebar (a pinned folder or a drive): the tree draws no second selection
-        let mut shown_elsewhere = pinned.iter().any(|f| cur == Location::Path(f.path.clone()));
-        for (i, f) in pinned.into_iter().enumerate() {
-            let loc = Location::Path(f.path.clone());
-            let active = cur == loc;
-            let title = f.title;
-            let drag = PinDrag { ix: i, path: f.path.clone(), title: title.clone().into() };
-            let target_path = f.path.clone();
-            let item = self.sidebar_item(("sb-pin", i).into(), f.icon, p.accent, title, loc, active, None, p, cx);
-            // drag a pin onto another to reorder
+        let mut shown_elsewhere = shown("pinned") && pinned.iter().any(|f| cur == Location::Path(f.path.clone()));
+        if shown("pinned") {
+            // dropping folders on the header pins them at the top
             col = col.child(
                 div()
-                    .id(("sb-pin-wrap", i))
-                    .on_drag(drag, |d: &PinDrag, _, _, cx| cx.new(|_| d.clone()))
-                    .drag_over::<PinDrag>(move |s, d: &PinDrag, _, _| {
-                        // moving down inserts after the target, moving up before it
-                        if d.ix < i { s.border_b_2().border_color(accent) } else { s.border_t_2().border_color(accent) }
-                    })
-                    .on_drop(cx.listener(move |this, d: &PinDrag, _, cx| this.move_pin(&d.path, &target_path, cx)))
-                    .child(item),
-            );
-        }
-        if ext_drag {
-            col = col.child(
-                h_flex()
-                    .id("sb-pin-drop")
-                    .min_h(px(32.))
-                    .px_2()
-                    .gap_2()
-                    .items_center()
+                    .id("sb-pin-header")
                     .rounded(theme::RADIUS_SM)
-                    .border_1()
-                    .border_dashed()
-                    .border_color(p.divider)
-                    .text_sm()
-                    .text_color(p.text_tertiary)
-                    .child(Icon::new(L::Pin).size(px(16.)).flex_shrink_0())
-                    .when(!rail, |d| d.child(t!("Sabitlemek için buraya bırakın")))
-                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg).border_color(drop_border))
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.pin_dropped(paths, cx))),
+                    .child(header(t!("Sabitlenenler")))
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.pin_dropped_at(paths, Some(0), cx))),
             );
+            for (i, f) in pinned.into_iter().enumerate() {
+                if ext_drag {
+                    col = col.child(
+                        div()
+                            .id(("sb-pin-slot", i))
+                            .h(px(6.))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .rounded_full()
+                            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(accent))
+                            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| this.pin_dropped_at(paths, Some(i), cx))),
+                    );
+                }
+                let loc = Location::Path(f.path.clone());
+                let active = cur == loc;
+                let title = f.title;
+                let drag = PinDrag { ix: i, path: f.path.clone(), title: title.clone().into() };
+                let target_path = f.path.clone();
+                let item = self.sidebar_item(("sb-pin", i).into(), f.icon, p.accent, title, loc, active, None, p, cx);
+                // drag a pin onto another to reorder
+                col = col.child(
+                    div()
+                        .id(("sb-pin-wrap", i))
+                        .on_drag(drag, |d: &PinDrag, _, _, cx| cx.new(|_| d.clone()))
+                        .drag_over::<PinDrag>(move |s, d: &PinDrag, _, _| {
+                            // moving down inserts after the target, moving up before it
+                            if d.ix < i { s.border_b_2().border_color(accent) } else { s.border_t_2().border_color(accent) }
+                        })
+                        .on_drop(cx.listener(move |this, d: &PinDrag, _, cx| this.move_pin(&d.path, &target_path, cx)))
+                        .child(item),
+                );
+            }
+            if ext_drag {
+                col = col.child(
+                    h_flex()
+                        .id("sb-pin-drop")
+                        .min_h(px(32.))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme::RADIUS_SM)
+                        .border_1()
+                        .border_dashed()
+                        .border_color(p.divider)
+                        .text_sm()
+                        .text_color(p.text_tertiary)
+                        .child(Icon::new(L::Pin).size(px(16.)).flex_shrink_0())
+                        .when(!rail, |d| d.child(t!("Sabitlemek için buraya bırakın")))
+                        .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg).border_color(drop_border))
+                        .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.pin_dropped(paths, cx))),
+                );
+            }
         }
         // the folder tree stands right under the pinned folders, above the drives and the tags (where the user asked for it: the
         // tree is what one works in, the drives and tags are looked at less often)
-        let hidden = cx.global::<crate::settings::Settings>().sidebar_hidden.clone();
-        let shown = |k: &str| !hidden.iter().any(|h| h == k);
         // (with the folder tree on, the drives are the tree's roots: the user found the second list of them needless)
         let drives = if shown("drives") && !self.shows_tree(rail) { drives } else { Vec::new() };
         shown_elsewhere |= drives.iter().any(|d| cur == Location::Path(d.root.clone()));
         col = self.append_tree(col, &cur, shown_elsewhere, rail, p, cx);
         if !drives.is_empty() {
-            col = col.child(header(if cfg!(target_os = "macos") { t!("Birimler") } else { t!("Sürücüler") }));
+            col = col.child(header(t!("Birimler")));
         }
         for (i, d) in drives.into_iter().enumerate() {
             let loc = Location::Path(d.root.clone());
@@ -3584,7 +3569,7 @@ impl Workspace {
         }
         let cloud = self.places.read(cx).cloud.clone();
         if !cloud.is_empty() && shown("cloud") {
-            col = col.child(header(if cfg!(target_os = "macos") { t!("Bulut") } else { t!("Bulut ve Linux") }));
+            col = col.child(header(t!("Bulut")));
             for (i, c) in cloud.into_iter().enumerate() {
                 let loc = Location::Path(c.path.clone());
                 let active = cur == loc;
@@ -3707,7 +3692,7 @@ impl Workspace {
             "sb-recycle".into(),
             L::Trash,
             p.text_secondary,
-            if cfg!(target_os = "macos") { t!("Çöp Sepeti") } else { t!("Geri Dönüşüm Kutusu") }.into(),
+            t!("Çöp Sepeti").into(),
             Location::RecycleBin,
             cur == Location::RecycleBin,
             None,
@@ -3809,9 +3794,6 @@ impl Workspace {
         });
         // The renderer badge and the timings are the Windows hybrid renderer's; macOS always
         // uses one renderer, so an old settings file cannot bring the badge back.
-        #[cfg(windows)]
-        let perf = cx.global::<crate::settings::Settings>().show_perf_info;
-        #[cfg(not(windows))]
         let perf = false;
         h_flex()
             .h(px(32.))
@@ -3978,11 +3960,6 @@ fn tooltip_text(id: &str) -> &'static str {
 /// Opens `dir` in the user's editor (`ide` path, else VS Code's `code` launcher).
 pub fn open_in_ide(dir: PathBuf, ide: String) {
     std::thread::spawn(move || {
-        #[cfg(windows)]
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        #[cfg(windows)]
-        use std::os::windows::process::CommandExt;
-        #[cfg(target_os = "macos")]
         let r = {
             // A .app is a bundle, not an executable: `open -a` starts it (and brings it forward).
             // "automatic" takes the first editor installed in /Applications, else `code` on the PATH.
@@ -3996,20 +3973,6 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
             } else {
                 std::process::Command::new(&program).arg(&dir).spawn()
             }
-        };
-        #[cfg(not(target_os = "macos"))]
-        let r = if ide.is_empty() {
-            // "automatic": the first of the editors we know that is installed (`rf_mac::editors`; looked for here, on this thread)
-            match rf_mac::editors::installed().first() {
-                Some(editor) => std::process::Command::new(&editor.exe).arg(&dir).spawn(),
-                // none of them: `code` on the PATH, as it always was (a .cmd launcher: through cmd, without a console window)
-                #[cfg(windows)]
-                None => std::process::Command::new("cmd").args(["/c", "code", "."]).current_dir(&dir).creation_flags(CREATE_NO_WINDOW).spawn(),
-                #[cfg(not(windows))]
-                None => std::process::Command::new("code").arg(".").current_dir(&dir).spawn(),
-            }
-        } else {
-            std::process::Command::new(&ide).arg(&dir).spawn()
         };
         if let Err(e) = r {
             log::warn!("open in editor: {e}");
@@ -4101,12 +4064,6 @@ mod breadcrumb_width_tests {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn icloud_drive_root() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join("Library/Mobile Documents/com~apple~CloudDocs"))
-}
-
-#[cfg(target_os = "macos")]
 fn breadcrumbs_with_icloud(path: &Path, icloud_root: Option<&Path>) -> Vec<(String, Location)> {
     if let Some(root) = icloud_root
         && let Ok(rest) = path.strip_prefix(root)
@@ -4131,12 +4088,7 @@ fn breadcrumbs_with_icloud(path: &Path, icloud_root: Option<&Path>) -> Vec<(Stri
 
 /// "C:\Users\x" → [("C:", C:\), ("Users", C:\Users), ("x", C:\Users\x)]
 fn breadcrumbs(path: &Path) -> Vec<(String, Location)> {
-    #[cfg(target_os = "macos")]
-    {
-        return breadcrumbs_with_icloud(path, icloud_drive_root().as_deref());
-    }
-    #[cfg(not(target_os = "macos"))]
-    breadcrumbs_plain(path)
+    breadcrumbs_with_icloud(path, crate::places::icloud_drive_root())
 }
 
 fn breadcrumbs_plain(path: &Path) -> Vec<(String, Location)> {
@@ -4174,12 +4126,6 @@ fn parse_location(text: &str) -> Option<Location> {
     // Environment variables like %USERPROFILE%
     let expanded = expand_env(t);
     let mut p = PathBuf::from(&expanded);
-    if expanded.starts_with(crate::aliases::PREFIX) {
-        // "@name\sub": a folder alias; unknown names fall through as a plain path
-        if let Some(r) = crate::aliases::resolve(&expanded) {
-            p = PathBuf::from(r);
-        }
-    }
     if expanded.len() == 2 && expanded.ends_with(':') {
         p = PathBuf::from(format!("{expanded}\\"));
     }
@@ -4187,9 +4133,6 @@ fn parse_location(text: &str) -> Option<Location> {
 }
 
 fn expand_env(s: &str) -> String {
-    if let Some(r) = crate::aliases::resolve(s) {
-        return r;
-    }
     let mut out = String::new();
     let mut rest = s;
     while let Some(start) = rest.find('%') {
@@ -4426,7 +4369,9 @@ impl Render for Workspace {
                 }
             }
         }
-        self.viewport_w = f32::from(window.viewport_size().width);
+        let vp = window.viewport_size();
+        self.viewport_w = f32::from(vp.width);
+        self.viewport_h = f32::from(vp.height);
         // (the tab strip's selected tab and "+" button are lenses over glass; they claim them while the strip is built)
         let glass_on = self.glass_shown && self.glass_hwnd != 0;
         self.tab_lens = glass_on;
@@ -4623,14 +4568,14 @@ impl Render for Workspace {
         let pane_shown = self.preview_open && self.compact.is_none() && room_for_preview && self.active_tab().read(cx).location().path().is_some();
         // the hosted preview handler is a separate window: hide it whenever something of ours
         // could be under it (pane closed, a dialog or the Status Center open, palette, bulk rename)
-        let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx);
+        let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || crate::prop_chooser::is_open(window, cx);
         let covered = !pane_shown || overlay_open || self.quick_look.is_some();
         self.preview.update(cx, |pv, _| pv.set_occluded(covered));
         // Hızlı Bakış penceresi uygulamadan açıldıysa odaktaki öğeyi izler (oklar burada çalışır)
         let look_open = crate::folder_view::QUICK_LOOK_OPEN.load(std::sync::atomic::Ordering::Relaxed);
         if look_open && window.is_window_active() {
             if let Some((path, e)) = self.active_tab().read(cx).preview_target() {
-                let mut last = LOOK_FOLLOWED.lock().unwrap();
+                let mut last = LOOK_FOLLOWED.lock().unwrap_or_else(|e| e.into_inner());
                 if last.as_ref() != Some(&path) {
                     *last = Some(path.clone());
                     crate::archive_view::look_send(path, e.size, true);
@@ -4743,7 +4688,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.with_tab(cx, |v, cx| v.forward(cx))))
             .on_action(cx.listener(|this, _: &GoUp, _, cx| this.with_tab(cx, |v, cx| v.up(cx))))
             .on_action(cx.listener(|this, _: &GoHome, window, cx| {
-                let loc = if cfg!(target_os = "macos") { dirs::home_dir().map(Location::Path).unwrap_or(Location::Home) } else { Location::Home };
+                let loc = dirs::home_dir().map(Location::Path).unwrap_or(Location::Home);
                 this.navigate(loc, window, cx)
             }))
             .on_action(cx.listener(|this, _: &GoToFolder, window, cx| this.go_to_folder(window, cx)))
@@ -4753,12 +4698,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoApplications, w, cx| this.navigate(Location::Path(PathBuf::from("/Applications")), w, cx)))
             .on_action(cx.listener(|this, _: &GoUtilities, w, cx| this.navigate(Location::Path(PathBuf::from("/System/Applications/Utilities")), w, cx)))
             .on_action(cx.listener(|this, _: &EjectVolume, _, cx| {
-                #[cfg(target_os = "macos")]
                 if let Some(path) = this.active_tab().read(cx).selection_paths().into_iter().next().or_else(|| this.active_tab().read(cx).location().path().map(Path::to_path_buf)) {
                     Self::eject_volume(path, cx);
                 }
-                #[cfg(not(target_os = "macos"))]
-                let _ = this;
             }))
             .on_action(cx.listener(|_, _: &HideApp, _, cx| cx.hide()))
             .on_action(cx.listener(|_, _: &HideOthers, _, cx| cx.hide_other_apps()))
@@ -4826,12 +4768,6 @@ impl Render for Workspace {
                 let dark = crate::theme::Palette::for_window(window).dark;
                 crate::settings::update(cx, |s| s.theme = if dark { ThemePref::Light } else { ThemePref::Dark });
             }))
-            .on_action(cx.listener(|this, _: &OrganizeFolder, window, cx| {
-                match this.active_tab().read(cx).location().path().map(Path::to_path_buf) {
-                    Some(dir) => crate::organizer::organize_folder(dir, window, cx),
-                    None => crate::organizer::not_a_folder(window, cx),
-                }
-            }))
             .on_action(cx.listener(|this, _: &OpenInIde, _, cx| {
                 if let Some(dir) = this.active_tab().read(cx).location().path().map(Path::to_path_buf) {
                     let ide = cx.global::<crate::settings::Settings>().ide_path.clone();
@@ -4851,12 +4787,6 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, window, _| this.toggle_always_on_top(window)))
             .on_action(cx.listener(|this, _: &ToggleCompactOverlay, window, cx| this.toggle_compact(window, cx)))
-            .on_action(cx.listener(|this, _: &GoToFolderAlias, window, cx| {
-                // Files: the address box opens with "@" and lists the aliases
-                this.begin_address_edit(window, cx);
-                this.address.update(cx, |s, cx| s.set_value("@", window, cx));
-                this.update_suggestions("@".into(), cx);
-            }))
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| this.toggle_palette(window, cx)))
             .on_action(cx.listener(|this, _: &GoSettings, window, cx| this.navigate(Location::Settings, window, cx)))
             .on_action(cx.listener(|this, _: &GoRecycleBin, window, cx| this.navigate(Location::RecycleBin, window, cx)))
@@ -4959,11 +4889,11 @@ impl Render for Workspace {
             .children(crate::status_center::update_toast(&p, self.picker.is_some()))
             .children(quick_look_layer)
             .children(self.palette.clone())
+            .when(crate::fluent_menu::current(window, cx).is_some(), |d| d.child(div().id("menu-occlude").absolute().inset_0().occlude()))
             .children(crate::fluent_menu::current(window, cx))
             .children(crate::prompt::current(window, cx))
             .children(crate::prop_chooser::overlay(window, cx))
             .children(crate::conflict_dialog::current(window, cx))
-            .children(crate::organizer::overlay(window, cx))
             .children(self.bulk.clone().map(|br| {
                 div()
                     .absolute()
@@ -5022,7 +4952,6 @@ mod tests {
         assert_eq!(parse_location("d:"), Some(Location::Path(PathBuf::from(r"d:\"))));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn icloud_drive_breadcrumbs_match_full_prefix_only() {
         let root = Path::new("/Users/admin/Library/Mobile Documents/com~apple~CloudDocs");

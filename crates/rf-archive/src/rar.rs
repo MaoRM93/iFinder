@@ -50,6 +50,7 @@ pub fn needs_password(path: &Path) -> Result<bool> {
     }
 }
 
+#[allow(dead_code)]
 pub fn extract(
     path: &Path,
     dest: &Path,

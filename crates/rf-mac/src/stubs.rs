@@ -947,7 +947,7 @@ pub mod apps {
                 }
             }
         }
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by_cached_key(|app| app.name.to_lowercase());
         Ok(out)
     }
 
@@ -1313,34 +1313,6 @@ pub mod sysparams {
     /// macOS always animates windows; the app's own switch is the one that matters.
     pub fn client_area_animation() -> bool {
         true
-    }
-}
-
-pub mod nameindex {
-    use std::path::{Path, PathBuf};
-
-    pub fn set_excluded(dirs: &[PathBuf]) {
-        crate::indexer::set_excluded(dirs);
-    }
-
-    pub fn default_excluded_names() -> &'static [&'static str] {
-        crate::indexer::default_excluded_names()
-    }
-
-    pub fn status() -> Vec<(PathBuf, u8, usize)> {
-        crate::indexer::status().into_iter().map(|(root, state, live, _)| (root, state as u8, live)).collect()
-    }
-
-    pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
-        crate::indexer::start(roots, dir);
-    }
-
-    pub fn stop() {
-        crate::indexer::stop();
-    }
-
-    pub fn search(pattern: &str, under: &Path, include_hidden: bool, max: usize) -> Option<Vec<PathBuf>> {
-        crate::indexer::search(pattern, under, include_hidden, max)
     }
 }
 

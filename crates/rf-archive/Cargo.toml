@@ -7,14 +7,10 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-tar.workspace = true
 flate2.workspace = true
 zstd.workspace = true
-bzip2 = "0.6"
 crc32fast.workspace = true
 zip.workspace = true
-sevenz-rust2.workspace = true
-lzma-rust2.workspace = true
 # our archive engine (crates.io/crates/rarchive, github.com/gelenmedya/rarchive)
 rarchive = "0.1"
 hadris-iso.workspace = true

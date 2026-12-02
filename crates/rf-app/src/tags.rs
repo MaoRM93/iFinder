@@ -1,5 +1,5 @@
-//! Tags as a GPUI global, persisted to the app's settings folder (`tags.json`); on macOS a
-//! tag is also written to the Finder's `_kMDItemUserTags` attribute.
+//! Tags as a GPUI global, backed directly by macOS Finder's `_kMDItemUserTags` xattrs.
+//! The in-memory `TagStore` acts as a live cache synced bidirectionally with Finder tags.
 
 use std::path::PathBuf;
 
@@ -9,51 +9,25 @@ use rf_core::tags::TagStore;
 pub struct Tags(pub TagStore);
 impl Global for Tags {}
 
-fn path() -> Option<PathBuf> {
-    crate::settings::app_dir().map(|d| d.join("tags.json"))
-}
-
 pub fn load() -> Tags {
-    Tags(path().map(|p| TagStore::load(&p)).unwrap_or_default())
+    Tags(TagStore::default())
 }
 
 pub fn update(cx: &mut App, f: impl FnOnce(&mut TagStore)) {
     // The paths tagged before: an item whose last tag goes away leaves `items`, and its
     // Finder attribute must go too (it would otherwise keep showing the old tag). Only the
     // keys and paths are kept, not a second copy of the whole store.
-    #[cfg(target_os = "macos")]
     let before: Vec<(String, PathBuf)> =
         cx.global::<Tags>().0.items.iter().map(|(k, v)| (k.clone(), v.path.clone())).collect();
     cx.update_global::<Tags, _>(|t, _| f(&mut t.0));
-    // One snapshot for the file and the Finder attribute writer (they share it, instead of
-    // each taking its own copy of every tagged path).
     let snapshot = std::sync::Arc::new(cx.global::<Tags>().0.clone());
-    #[cfg(target_os = "macos")]
-    write_finder(before, snapshot.clone());
-    #[cfg(not(target_os = "macos"))]
-    write_finder(snapshot.clone());
-    save_snapshot(snapshot);
+    write_finder(before, snapshot);
     cx.refresh_windows();
-}
-
-fn save_snapshot(snapshot: std::sync::Arc<TagStore>) {
-    std::thread::spawn(move || {
-        if let Some(p) = path() {
-            if let Err(e) = snapshot.save(&p) {
-                log::warn!("tags save: {e}");
-            }
-        }
-    });
-}
-
-fn persist(cx: &App) {
-    save_snapshot(std::sync::Arc::new(cx.global::<Tags>().0.clone()));
 }
 
 // ---------------------------------------------------------------- Finder tags (macOS)
 
 /// The Finder's tag colours, by index (1 grey … 7 orange), with the app's palette colours.
-#[cfg(target_os = "macos")]
 const FINDER_COLORS: [(u8, u32); 7] = [
     (1, 0x8E8E93),
     (2, 0x30D158),
@@ -64,7 +38,6 @@ const FINDER_COLORS: [(u8, u32); 7] = [
     (7, 0xFF9F0A),
 ];
 
-#[cfg(target_os = "macos")]
 fn finder_index(color: u32) -> u8 {
     let d = |a: u32, b: u32| {
         let (ar, ag, ab) = ((a >> 16) & 0xFF, (a >> 8) & 0xFF, a & 0xFF);
@@ -74,14 +47,12 @@ fn finder_index(color: u32) -> u8 {
     FINDER_COLORS.iter().min_by_key(|(_, c)| d(*c, color)).map(|(i, _)| *i).unwrap_or(6)
 }
 
-#[cfg(target_os = "macos")]
 fn finder_color(index: u8) -> u32 {
     FINDER_COLORS.iter().find(|(i, _)| *i == index).map(|(_, c)| *c).unwrap_or(0xC7C7CC)
 }
 
 /// Writes every tagged item's tags to the Finder's `_kMDItemUserTags` attribute, and clears the
 /// attribute of items that had tags before and have none now (a removed last tag, a deleted tag).
-#[cfg(target_os = "macos")]
 fn write_finder(before: Vec<(String, PathBuf)>, store: std::sync::Arc<TagStore>) {
     std::thread::spawn(move || {
         for item in store.items.values() {
@@ -105,12 +76,8 @@ fn write_finder(before: Vec<(String, PathBuf)>, store: std::sync::Arc<TagStore>)
     });
 }
 
-#[cfg(not(target_os = "macos"))]
-fn write_finder(_store: std::sync::Arc<TagStore>) {}
-
-/// Merges the Finder tags of `paths` into the app's tags (so a tag given in Finder shows in
-/// the tag menu and the tag views). Capped: a menu on a thousand files stays quick.
-#[cfg(target_os = "macos")]
+/// Syncs the Finder tags of `paths` into the in-memory cache (both additions and removals
+/// made in Finder). Capped: a menu on a thousand files stays quick.
 pub fn import_finder(cx: &mut App, paths: &[std::path::PathBuf]) {
     let paths: Vec<_> = paths.iter().take(200).cloned().collect();
     let work = cx.background_spawn(async move {
@@ -125,23 +92,30 @@ pub fn import_finder(cx: &mut App, paths: &[std::path::PathBuf]) {
             let mut changed = false;
             cx.update_global::<Tags, _>(|t, _| {
                 for (p, tags) in records {
+                    let mut live_ids = Vec::with_capacity(tags.len());
                     for (name, index) in tags {
                         let id = t.0.defs.iter().find(|d| d.name.eq_ignore_ascii_case(&name))
                             .map(|d| d.id).unwrap_or_else(|| t.0.add(&name, finder_color(index)));
+                        live_ids.push(id);
                         if !t.0.has(&p, id) {
                             t.0.toggle(std::slice::from_ref(&p), id);
                             changed = true;
                         }
                     }
+                    // Remove tags that were cleared externally in Finder.
+                    let stale: Vec<u32> = t.0.tags_of(&p).iter().copied().filter(|id| !live_ids.contains(id)).collect();
+                    for id in stale {
+                        t.0.toggle(std::slice::from_ref(&p), id);
+                        changed = true;
+                    }
                 }
             });
-            if changed { persist(cx); }
+            if changed {
+                cx.refresh_windows();
+            }
         });
     }).detach();
 }
-
-#[cfg(not(target_os = "macos"))]
-pub fn import_finder(_cx: &mut App, _paths: &[std::path::PathBuf]) {}
 
 pub fn color(c: u32) -> Hsla {
     rgb(c).into()

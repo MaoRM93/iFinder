@@ -4,15 +4,11 @@
 //! (ignore rules, submodules, sparse checkout, ...). Blocking: call off the UI thread.
 
 use std::collections::HashMap;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 /// No `CREATE_NO_WINDOW` on macOS: child processes have no console to hide.
-#[cfg(not(windows))]
 trait CreationFlags {
     fn creation_flags(&mut self, _flags: u32) -> &mut Self;
 }
-#[cfg(not(windows))]
 impl CreationFlags for std::process::Command {
     fn creation_flags(&mut self, _flags: u32) -> &mut Self {
         self
@@ -313,26 +309,14 @@ pub fn parse_porcelain_v2(root: &Path, raw: &[u8]) -> GitStatus {
 
 /// `path` relative to `root`, comparing components case-insensitively (Windows).
 /// The exact case is the common one: one allocation, no component-by-component rebuild.
-fn rel_to(root: &Path, path: &Path) -> Option<PathBuf> {
-    if let Ok(rest) = path.strip_prefix(root) {
-        return Some(rest.to_path_buf());
-    }
-    let mut rc = root.components();
-    let mut pc = path.components();
-    loop {
-        match (rc.next(), pc.next()) {
-            (None, rest) => {
-                let mut out = PathBuf::new();
-                if let Some(c) = rest {
-                    out.push(c.as_os_str());
-                }
-                out.extend(pc.map(|c| c.as_os_str()));
-                return Some(out);
-            }
-            (Some(a), Some(b)) if a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) => {}
-            _ => return None,
+fn rel_to<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    let mut remaining = path.components();
+    for prefix in root.components() {
+        if !prefix.as_os_str().eq_ignore_ascii_case(remaining.next()?.as_os_str()) {
+            return None;
         }
     }
+    Some(remaining.as_path())
 }
 
 /// State of the entry `name` inside the listed folder `dir` (absolute path inside the repo).
@@ -392,60 +376,11 @@ pub fn states_in(status: &GitStatus, dir: &Path) -> Vec<FileState> {
         }
     }
     for (p, s) in status.files.iter().chain(status.dirs.iter()) {
-        if p.parent() == Some(rel.as_path()) {
+        if p.parent() == Some(rel) {
             add(*s);
         }
     }
     out
-}
-
-#[cfg(all(test, windows))]
-mod states_in_tests {
-    use std::path::{Path, PathBuf};
-
-    use super::{FileState, GitStatus, state_for_child, states_in};
-
-    fn status() -> GitStatus {
-        let mut st = GitStatus { root: PathBuf::from(r"C:\repo"), ..Default::default() };
-        for (p, s) in [
-            (r"src\a.rs", FileState::Modified),
-            (r"src\deep\b.rs", FileState::Added),
-            ("notes", FileState::Untracked),
-            ("top.txt", FileState::Deleted),
-            (r"docs\x.md", FileState::Modified),
-        ] {
-            st.files.insert(PathBuf::from(p), s);
-        }
-        st.reindex();
-        st
-    }
-
-    #[test]
-    fn the_states_a_folders_children_show() {
-        let st = status();
-        let mut root = states_in(&st, Path::new(r"C:\repo"));
-        root.sort_by_key(|s| format!("{s:?}"));
-        // top.txt deleted, notes untracked, src and docs changed inside
-        assert_eq!(root, [FileState::Deleted, FileState::Modified, FileState::Untracked]);
-        let src = states_in(&st, Path::new(r"C:\repo\src"));
-        assert!(src.contains(&FileState::Modified), "a.rs, and the folder deep by what is in it");
-        assert_eq!(src.len(), src.iter().collect::<std::collections::HashSet<_>>().len(), "each state once");
-        for name in ["a.rs", "deep", "clean.rs"] {
-            if let Some(s) = state_for_child(&st, Path::new(r"C:\repo\src"), name) {
-                assert!(src.contains(&s), "{name}: what a row shows is among the states measured");
-            }
-        }
-    }
-
-    #[test]
-    fn inside_an_untracked_folder_every_child_is_untracked_and_a_clean_folder_has_none() {
-        let st = status();
-        assert_eq!(states_in(&st, Path::new(r"C:\repo\notes")), [FileState::Untracked]);
-        assert_eq!(states_in(&st, Path::new(r"C:\repo\notes\sub")), [FileState::Untracked]);
-        assert_eq!(state_for_child(&st, Path::new(r"C:\repo\notes\sub"), "f.txt"), Some(FileState::Untracked));
-        assert!(states_in(&st, Path::new(r"C:\repo\src\deep\none")).is_empty());
-        assert!(states_in(&st, Path::new(r"D:\elsewhere")).is_empty(), "not in the repository");
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

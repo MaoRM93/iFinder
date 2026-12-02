@@ -257,7 +257,7 @@ pub fn show(mut menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut Ap
     // Acrylic popups (Windows 11); RF_INWINDOW_MENU=1 or a failure falls back to drawing the
     // menu inside the window. On macOS every menu level would be another NSWindow and the
     // submenus (Layout, New, Git…) do not take the click, so the in-window menu is used there.
-    let popups = cfg!(not(target_os = "macos")) && std::env::var_os("RF_INWINDOW_MENU").is_none();
+    let popups = false;
     if popups {
         let anchor = window.bounds().origin + pos;
         let area = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
@@ -300,43 +300,14 @@ pub fn current(window: &Window, cx: &App) -> Option<Entity<MenuView>> {
 
 /// The screen rectangle of a window of ours (device px); `None` when it is gone.
 fn screen_rect(w: AnyWindowHandle, cx: &mut App) -> Option<rf_mac::dock::layout::Rect> {
-    #[cfg(windows)]
-    {
-        let hwnd = w.update(cx, |_, window, _| crate::look::window::hwnd_of(window)).ok()?;
-        let mut r = windows::Win32::Foundation::RECT::default();
-        // SAFETY: a plain read of a window's rectangle.
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(windows::Win32::Foundation::HWND(hwnd as *mut _), &mut r).ok()? };
-        Some(rf_mac::dock::layout::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (w, cx);
-        // GPUI places the menu window itself on macOS; no outside positioning is done.
-        None
-    }
+    let _ = (w, cx);
+    // GPUI places the menu window itself on macOS; no outside positioning is done.
+    None
 }
 
 /// Whether the window in front belongs to this process.
 fn front_is_ours() -> bool {
-    #[cfg(not(windows))]
-    {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    // SAFETY: plain reads.
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
-            // (nothing is in front for the moment between two windows: not another program's)
-            return true;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(fg, Some(&mut pid));
-        pid == windows::Win32::System::Threading::GetCurrentProcessId()
-    }
-    }
+    true
 }
 
 /// Watches an open pop-up menu from outside and puts it away when the usual way cannot (`geo::menu_orphaned`: a menu whose window
@@ -564,10 +535,7 @@ impl Render for LevelView {
         }
         // over glass a wash, or the plain fill until the glass runs (never a see-through panel with nothing behind it)
         // macOS composites the native blur; only the tint follows the existing settings.
-        #[cfg(target_os = "macos")]
         let fill = Some(p.window_bg);
-        #[cfg(not(target_os = "macos"))]
-        let fill = self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| theme::popup_fill(&p));
         div()
             .size_full()
             .when_some(fill, |d, f| d.bg(f))
@@ -679,6 +647,24 @@ impl MenuView {
         };
         self.pending.insert(key, p);
         cx.notify();
+    }
+
+    pub fn set_action_icon(&mut self, target_label: &str, new_icon: MenuIcon, cx: &mut Context<Self>) {
+        let mut items = self.root.as_ref().clone();
+        let mut changed = false;
+        for item in &mut items {
+            if let Item::Action { label, icon, .. } = item {
+                if label.as_ref() == target_label {
+                    *icon = new_icon.clone();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if changed {
+            self.root = Rc::new(items);
+            cx.notify();
+        }
     }
 
     fn sub_items(&self, item: &Item) -> Option<Rc<Vec<Item>>> {
@@ -843,10 +829,11 @@ impl MenuView {
                             .active(|s| s.bg(p.pressed))
                             .on_click(cx.listener(move |_, _, window, cx| run_in_main(run.clone(), window, cx)))
                     })
-                    .child(crate::dual_icons::render(q.icon, px(18.), q.enabled, p.dark, None))
+                    .child(crate::dual_icons::render_menu(q.icon, px(17.), q.enabled, p.dark, None))
                     .child(
                         div()
                             .text_size(px(10.))
+                            .font_weight(FontWeight::NORMAL)
                             .line_height(px(12.))
                             .whitespace_nowrap()
                             .text_color(if q.enabled { p.text_secondary } else { p.text_tertiary })
@@ -956,7 +943,7 @@ fn row_content(label: SharedString, icon: MenuIcon, hint: Option<SharedString>, 
         MenuIcon::None => div().into_any_element(),
         MenuIcon::Lucide(l) => crate::dual_icons::render_menu(l, px(15.), enabled, p.dark, None),
         MenuIcon::Tinted(l, c) => Icon::new(l).size(px(15.)).text_color(c).into_any_element(),
-        MenuIcon::Image(img) => gpui_kit::img(img).size(px(15.)).into_any_element(),
+        MenuIcon::Image(img) => gpui_kit::img(img).size(px(16.)).rounded(px(3.)).into_any_element(),
         MenuIcon::Dot(c) => div().size(px(10.)).rounded_full().bg(c).into_any_element(),
     };
     h_flex()

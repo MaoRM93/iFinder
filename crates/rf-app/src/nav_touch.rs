@@ -232,36 +232,6 @@ mod tests {
         }
     }
 
-    /// A file called `x.001` that is locked against being opened: the first bytes of it cannot be read. What the UI thread asks
-    /// (name only) must not depend on that: it did, while `may_hold_archive` and the tab icon went through `is_browsable`, which
-    /// opens a `.001` file to see what it is. Reading the file on a WSL path is the first touch of it.
-    #[test]
-    #[cfg(windows)]
-    fn a_split_volume_name_is_never_opened_by_the_name_checks() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let d = std::env::temp_dir().join(format!("rf-nav-vol-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let bare = d.join("img.001");
-        let named = d.join("set.7z.001");
-        for f in [&bare, &named] {
-            std::fs::write(f, b"PK\x03\x04 and some more bytes").unwrap();
-        }
-        // open with no sharing: any other open of the file now fails
-        let _hold: Vec<std::fs::File> =
-            [&bare, &named].iter().map(|f| std::fs::OpenOptions::new().read(true).share_mode(0).open(f).unwrap()).collect();
-        assert!(std::fs::File::open(&bare).is_err(), "the lock does not hold: the test would prove nothing");
-        // what the exact check says depends on reading the file; the name checks say what they say without it
-        assert!(!crate::archive_view::is_browsable(&bare));
-        assert!(may_hold_archive(&bare));
-        assert!(may_hold_archive(&bare.join("inside")));
-        assert!(crate::archive_view::is_browsable_path_by_name(&named));
-        assert!(crate::archive_view::is_browsable_path_by_name(&named.join("inside")));
-        assert!(!crate::archive_view::is_browsable_path_by_name(&bare));
-        drop(_hold);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
     #[test]
     fn the_folders_a_breadcrumb_asks_for() {
         let got = label_paths(Path::new(r"C:\Users\demo"));

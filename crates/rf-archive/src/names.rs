@@ -4,48 +4,14 @@
 
 use std::borrow::Cow;
 
-#[cfg(windows)]
-use std::sync::OnceLock;
-#[cfg(windows)]
-use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IDEFAULTCODEPAGE, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
-#[cfg(windows)]
-use windows::core::PCWSTR;
-
-/// The user locale's traditional OEM code page (857 for tr-TR, 437 for en-US). Deliberately
-/// not `GetOEMCP()`: with "Use Unicode UTF-8 for worldwide language support" enabled that is
-/// 65001, but old archives were still written in the legacy page.
-#[cfg(windows)]
-pub fn legacy_oem_codepage() -> u32 {
-    static CP: OnceLock<u32> = OnceLock::new();
-    *CP.get_or_init(|| {
-        let mut buf = [0u16; 8];
-        let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_IDEFAULTCODEPAGE, Some(&mut buf)) };
-        let cp = if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]).trim().parse().unwrap_or(437) } else { 437 };
-        if cp == 0 || cp == 65001 { 437 } else { cp }
-    })
-}
-
 /// On macOS there is no OEM code page: archives written by Windows still name their entries in
 /// one, and 437 is the `zip` crate's fallback anyway, so a non-UTF-8 name goes through CP437
 /// unless the caller knows better.
-#[cfg(not(windows))]
 pub fn legacy_oem_codepage() -> u32 {
     437
 }
 
-#[cfg(windows)]
-fn decode_codepage(raw: &[u8], cp: u32) -> Option<String> {
-    let n = unsafe { MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), raw, None) };
-    if n <= 0 {
-        return None;
-    }
-    let mut out = vec![0u16; n as usize];
-    let n = unsafe { MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), raw, Some(&mut out)) };
-    (n > 0).then(|| String::from_utf16_lossy(&out[..n as usize]))
-}
-
 /// iconv, which macOS ships with (CP437, CP857, CP1254 … all present).
-#[cfg(not(windows))]
 fn decode_codepage(raw: &[u8], cp: u32) -> Option<String> {
     let to = c"UTF-8";
     let from = std::ffi::CString::new(format!("CP{cp}")).ok()?;

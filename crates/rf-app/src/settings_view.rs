@@ -9,8 +9,6 @@ use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-#[cfg(windows)]
-use crate::gpui_windows::hybrid;
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::select_box::{Choice, select_box};
@@ -18,8 +16,6 @@ use crate::i18n::Lang;
 use crate::settings::{
     self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, IdePref, Settings, StartupPref, ThemePref,
 };
-#[cfg(windows)]
-use crate::settings::RendererPref;
 use crate::t;
 use crate::look::config::LookSettings;
 use crate::theme::{self, Palette};
@@ -28,43 +24,32 @@ use crate::theme::{self, Palette};
 pub enum Page {
     General,
     Appearance,
-    Dock,
-    Desktop,
+    MacEverything,
     Layout,
     Files,
-    FileTypes,
     Actions,
     Tags,
     Look,
     Dev,
     Advanced,
-    Speed,
-    Organizer,
     About,
 }
 
-const PAGES: [(Page, L, &str); 15] = [
+const PAGES: [(Page, L, &str); 10] = [
     (Page::General, L::Settings, "Genel"),
     (Page::Appearance, L::Palette, "Görünüm"),
-    (Page::Dock, L::PanelBottom, "Dock"),
-    (Page::Desktop, L::Monitor, "Masaüstü"),
+    (Page::MacEverything, L::Search, "MacEverything 集成"),
     (Page::Layout, L::LayoutGrid, "Sayfa düzeni"),
     (Page::Files, L::Folder, "Dosyalar ve klasörler"),
-    (Page::FileTypes, L::FileType, "Dosya türleri"),
     (Page::Actions, L::Keyboard, "Eylemler"),
     (Page::Tags, L::Tag, "Etiketler"),
-    (Page::Look, L::Eye, "DirectLook"),
     (Page::Dev, L::SquareTerminal, "Geliştirici araçları"),
     (Page::Advanced, L::Wrench, "Gelişmiş"),
-    (Page::Speed, L::Gauge, "Hız testi"),
-    (Page::Organizer, L::WandSparkles, "Dosya düzenleyici"),
     (Page::About, L::Info, "Hakkında"),
 ];
 
-/// The pages that are experimental: marked with a small "Deneysel" pill in the page list and "(deneysel)" in their title. The mark is
-/// NOT part of the page name in [`PAGES`], so the search and the translations still know the pages as "Dock" and "Masaüstü".
-fn experimental(page: Page) -> bool {
-    matches!(page, Page::Dock | Page::Desktop)
+fn experimental(_page: Page) -> bool {
+    false
 }
 
 /// The heading of a page: its name, and "(deneysel)" after it for an experimental page.
@@ -72,11 +57,8 @@ fn page_title(page: Page, name: &str) -> String {
     if experimental(page) { format!("{name} ({})", t!("deneysel")) } else { name.to_string() }
 }
 
-/// Whether this build has the page at all. The dock, the desktop it draws, the speed test and the folder organizer are parts of the
-/// Windows build (`rf-mac` keeps only the names so the code compiles): on macOS they are left out of the page list and the search
-/// rather than offered as a page that says it does nothing.
-fn page_available(page: Page) -> bool {
-    cfg!(windows) || !matches!(page, Page::Dock | Page::Desktop | Page::Speed | Page::Organizer)
+fn page_available(_page: Page) -> bool {
+    true
 }
 
 /// The quiet pill next to an experimental page's name in the page list (the same for every such page).
@@ -86,6 +68,8 @@ fn experimental_pill(p: &Palette) -> Div {
 
 /// Which page is shown and which expanders are open (kept while the app runs).
 struct Ui {
+    index_count: Option<(std::time::Instant, u64)>,
+    index_count_pending: bool,
     page: Page,
     open: HashSet<&'static str>,
     /// The search box above the pages (made at the first draw: it needs a window).
@@ -121,7 +105,7 @@ pub(crate) fn nav_is_strip(pane_w: f32) -> bool {
 
 fn ui(cx: &mut App) -> &mut Ui {
     if !cx.has_global::<Ui>() {
-        cx.set_global(Ui { page: Page::General, open: HashSet::new(), search: None, hg_focus: Vec::new(), pane_w: 0.0, scroll_gen: 0, scroll: ScrollHandle::new(), reveal: None, reveal_gen: 0, reveal_pending: false, exp_anim: std::collections::HashMap::new(), exp_gen: 0 });
+        cx.set_global(Ui { index_count: None, index_count_pending: false, page: Page::General, open: HashSet::new(), search: None, hg_focus: Vec::new(), pane_w: 0.0, scroll_gen: 0, scroll: ScrollHandle::new(), reveal: None, reveal_gen: 0, reveal_pending: false, exp_anim: std::collections::HashMap::new(), exp_gen: 0 });
     }
     cx.global_mut::<Ui>()
 }
@@ -212,7 +196,6 @@ fn collect(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
 /// A page that only the Windows build has (the dock, the desktop it draws, the speed test and the folder organizer): said in one
 /// line rather than showing switches that do nothing. The page list leaves these pages out on other platforms; this is what a
 /// direct link (for example a launch argument) shows.
-#[cfg(not(windows))]
 fn not_on_mac(p: &Palette) -> Vec<AnyElement> {
     vec![
         v_flex()
@@ -226,38 +209,14 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
     match page {
         Page::General => general(p, s, cx),
         Page::Appearance => appearance(p, s, cx),
-        #[cfg(windows)]
-        Page::Dock => {
-            let size = crate::dock::size_slider::control(p, s, cx);
-            // a part of the dock that could not start tells the page so (a look in the background; not while the search builds pages)
-            if !collecting() {
-                crate::dock::parts_status::poll(cx);
-            }
-            // (the weather-from-position card is part of the page, directly under the weather city's row: `dock_page::page`)
-            crate::dock_page::page(p, s, Some(size))
-        }
-        #[cfg(not(windows))]
-        Page::Dock => not_on_mac(p),
-        #[cfg(windows)]
-        Page::Desktop => crate::desktop_page::page(p, s),
-        #[cfg(not(windows))]
-        Page::Desktop => not_on_mac(p),
+        Page::MacEverything => maceverything_cards(p, s, cx),
         Page::Layout => layout(p, s, cx),
         Page::Files => files(p, s, cx),
-        Page::FileTypes => crate::open_rules_page::page(p, s),
         Page::Actions => actions(p, cx),
         Page::Tags => tags(p, cx),
         Page::Look => look(p, s, cx),
         Page::Dev => dev(p, s, cx),
         Page::Advanced => advanced(p, s, cx),
-        #[cfg(windows)]
-        Page::Speed => crate::bench_view::page(p, cx),
-        #[cfg(not(windows))]
-        Page::Speed => not_on_mac(p),
-        #[cfg(windows)]
-        Page::Organizer => crate::organizer::page::page(p, cx),
-        #[cfg(not(windows))]
-        Page::Organizer => not_on_mac(p),
         Page::About => about(p, cx),
     }
 }
@@ -347,18 +306,9 @@ pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<Sha
 
 /// The shortcut hints a few rows show. On macOS the native Command/Control conventions are the ones the app binds; the
 /// Explorer-style Ctrl keys still work, but a Windows hint would be the wrong thing to teach there.
-#[cfg(target_os = "macos")]
 const HINT_TOOLBAR: &str = "Cmd+Shift+B";
-#[cfg(not(target_os = "macos"))]
-const HINT_TOOLBAR: &str = "Ctrl+Shift+B";
-#[cfg(target_os = "macos")]
 const HINT_PREVIEW: &str = "Cmd+Option+P";
-#[cfg(not(target_os = "macos"))]
-const HINT_PREVIEW: &str = "Alt+P";
-#[cfg(target_os = "macos")]
 const HINT_HIDDEN: &str = "Cmd+Shift+.";
-#[cfg(not(target_os = "macos"))]
-const HINT_HIDDEN: &str = "Ctrl+H";
 
 /// The narrowest a setting's words (its title and the line under it) are drawn, logical px.
 ///
@@ -376,6 +326,10 @@ pub(crate) fn beside(control: AnyElement) -> Div {
 }
 
 pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
+    card_body_with_icon(p, Icon::new(icon).size(px(18.)).flex_shrink_0().text_color(p.text).into_any_element(), title, desc, control)
+}
+
+fn card_body_with_icon(p: &Palette, icon: AnyElement, title: SharedString, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
     note_setting(&title, desc.as_deref());
     let target_title = title.clone();
     h_flex()
@@ -393,7 +347,7 @@ pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<
                 .min_w(px(WORDS_MIN + 34.))
                 .gap_4()
                 .items_center()
-                .child(Icon::new(icon).size(px(18.)).flex_shrink_0().text_color(p.text))
+                .child(icon)
                 .child(
                     v_flex()
                         .flex_1()
@@ -518,6 +472,29 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
             Some(Icon::new(L::SquareArrowOutUpRight).size(px(14.)).text_color(p.text_secondary).into_any_element()),
         ))
         .into_any_element()
+}
+
+fn credit_row(p: &Palette, id: &'static str, title: &str, desc: &str, url: &'static str, image: Option<std::sync::Arc<RenderImage>>) -> AnyElement {
+    let icon = div().size(px(18.)).flex_shrink_0().child(match image {
+        Some(image) => gpui_kit::img(image).size(px(18.)).into_any_element(),
+        None => Icon::new(L::Globe).size(px(18.)).text_color(p.text).into_any_element(),
+    }).into_any_element();
+    shell(p)
+        .id(id)
+        .hover(|s| s.bg(p.pressed))
+        .on_click(move |_, _, _| open_url(url))
+        .child(card_body_with_icon(p, icon, title.to_owned().into(), Some(desc.to_owned().into()),
+            Some(Icon::new(L::SquareArrowOutUpRight).size(px(14.)).text_color(p.text_secondary).into_any_element())))
+        .into_any_element()
+}
+
+fn credit_png(data: &[u8]) -> Option<std::sync::Arc<RenderImage>> {
+    let image = image::load_from_memory_with_format(data, image::ImageFormat::Png).ok()?;
+    let mut pixels = image.thumbnail(72, 72).into_rgba8();
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
 // ---------------------------------------------------------------- page
@@ -728,85 +705,66 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool) 
         .into_any_element()
 }
 
-/// Quick search: on/off, its shortcut (recorded like the keyboard shortcuts), web engine,
-/// bookmarks.
-fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
-    let capture = crate::quick_search::CAPTURE_ACTION;
-    let waiting = crate::keymap_editor::capturing(cx).as_deref() == Some(capture);
-    let shown: SharedString = if waiting { t!("Tuşlara basın…").into() } else { crate::keymap_editor::pretty_hotkey(&s.quick_search_keys).into() };
-    let keys_desc = match crate::quick_search::problem() {
-        Some(rf_mac::hotkey::HotkeyError::Taken) if s.quick_search => Some(t!("Bu kısayolu başka bir uygulama kullanıyor (ChatGPT, Gemini, PowerToys…): başka bir kısayol seçin")),
-        Some(rf_mac::hotkey::HotkeyError::Invalid) if s.quick_search => Some(
-            if cfg!(target_os = "macos") {
-                t!("Bu kısayol kullanılamıyor: Ctrl, Alt, Shift ya da Cmd ile bir tuş seçin")
-            } else {
-                t!("Bu kısayol kullanılamıyor: Ctrl, Alt, Shift ya da Win ile bir tuş seçin")
-            }
-        ),
-        _ => None,
+/// MacEverything search integration settings.
+fn maceverything_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
+    let state = ui(cx);
+    let cached = state.index_count;
+    if s.mac_everything_enabled && !state.index_count_pending
+        && cached.is_none_or(|(updated, _)| updated.elapsed().as_secs() >= 2)
+    {
+        state.index_count_pending = true;
+        let read = cx.background_spawn(async { crate::maceverything::status() });
+        cx.spawn(async move |cx| {
+            let count = read.await.map_or(0, |info| info.live_records);
+            cx.update(|cx| {
+                let state = ui(cx);
+                state.index_count = Some((std::time::Instant::now(), count));
+                state.index_count_pending = false;
+                cx.refresh_windows();
+            });
+        }).detach();
+    }
+    let status_sub = match (s.mac_everything_enabled, cached) {
+        (false, _) => "搜索索引已停用".to_string(),
+        (true, None) => "正在读取索引状态…".to_string(),
+        (true, Some((_, count))) => format!("当前已索引文件数：{count}"),
     };
-    let warn = s.quick_search && crate::quick_search::problem().is_some();
-    let pill = div()
-        .id("qs-keys")
-        .px_3()
-        .py_1()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(if warn { p.danger } else { p.border })
-        .text_sm()
-        .cursor_pointer()
-        .text_color(if waiting { p.accent } else { p.text })
-        .hover(|d| d.bg(p.pressed))
-        .when(waiting, |d| d.bg(p.selection))
-        .child(shown)
-        .on_click(move |_, window, cx| {
-            crate::keymap_editor::start(capture.to_string(), cx);
-            window.refresh();
-        })
-        .into_any_element();
     vec![
-        section(p, "HyperSearch"),
-        card(p, L::Search, "HyperSearch", None, sw("quick-search", p, s.quick_search, |s, v| s.quick_search = v)),
-        card(p, L::Keyboard, t!("Kısayol"), keys_desc, pill),
-        card(
-            p,
-            L::Globe,
-            t!("Web araması"),
-            None,
-            dropdown(
-                "web-search",
-                p,
-                s.web_search,
-                vec![
-                    (crate::settings::WebSearch::Google, "Google".into()),
-                    (crate::settings::WebSearch::Bing, "Bing".into()),
-                    (crate::settings::WebSearch::DuckDuckGo, "DuckDuckGo".into()),
-                    (crate::settings::WebSearch::Yandex, "Yandex".into()),
-                ],
-                |s, v| s.web_search = v,
-            ),
-        ),
-        card(
-            p,
-            L::Bookmark,
-            t!("Chrome ve Edge yer imlerini de ara"),
-            None,
-            sw("qs-bookmarks", p, s.quick_search_bookmarks, |s, v| s.quick_search_bookmarks = v),
-        ),
-        card(
-            p,
-            L::Clock,
-            t!("Boşken son kullanılanları göster"),
-            None,
-            sw("qs-recent", p, s.quick_search_recent, |s, v| s.quick_search_recent = v),
-        ),
-        section(p, "MacEverything 设置"),
         card(
             p,
             L::Search,
-            "启用 MacEverything 集成",
-            None,
+            "启用内置支持",
+            Some(&status_sub),
             sw("me-enabled", p, s.mac_everything_enabled, |s, v| s.mac_everything_enabled = v),
+        ),
+        card(
+            p,
+            L::Command,
+            "全局快捷键独立搜索框",
+            None,
+            sw("me-quick-search", p, s.quick_search, |s, v| s.quick_search = v),
+        ),
+        card(
+            p,
+            L::Keyboard,
+            "独立搜索框快捷键",
+            None,
+            {
+                const HOTKEYS: [&str; 4] = ["alt-space", "ctrl-space", "cmd-shift-space", "alt-shift-space"];
+                let cur_idx = HOTKEYS.iter().position(|k| *k == s.quick_search_keys).unwrap_or(0);
+                dropdown(
+                    "me-hotkey",
+                    p,
+                    cur_idx,
+                    vec![
+                        (0, "Option + Space".into()),
+                        (1, "Control + Space".into()),
+                        (2, "Cmd + Shift + Space".into()),
+                        (3, "Option + Shift + Space".into()),
+                    ],
+                    |s, idx| s.quick_search_keys = HOTKEYS[idx].to_string(),
+                )
+            },
         ),
         card(
             p,
@@ -841,7 +799,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
                 p,
                 L::SlidersHorizontal,
                 "默认搜索匹配选项",
-                Some("为 MacEverything 查询自动附加匹配前缀（case: / regex: / ww: / wfn:）"),
+                None,
                 None,
                 move || {
                     vec![
@@ -900,7 +858,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
                 p,
                 L::FolderMinus,
                 "不检索的目录",
-                Some("勾选后，这些目录不会出现在 MacEverything 本地搜索结果中"),
+                None,
                 None,
                 move || {
                     PRESETS
@@ -933,11 +891,23 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         card(
             p,
             L::RefreshCw,
-            "重建 MacEverything 索引",
-            Some("向本地 MacEverything 服务发送重建全盘索引请求"),
+            "重建 MacEverything 全盘索引",
+            None,
             button("me-rebuild", p, "重建索引", |_, cx| {
                 cx.background_spawn(async {
                     let _ = crate::maceverything::rebuild_index();
+                })
+                .detach();
+            }),
+        ),
+        card(
+            p,
+            L::FileText,
+            "重建全文内容索引",
+            None,
+            button("me-rebuild-content", p, "重建内容索引", |_, cx| {
+                cx.background_spawn(async {
+                    let _ = crate::maceverything::rebuild_content_index();
                 })
                 .detach();
             }),
@@ -1085,35 +1055,19 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         },
         cx,
     ));
-    #[cfg(windows)]
-    v.push(card(
-        p,
-        L::Ellipsis,
-        t!("Kabuk uzantılarını alt menüye taşı"),
-        Some(t!("Kapalıyken diğer uygulamaların öğeleri menünün sonunda listelenir.")),
-        sw("shell-sub", p, s.menu.shell_submenu, |s, v| s.menu.shell_submenu = v),
-    ));
-
-    // (smooth wheel scrolling is read by the Windows GPUI fork; the macOS shim's flag is never read, so the switch would do nothing)
-    #[cfg(windows)]
-    v.push(section(p, t!("Kaydırma")));
-    #[cfg(windows)]
-    v.push(card(p, L::ChevronsUpDown, t!("Akıcı kaydırma"), None, sw("smooth", p, s.smooth_scroll, |s, v| s.smooth_scroll = v)));
-    #[cfg(target_os = "macos")]
-    v.extend(macos_cards(p, s));
-    v.extend(quick_search_cards(p, s, cx));
-    #[cfg(windows)]
-    v.extend(crate::snip::settings_cards(p, s));
+    v.extend(macos_cards(p, s, cx));
     v
 }
 
-#[cfg(target_os = "macos")]
-fn macos_cards(p: &Palette, s: &Settings) -> Vec<AnyElement> {
+fn macos_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     use crate::i18n::tx;
     use rf_mac::finder_replace::{self, Status};
     let enabled = s.finder_dock_redirect;
-    let fda_granted = rf_mac::has_full_disk_access();
-    let fda_desc = if fda_granted {
+    let access = crate::background::full_disk_access(cx);
+    let fda_granted = access == Some(true);
+    let fda_desc = if access.is_none() {
+        "…"
+    } else if fda_granted {
         tx("已授予", "Granted")
     } else {
         tx("未授予", "Not granted")
@@ -1213,47 +1167,6 @@ pub(crate) fn set_drive_hidden(s: &mut Settings, letter: char, hide: bool) {
     s.hidden_drives = rf_mac::drives::letters_of_mask(mask).into_iter().map(String::from).collect();
 }
 
-/// Which drives are listed: a button per drive letter that is there now (and per letter the setting names, there or not), pressed
-/// in while the drive is hidden. Windows only: macOS volumes have no letters, and `rf-mac` has neither a hidden mask nor a policy to
-/// follow, so the card would be an empty row of switches that change nothing.
-#[cfg(windows)]
-fn hidden_drives_card(p: &Palette, s: &Settings) -> AnyElement {
-    let hidden = rf_mac::drives::mask_of_letters(&s.hidden_drives);
-    let by_explorer = rf_mac::drives::policy_hidden();
-    let present = rf_mac::drives::drive_mask();
-    let mut row = h_flex().flex_wrap().gap_2().items_center().justify_end();
-    for (i, letter) in rf_mac::drives::letters_of_mask(present | hidden).into_iter().enumerate() {
-        let bit = rf_mac::drives::letter_bit(letter).unwrap_or(0);
-        let (off, forced) = (hidden & bit != 0, by_explorer & bit != 0);
-        row = row.child(
-            h_flex()
-                .id(("drive-hide", i))
-                .h(px(28.))
-                .px_2p5()
-                .gap_1p5()
-                .items_center()
-                .rounded(theme::RADIUS_SM)
-                .border_1()
-                .border_color(if off { p.accent } else { p.border })
-                .bg(p.hover)
-                .text_sm()
-                .when(off || forced, |d| d.text_color(p.text_secondary))
-                .cursor_pointer()
-                .hover(|d| d.bg(p.pressed))
-                .child(Icon::new(if off || forced { L::EyeOff } else { L::Eye }).size(px(14.)))
-                .child(format!("{letter}:"))
-                .on_click(move |_, _, cx| settings::update(cx, move |s| set_drive_hidden(s, letter, !off))),
-        );
-    }
-    card(
-        p,
-        L::HardDrive,
-        t!("Gizlenen sürücüler"),
-        Some(t!("Gizlediğiniz sürücü kenar çubuğunda, gösterge panelinde ve adres çubuğunun sürücü listesinde görünmez; adresini yazarak yine açabilirsiniz. Explorer'ın gizlediği sürücüler burada da gizlidir.")),
-        row.into_any_element(),
-    )
-}
-
 /// The colours offered for the accent (Fluent's own set): blue, purple, magenta, red, orange, yellow, green, teal, grey.
 pub(crate) const ACCENT_CHOICES: [u32; 9] = [0x0078D4, 0x8764B8, 0xE3008C, 0xE81123, 0xF7630C, 0xFFB900, 0x107C10, 0x00B7C3, 0x69797E];
 
@@ -1281,7 +1194,7 @@ fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
             .hover(|d| d.bg(p.pressed))
             .child(label)
     };
-    let system = if cfg!(target_os = "macos") { t!("Sistem rengi") } else { t!("Windows'un rengi") };
+    let system = t!("Sistem rengi");
     let mut row = h_flex().flex_wrap().gap_2().items_center().justify_end().child(chip("accent-windows", system, current.is_none(), p).on_click(|_, _, cx| settings::update(cx, |s| s.accent_color.clear())));
     for (i, c) in ACCENT_CHOICES.into_iter().enumerate() {
         let on = current == Some(c);
@@ -1716,18 +1629,8 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             dropdown(
                 "animations",
                 p,
-                if cfg!(target_os = "macos") && s.animations == AnimPref::System { AnimPref::On } else { s.animations },
-                // (macOS has no "reduce motion" the app reads: `rf-mac`'s system query is always "animations on", so "System"
-                // would be a choice that does nothing; On and Off are the switches that work)
-                if cfg!(target_os = "macos") {
-                    vec![(AnimPref::On, t!("Açık").into()), (AnimPref::Off, t!("Kapalı").into())]
-                } else {
-                    vec![
-                        (AnimPref::System, t!("Windows ayarına uy").into()),
-                        (AnimPref::On, t!("Açık").into()),
-                        (AnimPref::Off, t!("Kapalı").into()),
-                    ]
-                },
+                if s.animations == AnimPref::System { AnimPref::On } else { s.animations },
+                vec![(AnimPref::On, t!("Açık").into()), (AnimPref::Off, t!("Kapalı").into())],
                 |s, v| s.animations = v,
             ),
         ),
@@ -1862,8 +1765,6 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ));
     let hidden = s.sidebar_hidden.clone();
-    #[cfg(windows)]
-    let libs = s.show_libraries;
     let (tree_on, tree_follow) = (s.sidebar_tree, s.sidebar_tree_follow);
     let pp = *p;
     v.push(expander(
@@ -1876,36 +1777,25 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             let shown = |k: &str| !hidden.iter().any(|h| h == k);
             vec![
+                sub(&pp, t!("Sabitlenenler"), None, switch("sb-pinned", &pp, shown("pinned"), {
+                    let on = shown("pinned");
+                    move |_, cx| settings::update(cx, |s| show_section(s, "pinned", !on))
+                })),
                 // macOS shows mounted volumes, not drives: the same section, named as the Finder does
-                sub(&pp, if cfg!(target_os = "macos") { t!("Birimler") } else { t!("Sürücüler") }, None, switch("sb-drives", &pp, shown("drives"), {
+                sub(&pp, t!("Birimler"), None, switch("sb-drives", &pp, shown("drives"), {
                     let on = shown("drives");
                     move |_, cx| settings::update(cx, |s| show_section(s, "drives", !on))
                 })),
-                sub(&pp, if cfg!(target_os = "macos") { t!("Bulut") } else { t!("Bulut ve Linux") }, None, switch("sb-cloud", &pp, shown("cloud"), {
+                sub(&pp, t!("Bulut"), None, switch("sb-cloud", &pp, shown("cloud"), {
                     let on = shown("cloud");
                     move |_, cx| settings::update(cx, |s| show_section(s, "cloud", !on))
-                })),
-                // (Windows Libraries; `rf-mac` lists none, so the switch would never show anything)
-                #[cfg(windows)]
-                sub(&pp, t!("Kütüphaneler"), Some(t!("Sabitlenenlerle aynı klasörleri gösterir")), switch("sb-libs", &pp, libs, move |_, cx| {
-                    settings::update(cx, |s| s.show_libraries = !libs)
-                })),
-                // (network locations come from the Windows shell; macOS mounts shares under /Volumes)
-                #[cfg(windows)]
-                sub(&pp, t!("Ağ"), None, switch("sb-net", &pp, shown("network"), {
-                    let on = shown("network");
-                    move |_, cx| settings::update(cx, |s| show_section(s, "network", !on))
                 })),
                 sub(&pp, t!("Etiketler"), None, switch("sb-tags", &pp, shown("tags"), {
                     let on = shown("tags");
                     move |_, cx| settings::update(cx, |s| show_section(s, "tags", !on))
                 })),
                 // the folder tree (crate::sidebar_tree)
-                sub(&pp, t!("Klasör ağacı"), Some(if cfg!(target_os = "macos") {
-                    t!("Kenar çubuğunun altına, birimleri ve kullanıcı klasörünü açılıp kapanan bir ağaç olarak gösteren Klasörler bölümü ekler")
-                } else {
-                    t!("Kenar çubuğunun altına, sürücüleri ve kullanıcı klasörünü açılıp kapanan bir ağaç olarak gösteren Klasörler bölümü ekler")
-                }), switch("sb-tree", &pp, tree_on, move |_, cx| {
+                sub(&pp, t!("Klasör ağacı"), Some(t!("Kenar çubuğunun altına, birimleri ve kullanıcı klasörünü açılıp kapanan bir ağaç olarak gösteren Klasörler bölümü ekler")), switch("sb-tree", &pp, tree_on, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_tree = !tree_on)
                 })),
                 sub(&pp, t!("Açık klasörü izle"), Some(t!("Gezindikçe ağaç, açık klasöre giden dalı açar, klasörü seçili gösterir ve görünür yere kaydırır")), switch("sb-tree-follow", &pp, tree_follow, move |_, cx| {
@@ -1978,19 +1868,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             // the same sections the Home page draws: devices and network locations come from the Windows shell, and macOS has
             // neither, so those switches are left out there
-            #[cfg(target_os = "macos")]
             let sections: &[(&str, &str, &str)] = &[
                 ("quick", "hm-quick", "Hızlı Erişim"),
                 ("drives", "hm-drives", "Birimler"),
-                ("recent", "hm-recent", "Son kullanılanlar"),
-            ];
-            #[cfg(not(target_os = "macos"))]
-            let sections: &[(&str, &str, &str)] = &[
-                ("quick", "hm-quick", "Hızlı Erişim"),
-                ("drives", "hm-drives", "Sürücüler"),
-                ("devices", "hm-devices", "Cihazlar"),
-                ("network", "hm-network", "Ağ konumları"),
-                ("tags", "hm-tags", "Etiketler"),
                 ("recent", "hm-recent", "Son kullanılanlar"),
             ];
             sections
@@ -2019,24 +1899,6 @@ fn font_choices(cx: &App) -> Vec<String> {
     FONTS
         .get_or_init(|| {
             let all: HashSet<String> = cx.text_system().all_font_names().into_iter().collect();
-            #[cfg(not(target_os = "macos"))]
-            const CURATED: [&str; 14] = [
-                "Segoe UI Variable Text",
-                "Segoe UI",
-                "Inter",
-                "Aptos",
-                "Calibri",
-                "Arial",
-                "Verdana",
-                "Tahoma",
-                "Roboto",
-                "Open Sans",
-                "Noto Sans",
-                "Source Sans 3",
-                "Cascadia Code",
-                "Consolas",
-            ];
-            #[cfg(target_os = "macos")]
             const CURATED: [&str; 14] = [
                 "Helvetica Neue",
                 "Helvetica",
@@ -2175,8 +2037,6 @@ pub fn group_ix(g: &str) -> usize {
 fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let mut v = vec![section(p, t!("Görünüm"))];
     let (h, dot) = (s.show_hidden, s.show_dot_files);
-    #[cfg(windows)]
-    let sys = s.show_system_files;
     let pp = *p;
     v.push(expander(
         "hidden",
@@ -2188,13 +2048,6 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             vec![
                 sub(&pp, t!("Gizli öğeleri göster"), Some(HINT_HIDDEN), switch("h1", &pp, h, move |_, cx| settings::update(cx, |s| s.show_hidden = !h))),
-                #[cfg(windows)]
-                sub(
-                    &pp,
-                    t!("Korunan işletim sistemi dosyalarını göster"),
-                    Some(t!("desktop.ini, thumbs.db gibi sistem dosyaları")),
-                    switch("h2", &pp, sys, move |_, cx| settings::update(cx, |s| s.show_system_files = !sys)),
-                ),
                 sub(
                     &pp,
                     t!("Nokta ile başlayan dosyaları göster"),
@@ -2249,11 +2102,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::SquareTerminal,
         t!("Adres çubuğundan komut çalıştır"),
-        Some(if cfg!(target_os = "macos") {
-            t!("Adres çubuğuna yazılan metin var olan bir yer değilse program olarak aranır (open, code, subl…) ve açık klasörde başlatılır; Enter ile onaylanır")
-        } else {
-            t!("Adres çubuğuna yazılan metin var olan bir yer değilse program olarak aranır (cmd, powershell, wt…) ve açık klasörde başlatılır; Enter ile onaylanır")
-        }),
+        Some(t!("Adres çubuğuna yazılan metin var olan bir yer değilse program olarak aranır (open, code, subl…) ve açık klasörde başlatılır; Enter ile onaylanır")),
         sw("addr-cmd", p, s.address_commands, |s, v| s.address_commands = v),
     ));
     v.push(card(
@@ -2270,24 +2119,6 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Bir arşiv yeni bir klasöre çıkarılınca o klasör yeni sekmede açılır")),
         sw("open-extracted", p, s.open_after_extract, |s, v| s.open_after_extract = v),
     ));
-    #[cfg(windows)]
-    v.push(card(
-        p,
-        L::Search,
-        t!("Aramada Windows dizinini kullan"),
-        Some(t!("Dizinlenmiş klasörlerde dosya içerikleri de aranır ve kind:picture, size:>10MB gibi filtreler çalışır")),
-        sw("search-index", p, s.search_index, |s, v| s.search_index = v),
-    ));
-    v.push(card(
-        p,
-        L::Zap,
-        t!("Hızlı arama dizini"),
-        Some(&name_index_status()),
-        sw("name-index", p, s.name_index, |s, v| s.name_index = v),
-    ));
-    if s.name_index {
-        v.push(index_exclusions(p, s));
-    }
     v.push(card(
         p,
         L::HardDrive,
@@ -2338,49 +2169,6 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Boyut sütunu klasörler için dosya boyutlarının toplamı yerine kümelere yuvarlanmış boyutu gösterir; sıralama da buna göre yapılır")),
         sw("folder-on-disk", p, s.folder_size_on_disk, |s, v| s.folder_size_on_disk = v),
     ));
-
-    // Files' folder aliases: "@name" in the address box
-    // (drive letters and Explorer's own drive policy are Windows' (`rf-mac` has neither): the hidden-drives card is left out on macOS,
-    // where a volume is hidden by unmounting it)
-    #[cfg(windows)]
-    v.push(section(p, t!("Sürücüler")));
-    #[cfg(windows)]
-    v.push(hidden_drives_card(p, s));
-    v.push(section(p, t!("Klasör takma adları")));
-    let aliases: Vec<(String, std::path::PathBuf)> = s.folder_aliases.iter().map(|(n, p)| (n.clone(), p.clone())).collect();
-    let count = aliases.len();
-    v.push(expander(
-        "aliases",
-        p,
-        L::AtSign,
-        t!("Takma adlar"),
-        Some(t!("Adres çubuğuna @ad yazarak klasöre gidin. Eklemek için bir klasöre sağ tıklayıp \"Takma ad ver…\" seçin.")),
-        Some(div().text_sm().text_color(p.text_secondary).child(count.to_string()).into_any_element()),
-        move || {
-            if aliases.is_empty() {
-                return vec![sub(&pp, t!("Henüz takma ad yok"), None, div().into_any_element())];
-            }
-            aliases
-                .into_iter()
-                .enumerate()
-                .map(|(i, (name, path))| {
-                    let key = name.clone();
-                    sub(
-                        &pp,
-                        &format!("@{name}"),
-                        Some(&path.to_string_lossy()),
-                        button(("alias-rm", i), &pp, t!("Kaldır"), move |_, cx| {
-                            let key = key.clone();
-                            settings::update(cx, move |s| {
-                                s.folder_aliases.remove(&key);
-                            });
-                        }),
-                    )
-                })
-                .collect()
-        },
-        cx,
-    ));
     v
 }
 
@@ -2388,27 +2176,22 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
 /// part of the Windows build (`organizer_mac` only keeps the names). Listing them under keyboard shortcuts on macOS would offer
 /// commands that do nothing.
 fn action_available(action: &str) -> bool {
-    cfg!(windows) || !matches!(action, "MapNetworkDrive" | "DisconnectNetworkDrive" | "OrganizeFolder")
+    !matches!(action, "MapNetworkDrive" | "DisconnectNetworkDrive" | "OrganizeFolder")
 }
 
 /// The command's name on this platform (macOS calls its bin the Trash, not the Recycle Bin).
 fn action_label(label: &'static str) -> SharedString {
-    if cfg!(target_os = "macos") {
-        match label {
-            "Geri dönüşüm kutusu" => t!("Çöp Sepeti").into(),
-            "Geri dönüşüm kutusuna taşı" => t!("Çöp Sepetine taşı").into(),
-            _ => crate::i18n::t(label).into(),
-        }
-    } else {
-        crate::i18n::t(label).into()
+    match label {
+        "Geri dönüşüm kutusu" => t!("Çöp Sepeti").into(),
+        "Geri dönüşüm kutusuna taşı" => t!("Çöp Sepetine taşı").into(),
+        _ => crate::i18n::t(label).into(),
     }
 }
 
 /// The keys a command shows. The app binds the Finder-style Command keys on macOS alongside the Explorer ones, so the built-in
 /// "Ctrl+…" list would teach shortcuts that are not the native ones there. A command with no macOS binding keeps what it has.
 fn action_keys(action: &str, keys: &'static str) -> String {
-    if cfg!(target_os = "macos") {
-        let mac = match action {
+    let mac = match action {
             "NewTab" => "Cmd+T",
             "NewWindow" => "Cmd+N",
             "CloseTab" => "Cmd+W",
@@ -2455,12 +2238,9 @@ fn action_keys(action: &str, keys: &'static str) -> String {
             "CopyPath" => "Cmd+Option+C",
             "CopyPathQuoted" => "Cmd+Shift+C",
             "Properties" => "Cmd+I",
-            _ => keys,
-        };
-        mac.to_string()
-    } else {
-        keys.to_string()
-    }
+        _ => keys,
+    };
+    mac.to_string()
 }
 
 fn actions(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
@@ -2689,8 +2469,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let ide_label = if s.ide_path.is_empty() {
         match editors.first() {
             Some(editor) => format!("{}: {}", t!("Otomatik"), editor.name),
-            None if cfg!(target_os = "macos") => t!("Otomatik (code komutu)").to_string(),
-            None => t!("VS Code (otomatik)").to_string(),
+            None => t!("Otomatik (code komutu)").to_string(),
         }
     } else {
         match rf_mac::editors::name_of(&editors, std::path::Path::new(&s.ide_path)) {
@@ -2764,8 +2543,6 @@ fn ldropdown<T: Copy + PartialEq + 'static>(id: &'static str, p: &Palette, curre
 /// DirectLook (Hızlı Bakış, ayrı program) ayarları.
 fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     use crate::settings::LookImageTheme;
-    #[cfg(windows)]
-    use crate::settings::LookBackdrop;
     // DirectLook da yazabilir: sayfa her açılışta dosyadan okunur
     let l = LookSettings::load();
     let enabled = s.directlook_enabled;
@@ -2786,80 +2563,15 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     if !enabled {
         return v;
     }
-    #[cfg(windows)]
-    v.push(card(
-        p,
-        L::Monitor,
-        t!("Explorer ve masaüstünde de Boşluk ile önizle"),
-        Some(t!("DirectLook arka planda çalışır ve Windows başladığında açılır (bildirim alanında simge); Brysk kapalıyken de")),
-        switch("look-wide", p, l.look_system_wide, {
-            let on = l.look_system_wide;
-            move |_, cx| {
-                look_update(cx, |s| s.look_system_wide = !on);
-                if let Some(exe) = crate::look::ipc::exe() {
-                    if let Err(e) = rf_mac::dialogs::set_start_with_windows_as("DirectLook", &exe, &["--background"], !on) {
-                        log::warn!("DirectLook start with Windows: {e}");
-                    }
-                }
-                crate::look::ipc::send(crate::look::ipc::Msg::Wake, true);
-            }
-        }),
-    ));
-    #[cfg(windows)]
-    if l.look_system_wide && !l.look_ignore_quicklook && crate::look::system::quicklook_running() {
-        v.push(card(
-            p,
-            L::TriangleAlert,
-            t!("QuickLook çalışıyor"),
-            Some(t!("İki uygulama aynı tuşu dinlemesin diye sistem geneli kısayol başlatılmadı")),
-            button("look-force", p, t!("Yine de aç"), |window, cx| {
-                look_update(cx, |s| s.look_ignore_quicklook = true);
-                window.refresh();
-            }),
-        ));
-    }
     let _ = cx;
     v.extend([
         section(p, t!("Pencere")),
-        #[cfg(windows)]
-        card(
-            p,
-            L::Layers,
-            t!("Arka plan"),
-            None,
-            ldropdown(
-                "look-backdrop",
-                p,
-                l.look_backdrop,
-                vec![
-                    (LookBackdrop::Mica, "Mica".into()),
-                    (LookBackdrop::Acrylic, "Acrylic".into()),
-                    (LookBackdrop::Tabbed, t!("Mica (sekmeli)").into()),
-                    (LookBackdrop::None, t!("Düz renk").into()),
-                ],
-                |s, v| s.look_backdrop = v,
-            ),
-        ),
         card(p, L::PictureInPicture, t!("Her zaman üstte"), None, lsw("look-top", p, l.look_topmost, |s, v| s.look_topmost = v)),
-        #[cfg(windows)]
-        card(p, L::PanelBottom, t!("Görev çubuğunda göster"), None, lsw("look-taskbar", p, l.look_show_in_taskbar, |s, v| s.look_show_in_taskbar = v)),
-        #[cfg(windows)]
-        card(
-            p,
-            L::AppWindow,
-            t!("Bildirim alanında DirectLook simgesi"),
-            Some(t!("Brysk arka planda çalışırken gösterilmez: tek simge Brysk'ınkidir")),
-            lsw("look-tray", p, l.look_tray_icon, |s, v| s.look_tray_icon = v),
-        ),
         card(
             p,
             L::MousePointerClick,
             t!("Açılınca pencereyi odakla"),
-            Some(if cfg!(target_os = "macos") {
-                t!("Kapalıyken klavye Finder'da kalır: oklarla dosyalar arasında gezinilir")
-            } else {
-                t!("Kapalıyken klavye Explorer'da kalır: oklarla dosyalar arasında gezinilir")
-            }),
+            Some(t!("Kapalıyken klavye Finder'da kalır: oklarla dosyalar arasında gezinilir")),
             lsw("look-focus", p, l.look_focus_on_open, |s, v| s.look_focus_on_open = v),
         ),
         card(p, L::CircleX, t!("Başka pencereye geçince kapat"), Some(t!("Sabitlenmiş pencereler açık kalır")), lsw("look-lostfocus", p, l.look_close_on_lost_focus, |s, v| s.look_close_on_lost_focus = v)),
@@ -2881,8 +2593,8 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             ),
         ),
         card(p, L::RotateCw, t!("Videoları döngüde oynat"), None, lsw("look-loop", p, l.look_loop, |s, v| s.look_loop = v)),
-        card(p, L::List, t!("Metinde satır numaraları"), Some(if cfg!(target_os = "macos") { t!("Önizlemede Option+L") } else { t!("Önizlemede Alt+L") }), lsw("look-lines", p, l.look_text_line_numbers, |s, v| s.look_text_line_numbers = v)),
-        card(p, L::TextAlignJustify, t!("Metinde sözcük kaydırma"), Some(if cfg!(target_os = "macos") { t!("Önizlemede Option+Z") } else { t!("Önizlemede Alt+Z") }), lsw("look-wrap", p, l.look_text_wrap, |s, v| s.look_text_wrap = v)),
+        card(p, L::List, t!("Metinde satır numaraları"), Some(t!("Önizlemede Option+L")), lsw("look-lines", p, l.look_text_line_numbers, |s, v| s.look_text_line_numbers = v)),
+        card(p, L::TextAlignJustify, t!("Metinde sözcük kaydırma"), Some(t!("Önizlemede Option+Z")), lsw("look-wrap", p, l.look_text_wrap, |s, v| s.look_text_wrap = v)),
     ]);
     // text font and size
     let font_label = if l.look_text_font.is_empty() { t!("Varsayılan").to_string() } else { l.look_text_font.clone() };
@@ -3250,7 +2962,10 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
 
 fn open_url(url: &'static str) {
     std::thread::spawn(move || {
-        let _ = rf_mac::shell::open(std::path::Path::new(url));
+        match std::process::Command::new("/usr/bin/open").arg(url).status() {
+            Ok(status) if status.success() => {},
+            result => log::warn!("open browser for {url}: {result:?}"),
+        }
     });
 }
 
@@ -3423,19 +3138,52 @@ const SITE_URL: &str = "https://github.com/MaoRM93/iFinder";
 const ISSUES_URL: &str = "https://github.com/MaoRM93/iFinder/issues/new";
 const RELEASES_URL: &str = "https://github.com/MaoRM93/iFinder/releases";
 
+static RUSTYFILES_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
+    std::sync::LazyLock::new(|| credit_png(include_bytes!("../assets/rustyfiles.png")));
+static BRYSK_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
+    std::sync::LazyLock::new(|| credit_png(include_bytes!("../assets/brysk.png")));
+static MACEVERYTHING_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
+    std::sync::LazyLock::new(|| credit_png(include_bytes!("../assets/maceverything.png")));
+static FINDER_REPLACE_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
+    std::sync::LazyLock::new(|| rf_mac::thumbs::render_svg_to_bgra(include_str!("../assets/finder-replace.svg"), 64)
+        .and_then(|image| crate::image_cache::to_render_image(&image)));
+
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version_full();
-    let version = format!("{} {ver}", t!("Sürüm:"));
     let pp = *p;
     let s = cx.global::<Settings>().clone();
+    let brand_img = {
+        static BRAND_LIGHT: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
+        static BRAND_DARK: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
+        let cell = if p.dark { &BRAND_DARK } else { &BRAND_LIGHT };
+        cell.get_or_init(|| {
+            rf_mac::thumbs::brand_wordmark(p.dark).and_then(|b| crate::image_cache::to_render_image(&b))
+        })
+        .clone()
+    };
+    let header = v_flex()
+        .pt_1()
+        .pb_3()
+        .gap_2()
+        .child(
+            h_flex()
+                .items_end()
+                .gap_3()
+                .child(match brand_img {
+                    Some(im) => img(im).w(px(185.)).h(px(40.)).object_fit(ObjectFit::Contain).into_any_element(),
+                    None => div().text_2xl().font_weight(FontWeight::BOLD).text_color(p.text).child("iFinder").into_any_element(),
+                })
+                .child(div().pb(px(3.)).text_sm().text_color(p.text_secondary).child(ver)),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(p.text_secondary)
+                .child("为您的 Mac 文件资源管理器提质增效"),
+        )
+        .into_any_element();
     vec![
-        card(
-            p,
-            L::FolderOpen,
-            "iFinder",
-            Some(&version),
-            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("iFinder {ver}")))),
-        ),
+        header,
         update_card(p, &s),
         #[cfg(target_os = "macos")]
         card(
@@ -3459,37 +3207,16 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 });
             }
         }),
-        section(p, crate::i18n::tx("Teşekkürler", "Credits")),
-        link_row(
-            p,
-            "upstream",
-            L::Globe,
-            "rustyfiles (MIT)",
-            Some(crate::i18n::tx(
-                "Brysk'ın temeli: Özer Güzel'in rustyfiles projesi. MIT lisansı.",
-                "Original upstream project by Özer Güzel. MIT licensed.",
-            )),
-            |_, _| open_url(UPSTREAM_URL),
-        ),
-        link_row(
-            p,
-            "brysk-source",
-            L::Globe,
-            "Brysk (MIT)",
-            Some(crate::i18n::tx(
-                "macOS uyarlaması: rexmont/brysk. MIT lisansı.",
-                "macOS port by rexmont/brysk. MIT licensed.",
-            )),
-            |_, _| open_url(BRYSK_URL),
-        ),
-        link_row(
-            p,
-            "finder-replace-source",
-            L::Globe,
-            "finder-replace (MIT)",
-            Some(crate::i18n::tx("Finder Dock tıklama yönlendirmesi için Mikhail Khrustik'in çalışmasından Rust'a uyarlanmıştır. Tam MIT bildirimi uygulamayla gelir.", "Finder Dock-click integration adapted into Rust from Mikhail Khrustik's work. The full MIT notice is bundled with iFinder.")),
-            |_, _| open_url("https://github.com/mishamyrt/finder-replace"),
-        ),
+        section(p, "致谢"),
+        credit_row(p, "upstream", "rustyfiles (MIT)", "Original upstream project by Özer Güzel. MIT licensed.", UPSTREAM_URL,
+            RUSTYFILES_ICON.clone()),
+        credit_row(p, "brysk-source", "Brysk (MIT)", "macOS port by rexmont/brysk. MIT licensed.", BRYSK_URL,
+            BRYSK_ICON.clone()),
+        credit_row(p, "maceverything-source", "MacEverything (MIT)", "内置极速全盘文件索引、FSEvents 增量监控与全文检索引擎。MIT 许可证。",
+            "https://github.com/joshua-wu/MacEverything", MACEVERYTHING_ICON.clone()),
+        credit_row(p, "finder-replace-source", "finder-replace (MIT)",
+            "Finder Dock-click integration adapted into Rust from Mikhail Khrustik's work. The full MIT notice is bundled with iFinder.",
+            "https://github.com/mishamyrt/finder-replace", FINDER_REPLACE_ICON.clone()),
         link_row(
             p,
             "license",
@@ -3509,27 +3236,20 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             None,
             None,
             move || {
-                #[cfg(target_os = "macos")]
                 let libs: &[(&str, &str)] = &[
                     ("Sparkle", "MIT and bundled third-party notices"),
-                    ("GPUI", "Apache-2.0"),
-                    ("gpui-kit", "Apache-2.0"),
+                    ("GPUI, gpui-kit", "Apache-2.0"),
                     ("objc2, block2, dispatch2", "MIT"),
                     ("core-foundation", "MIT / Apache-2.0"),
                     ("finder-replace (Rust port)", "MIT · Mikhail Khrustik"),
+                    ("RE2, Abseil", "BSD-3-Clause / Apache-2.0"),
+                    ("FilmCraft", "MIT / Apache-2.0"),
                     ("Lucide icons", "ISC"),
-                    ("zip, sevenz-rust2, tar, flate2, zstd", "MIT / Apache-2.0"),
-                    ("notify", "CC0 / Artistic-2.0"),
-                    ("chrono, serde, toml", "MIT / Apache-2.0"),
-                ];
-                #[cfg(not(target_os = "macos"))]
-                let libs: &[(&str, &str)] = &[
-                    ("GPUI", "Apache-2.0"),
-                    ("gpui-kit", "Apache-2.0"),
-                    ("Velopack", "MIT"),
-                    ("windows-rs", "MIT / Apache-2.0"),
-                    ("Lucide icons", "ISC"),
-                    ("zip, sevenz-rust2, tar, flate2, zstd", "MIT / Apache-2.0"),
+                    ("7-Zip (7zz)", "LGPL-2.1-or-later / BSD-3-Clause"),
+                    ("libarchive (macOS)", "BSD-2-Clause"),
+                    ("zip, flate2, zstd, rarchive, hadris", "MIT / Apache-2.0"),
+                    ("resvg, tiny-skia", "MPL-2.0"),
+                    ("syntect, image, rayon", "MIT / Apache-2.0"),
                     ("notify", "CC0 / Artistic-2.0"),
                     ("chrono, serde, toml", "MIT / Apache-2.0"),
                 ];
@@ -3627,114 +3347,6 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
         });
     })
     .detach();
-}
-
-/// "Local drives' file names are kept in an index … · C:\ 2.1 million entries, 84 MB · E:\ indexing…"
-fn name_index_status() -> String {
-    let intro = if cfg!(target_os = "macos") {
-        t!("Yerel birimlerdeki dosya adları bir dizinde tutulur: alt klasörlerde arama milisaniyeler sürer. Dizin arka planda hazırlanır ve güncel tutulur.")
-    } else {
-        t!("Yerel sürücülerdeki dosya adları bir dizinde tutulur: alt klasörlerde arama milisaniyeler sürer. Dizin arka planda hazırlanır ve güncel tutulur.")
-    };
-    let mut s = intro.to_string();
-    let parts: Vec<String> = rf_mac::indexer::status()
-        .into_iter()
-        .map(|(root, state, live, mem)| {
-            // (a root is "C:\" on Windows and "/" or "/Volumes/X" here: trim a separator, but never the root's only one)
-            let full = root.to_string_lossy();
-            let trimmed = full.trim_end_matches(['\\', '/']);
-            let r = if trimmed.is_empty() { full.to_string() } else { trimmed.to_string() };
-            match state {
-                rf_mac::indexer::State::Building => format!("{r} {}", t!("hazırlanıyor…")),
-                rf_mac::indexer::State::Failed => format!("{r} {}", t!("dizinlenemedi")),
-                rf_mac::indexer::State::Ready => {
-                    t!("{root} {n} öğe, {mb} MB").replace("{root}", &r).replace("{n}", &(live as u64).to_string()).replace("{mb}", &(mem >> 20).to_string())
-                }
-            }
-        })
-        .collect();
-    if !parts.is_empty() {
-        s.push_str(" · ");
-        s.push_str(&parts.join(" · "));
-    }
-    s
-}
-
-/// The folders left out of the search index: the user's (removable) and the built-in ones.
-fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
-    let mut list = v_flex().py_1();
-    for (i, dir) in s.index_excluded.iter().enumerate() {
-        let d = dir.clone();
-        list = list.child(
-            h_flex()
-                .min_h(px(40.))
-                .pl(px(56.))
-                .pr_4()
-                .gap_3()
-                .items_center()
-                .child(Icon::new(L::FolderX).size(px(14.)).text_color(p.text_secondary))
-                .child(div().flex_1().min_w_0().text_sm().text_ellipsis().overflow_hidden().whitespace_nowrap().child(dir.clone()))
-                .child(
-                    div()
-                        .id(("idx-excl-rm", i))
-                        .p_1()
-                        .rounded(theme::RADIUS_SM)
-                        .hover(|st| st.bg(p.pressed))
-                        .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
-                        .on_click(move |_, _, cx| {
-                            let d = d.clone();
-                            settings::update(cx, |s| s.index_excluded.retain(|e| *e != d));
-                        }),
-                ),
-        );
-    }
-    let defaults = rf_mac::nameindex::default_excluded_names().join(", ");
-    shell(p)
-        .child(
-            h_flex()
-                .min_h(px(48.))
-                .pl(px(56.))
-                .pr_4()
-                .py_2()
-                .gap_4()
-                .items_center()
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_sm().child(t!("Dizine alınmayan klasörler")))
-                        .child(div().text_xs().text_color(p.text_secondary).child(format!(
-                            "{} {defaults}, {}. {}",
-                            t!("Her zaman:"),
-                            if cfg!(target_os = "macos") { "macOS" } else { "Windows" },
-                            t!("Bu klasörlerin içinde arama diskte yapılır. Bir klasörü sağ tıklayıp \"Aramada dizine alma\" ile de ekleyebilirsiniz.")
-                        ))),
-                )
-                .child(button("idx-excl-add", p, t!("Klasör ekle…"), |_window, cx| {
-                    #[cfg(windows)]
-                    let owner = {
-                        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                        match HasWindowHandle::window_handle(_window).map(|h| h.as_raw()) {
-                            Ok(RawWindowHandle::Win32(h)) => windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _),
-                            _ => windows::Win32::Foundation::HWND::default(),
-                        }
-                    };
-                    #[cfg(not(windows))]
-                    let owner = 0isize;
-                    if let Some(dir) = rf_mac::dialogs::pick(owner, t!("Dizine alınmayacak klasör"), rf_mac::dialogs::Pick::Folder) {
-                        let full = dir.to_string_lossy();
-                        let trimmed = full.trim_end_matches(['\\', '/']);
-                        let d = if trimmed.is_empty() { full.to_string() } else { trimmed.to_string() };
-                        settings::update(cx, |s| {
-                            if !s.index_excluded.iter().any(|e| e.eq_ignore_ascii_case(&d)) {
-                                s.index_excluded.push(d);
-                            }
-                        });
-                    }
-                })),
-        )
-        .when(!s.index_excluded.is_empty(), |d| d.child(list))
-        .into_any_element()
 }
 
 #[cfg(test)]

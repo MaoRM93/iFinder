@@ -1,41 +1,30 @@
 //! Shared sidebar/home data: drives and pinned folders, loaded off the UI thread.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::*;
 use rf_mac::{Drive, DriveKind, KnownFolder};
 
+pub(crate) fn icloud_drive_root() -> Option<&'static Path> {
+    static ROOT: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+        dirs::home_dir().map(|home| home.join("Library/Mobile Documents/com~apple~CloudDocs"))
+    });
+    ROOT.as_deref()
+}
+
 /// Drive display name with the generic fallback labels translated ("Yerel Disk (C:)").
 pub fn drive_name(d: &Drive) -> String {
-    // macOS volumes have names of their own; the mount path and a fake letter are Explorer's.
-    #[cfg(target_os = "macos")]
-    {
-        if !d.label.is_empty() {
-            return d.label.clone();
-        }
-        return match d.kind {
-            DriveKind::Removable => crate::t!("USB Sürücü"),
-            DriveKind::Network => crate::t!("Ağ Sürücüsü"),
-            DriveKind::Optical => crate::t!("DVD Sürücü"),
-            _ => crate::t!("Yerel Disk"),
-        }
-        .to_string();
+    if !d.label.is_empty() {
+        return d.label.clone();
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if d.label.is_empty() {
-            let kind = match d.kind {
-                DriveKind::Removable => crate::t!("USB Sürücü"),
-                DriveKind::Network => crate::t!("Ağ Sürücüsü"),
-                DriveKind::Optical => crate::t!("DVD Sürücü"),
-                _ => crate::t!("Yerel Disk"),
-            };
-            format!("{kind} ({}:)", d.letter)
-        } else {
-            d.display_name()
-        }
+    match d.kind {
+        DriveKind::Removable => crate::t!("USB Sürücü"),
+        DriveKind::Network => crate::t!("Ağ Sürücüsü"),
+        DriveKind::Optical => crate::t!("DVD Sürücü"),
+        _ => crate::t!("Yerel Disk"),
     }
+    .to_string()
 }
 
 #[derive(Clone)]
@@ -50,7 +39,6 @@ pub struct Pinned {
 /// of the string table (`KnownFolder::title`), because it cannot see the language setting, so
 /// every label made from it goes through the translator here.
 pub(crate) fn known_title(k: KnownFolder, _path: &std::path::Path) -> String {
-    #[cfg(target_os = "macos")]
     if k == KnownFolder::Profile {
         return rf_core::history::display_name(_path);
     }
@@ -144,8 +132,8 @@ fn load_cloud_and_wsl() -> Vec<Pinned> {
         }
     }
     if let Some(home) = dirs::home_dir() {
-        let icloud = if cfg!(target_os = "macos") { home.join("Library/Mobile Documents/com~apple~CloudDocs") } else { home.join("iCloudDrive") };
-        add("iCloud Drive".into(), icloud, L::Cloud);
+        let icloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
+        add(crate::i18n::tx("iCloud Drive", "iCloud Drive").into(), icloud, L::Cloud);
         add("Dropbox".into(), home.join("Dropbox"), L::Cloud);
     }
     if let Some(local) = dirs::data_local_dir() {
@@ -161,20 +149,6 @@ fn load_cloud_and_wsl() -> Vec<Pinned> {
     }
     for letter in ['G', 'H'] {
         add("Google Drive".into(), PathBuf::from(format!("{letter}:\\My Drive")), L::Cloud);
-    }
-    // WSL distributions registered for this user
-    #[cfg(windows)]
-    if let Ok(lxss) = windows_registry::CURRENT_USER.open(r"Software\Microsoft\Windows\CurrentVersion\Lxss") {
-        if let Ok(keys) = lxss.keys() {
-            for k in keys {
-                if let Ok(d) = lxss.open(&k) {
-                    if let Ok(name) = d.get_string("DistributionName") {
-                        let path = PathBuf::from(format!(r"\\wsl.localhost\{name}"));
-                        out.push(Pinned { title: format!("WSL: {name}"), path, icon: L::SquareTerminal });
-                    }
-                }
-            }
-        }
     }
     out
 }
@@ -236,34 +210,6 @@ impl Places {
                     }
                 }
             }
-        })
-        .detach();
-        // Phones come and go without a drive letter: ask the shell now and then. Off the UI
-        // thread, and the list is only replaced when it changed. Not while no window is in front
-        // of the user (minimised, or another app active): enumerating This PC loads shell
-        // extensions and can touch the drives; the look happens again when one comes back.
-        #[cfg(windows)]
-        cx.spawn(async move |this, cx| loop {
-            if !rf_mac::window::app_in_front() {
-                cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
-                if this.upgrade().is_none() {
-                    break;
-                }
-                continue;
-            }
-            let found = cx.background_spawn(async move { rf_mac::shellfolder::devices() }).await;
-            let alive = this
-                .update(cx, |p, cx| {
-                    if p.devices != found {
-                        p.devices = found;
-                        cx.notify();
-                    }
-                })
-                .is_ok();
-            if !alive {
-                break;
-            }
-            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
         })
         .detach();
         this
@@ -348,7 +294,6 @@ impl Places {
 
 pub fn known_icon(k: KnownFolder) -> L {
     match k {
-        #[cfg(target_os = "macos")]
         KnownFolder::Applications => L::AppWindow,
         KnownFolder::Desktop => L::Monitor,
         KnownFolder::Downloads => L::Download,
@@ -403,7 +348,6 @@ mod pins_follow_tests {
     use super::pins_after;
     use std::path::{Path, PathBuf};
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn home_pin_shows_the_username_and_a_house() {
         crate::i18n::set(crate::i18n::Lang::En);
@@ -477,7 +421,7 @@ pub fn merged_recent(system: &[Recent], settings: &crate::settings::Settings) ->
 #[cfg(test)]
 mod recent_tests {
     use super::{Recent, merged_recent};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn merged_recent_keeps_files_and_drops_folders() {

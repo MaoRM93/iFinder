@@ -101,9 +101,6 @@ impl LookManager {
 
     pub fn show(path: PathBuf, opts: ShowOpts, cx: &mut App) {
         trace::start();
-        // kabuk API'leri `C:/a/b` biçimini ayrıştıramaz (özellikler, küçük resimler boş gelir)
-        #[cfg(windows)]
-        let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
         if opts.pin {
             Self::pin_current(cx);
         } else if Self::with_active(cx, |v, w, cx| {
@@ -113,7 +110,6 @@ impl LookManager {
             // macOS: it may be a preview window from an earlier Space press, left behind the
             // main window; set the level on the live NSWindow and order it in front without
             // taking the keyboard.
-            #[cfg(target_os = "macos")]
             {
                 let hwnd = window::hwnd_of(w);
                 let _ = rf_mac::window::set_topmost(hwnd, wanted);
@@ -134,7 +130,7 @@ impl LookManager {
         let s = cx.global::<LookSettings>().clone();
         let work = rect(rf_mac::look::win::work_area_at_cursor());
         // a file in a slow place (a network drive) opens off the UI thread, in the window
-        let slow = cfg!(target_os = "macos") || rf_mac::drives::slow_to_read(&path);
+        let slow = true;
         let (viewer, prepared): (Box<dyn viewer::Viewer>, _) =
             if slow { (Box::new(window::Opening), window::Opening::prepared(&path)) } else { window::prepare_viewer(&path, cx) };
         let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
@@ -172,7 +168,6 @@ impl LookManager {
                 // makes it appear above Brysk even when DirectLook is not the active app. The
                 // keyboard is not taken (unless "focus on open" is on), so arrow keys keep
                 // stepping the selection in the file list.
-                #[cfg(target_os = "macos")]
                 let _ = h.update(cx, |_, window, _| {
                     let hwnd = window::hwnd_of(window);
                     let _ = rf_mac::window::set_topmost(hwnd, topmost);
@@ -204,8 +199,6 @@ impl LookManager {
 
     /// Seçim değişti: açık pencere yeni dosyayı gösterir.
     pub fn switch(path: PathBuf, cx: &mut App) {
-        #[cfg(windows)]
-        let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
         if Self::current_path(cx).as_ref() == Some(&path) {
             return;
         }
@@ -215,8 +208,7 @@ impl LookManager {
     pub fn run_and_close(cx: &mut App) {
         if let Some(p) = Self::current_path(cx) {
             rf_mac::sta::run(move |_| {
-                crate::open_rules_page::follow_file();
-                if let Err(e) = rf_mac::openrules::open(&p) {
+                if let Err(e) = rf_mac::shell::open(&p) {
                     log::warn!("look run: {e:#}");
                 }
             });

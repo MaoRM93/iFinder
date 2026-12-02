@@ -73,8 +73,8 @@ impl Palette {
             content_bg: hexa(0xFFFFFF, 0.50),
             card_bg: hex(0xF9F9F9),
             bar_bg: hexa(0xF9F9F9, 0.0),
-            tile_bg: hexa(0xFFFFFF, 0.70),
-            tile_hover: hexa(0xF9F9F9, 0.50),
+            tile_bg: hexa(0x000000, 0.045),
+            tile_hover: hexa(0x000000, 0.08),
             border: hexa(0x000000, 0.07),
             divider: hexa(0x000000, 0.07),
             text: hexa(0x000000, 0.90),
@@ -215,7 +215,6 @@ pub fn window_material(wanted: WindowBackgroundAppearance) -> WindowBackgroundAp
 /// The material of a popup (a menu, a flyout, a drop-down list): real glass when it was opened from a window that shows glass,
 /// else Windows' Acrylic, else none (and then [`popup_fill`] is its surface).
 pub fn popup_material(liquid: bool) -> WindowBackgroundAppearance {
-    #[cfg(target_os = "macos")]
     if crate::settings::solid_backdrop() {
         return WindowBackgroundAppearance::Opaque;
     }

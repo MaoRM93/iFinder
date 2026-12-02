@@ -30,6 +30,39 @@ const MENU_OPEN_LOCATION: u32 = 15;
 const MENU_BULK_RENAME: u32 = 16;
 const MENU_SHELF: u32 = 17;
 const MENU_OTHER_OPEN: u32 = 18;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewFileKind {
+    Txt,
+    Md,
+    Json,
+    Docx,
+    Pptx,
+    Xlsx,
+}
+
+impl NewFileKind {
+    fn stem_and_ext(self) -> (String, &'static str) {
+        match self {
+            Self::Txt => (t!("Yeni metin belgesi").to_string(), ".txt"),
+            Self::Md => (crate::i18n::tx("", "New Markdown document").to_string(), ".md"),
+            Self::Json => (crate::i18n::tx("", "New JSON file").to_string(), ".json"),
+            Self::Docx => (crate::i18n::tx("", "New Word document").to_string(), ".docx"),
+            Self::Pptx => (crate::i18n::tx("", "New PowerPoint presentation").to_string(), ".pptx"),
+            Self::Xlsx => (crate::i18n::tx("", "New Excel workbook").to_string(), ".xlsx"),
+        }
+    }
+
+    fn initial_bytes(self) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Self::Txt | Self::Md => Ok(Vec::new()),
+            Self::Json => Ok(b"{}\n".to_vec()),
+            Self::Docx => fileops::minimal_docx_bytes(),
+            Self::Pptx => fileops::minimal_pptx_bytes(),
+            Self::Xlsx => fileops::minimal_xlsx_bytes(),
+        }
+    }
+}
 const MENU_OTHER_COPY: u32 = 19;
 const MENU_OTHER_MOVE: u32 = 20;
 const MENU_EXTRACT_SMART: u32 = 21;
@@ -164,21 +197,10 @@ fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'sta
 /// are symlinks called "<name> bağlantısı" with no extension, the Finder's way of naming a link.
 /// The word comes from the existing "Bağlantı" string (Turkish takes the possessive suffix).
 pub(crate) fn shortcut_name(name: &str, created: bool) -> (String, &'static str) {
-    #[cfg(windows)]
-    {
-        if created {
-            (format!("{} - {}", name, t!("Kısayol")), ".lnk")
-        } else {
-            (name.to_string(), ".lnk")
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = created;
-        let word = t!("Bağlantı");
-        let word = if word == "Bağlantı" { "bağlantısı".to_string() } else { word.to_lowercase() };
-        (format!("{name} {word}"), "")
-    }
+    let _ = created;
+    let word = t!("Bağlantı");
+    let word = if word == "Bağlantı" { "bağlantısı".to_string() } else { word.to_lowercase() };
+    (format!("{name} {word}"), "")
 }
 
 impl FolderView {
@@ -196,21 +218,12 @@ impl FolderView {
     }
 
     /// A shell folder (a phone…) is read-only here: says so and returns true.
-    pub(crate) fn shell_read_only(&self, cx: &mut Context<Self>) -> bool {
-        let shell = matches!(self.location(), rf_core::Location::Shell { .. });
-        if shell {
-            #[cfg(windows)]
-            crate::shell_view::read_only_notice(cx);
-        }
-        shell
+    pub(crate) fn shell_read_only(&self, _cx: &mut Context<Self>) -> bool {
+        matches!(self.location(), rf_core::Location::Shell { .. })
     }
 
     pub fn copy_to_clipboard(&mut self, kind: Transfer, _window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.location(), rf_core::Location::Shell { .. }) {
-            // items of a phone: copied out with the shell's engine; cut becomes copy
-            #[cfg(windows)]
-            crate::shell_view::copy_items(cx, self.selection_shell());
-            #[cfg(not(windows))]
             let _ = cx;
             return;
         }
@@ -242,7 +255,7 @@ impl FolderView {
         let paths = self.selection_paths();
         let q = |s: String| if quoted { format!("\"{s}\"") } else { s };
         // CRLF is what Windows apps expect; macOS text (Terminal, editors) uses LF.
-        let sep = if cfg!(windows) { "\r\n" } else { "\n" };
+        let sep = "\n";
         let text = if paths.is_empty() {
             self.current_dir().map(|d| q(d.to_string_lossy().into_owned())).unwrap_or_default()
         } else {
@@ -485,41 +498,78 @@ impl FolderView {
     }
 
     pub fn create_new(&mut self, folder: bool, cx: &mut Context<Self>) {
+        if !folder {
+            self.create_new_file(NewFileKind::Txt, cx);
+            return;
+        }
         if self.shell_read_only(cx) {
             return;
         }
         let Some(dir) = self.current_dir() else { return };
-        // inside an archive: a folder entry, or an empty text file added to it
         if let Some((archive, inner)) = crate::archive_view::split(&dir) {
             let taken: Vec<String> = self.entries.iter().map(|e| e.name.to_string()).collect();
             let inner = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
-            if folder {
-                let name = crate::archive_view::unique_name(t!("Yeni klasör"), "", &taken);
-                crate::archive_view::mkdir_inside(cx, archive, inner, name.clone());
-                self.set_reselect(name);
-            } else {
-                let name = crate::archive_view::unique_name(t!("Yeni metin belgesi"), ".txt", &taken);
-                let tmp = std::env::temp_dir().join(format!("Brysk-new-{}", std::process::id()));
-                let file = tmp.join(&name);
-                if std::fs::create_dir_all(&tmp).and_then(|_| std::fs::write(&file, b"")).is_ok() {
-                    crate::archive_view::add_into(cx, archive, std::path::PathBuf::from(inner), vec![file]);
-                    self.set_reselect(name);
-                }
-            }
+            let name = crate::archive_view::unique_name(t!("Yeni klasör"), "", &taken);
+            crate::archive_view::mkdir_inside(cx, archive, inner, name.clone());
+            self.set_reselect(name);
             return;
         }
-        let name = if folder { t!("Yeni klasör") } else { t!("Yeni metin belgesi") }.to_string();
-        let task = cx.background_spawn(async move {
-            if folder { fileops::new_folder(&dir, &name) } else { fileops::new_text_file(&dir, &name) }
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(path) = task.await {
+        let name = t!("Yeni klasör").to_string();
+        let task = cx.background_spawn(async move { fileops::new_folder(&dir, &name) });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(path) => {
                 crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 let _ = this.update(cx, |v, cx| {
                     v.expect_new_item(name, cx);
                 });
             }
+            Err(e) => log::warn!("create_new failed: {e}"),
+        })
+        .detach();
+    }
+
+    pub fn create_new_file(&mut self, kind: NewFileKind, cx: &mut Context<Self>) {
+        if self.shell_read_only(cx) {
+            return;
+        }
+        let Some(dir) = self.current_dir() else { return };
+        let (stem, ext) = kind.stem_and_ext();
+        if let Some((archive, inner)) = crate::archive_view::split(&dir) {
+            let taken: Vec<String> = self.entries.iter().map(|e| e.name.to_string()).collect();
+            let inner = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
+            let name = crate::archive_view::unique_name(&stem, ext, &taken);
+            let tmp = std::env::temp_dir().join(format!("Brysk-new-{}", std::process::id()));
+            let file = tmp.join(&name);
+            match kind.initial_bytes().and_then(|bytes| {
+                std::fs::create_dir_all(&tmp)?;
+                std::fs::write(&file, bytes)?;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    crate::archive_view::add_temp_into(cx, archive, std::path::PathBuf::from(inner), file);
+                    self.set_reselect(name);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&file);
+                    log::warn!("create_new_file in archive failed: {e}");
+                }
+            }
+            return;
+        }
+        let task = cx.background_spawn(async move {
+            let bytes = kind.initial_bytes()?;
+            fileops::new_file(&dir, &stem, ext, &bytes)
+        });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(path) => {
+                crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                let _ = this.update(cx, |v, cx| {
+                    v.expect_new_item(name, cx);
+                });
+            }
+            Err(e) => log::warn!("create_new_file failed: {e}"),
         })
         .detach();
     }
@@ -615,7 +665,7 @@ impl FolderView {
     pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ei, input)) = self.renaming.take() else { return };
         let value = input.read(cx).value();
-        let typed = if cfg!(windows) { value.trim().to_string() } else { value.to_string() };
+        let typed = value.to_string();
         let new_name = match self.hidden_extension(ei, cx) {
             Some(ext) if !typed.is_empty() => format!("{typed}{ext}"),
             _ => typed,
@@ -877,14 +927,7 @@ pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
         if items.is_empty() {
             return;
         }
-        #[cfg(windows)]
-        let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        #[cfg(not(windows))]
         let ui_thread = 0u32;
-        #[cfg(windows)]
-        unsafe {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-        }
         rf_mac::sta::run(move |owner| {
             if let Err(e) = rf_mac::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("drag: {e:#}");
@@ -897,7 +940,6 @@ impl FolderView {
     /// Files dropped onto `dest` (a folder row or the current folder background).
     pub fn drop_into(&mut self, dest: PathBuf, paths: &ExternalPaths, cx: &mut Context<Self>) {
         let sources: Vec<PathBuf> = paths.paths().to_vec();
-        #[cfg(target_os = "macos")]
         if dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) {
             crate::status_center::start(cx, t!("Şununla aç").into(), move |_| {
                 for path in sources { rf_mac::shell::open_with_app(&path, &dest)?; }
@@ -908,12 +950,7 @@ impl FolderView {
         if sources.is_empty() || rf_mac::dnd::is_invalid_drop(&sources, &dest) {
             return;
         }
-        let (ctrl, shift) = {
-            #[cfg(target_os = "macos")]
-            { (rf_mac::input::alt_down(), rf_mac::input::cmd_down()) }
-            #[cfg(not(target_os = "macos"))]
-            { (rf_mac::input::ctrl_down(), rf_mac::input::shift_down()) }
-        };
+        let (ctrl, shift) = (rf_mac::input::alt_down(), rf_mac::input::cmd_down());
         let kind = rf_mac::dnd::default_transfer(&sources, &dest, ctrl, shift);
         crate::status_center::transfer(cx, kind, sources, dest);
     }
@@ -958,16 +995,20 @@ impl FolderView {
         self.refresh_places(cx);
     }
 
-    /// Our Properties window for the selection (or the current folder when nothing is selected).
-    pub fn properties(&self, cx: &mut App) {
+    /// System Get Info window for the selection (or the current folder when nothing is selected).
+    pub fn properties(&self, _cx: &mut App) {
         let mut paths = self.selection_paths();
         if paths.is_empty() {
             paths.extend(self.current_dir());
         }
-        crate::properties_view::open(paths, self.images.clone(), cx);
+        std::thread::spawn(move || {
+            if let Err(e) = rf_mac::shell::show_info(&paths) {
+                log::warn!("show_info: {e:#}");
+            }
+        });
     }
 
-    /// Opens the selected files with one of the user's own programs for their type (a row of "Open with"; Settings > File types).
+    /// Opens the selected files with an application selected from the system’s “Open with” list.
     /// A program that cannot be started is told to the user: this was asked for by name.
     pub fn open_selection_in(&mut self, program: String, window: &mut Window, cx: &mut Context<Self>) {
         let files = self.selection_paths();
@@ -982,7 +1023,7 @@ impl FolderView {
         std::thread::spawn(move || {
             let mut failed = None;
             for f in &files {
-                if let Err(e) = rf_mac::openrules::open_in(&started, f) {
+                if let Err(e) = rf_mac::shell::open_with_app(f, std::path::Path::new(&started)) {
                     log::warn!("open with {started:?}: {e:#}");
                     failed = Some(format!("{e:#}"));
                     break;
@@ -994,7 +1035,7 @@ impl FolderView {
             if let Ok(Some(why)) = rx.await {
                 let _ = cx.update(|window, cx| {
                     crate::prompt::show(
-                        format!("{}: {}", t!("Program başlatılamadı"), rf_core::openrules::program_label(&program)),
+                        format!("{}: {}", t!("Program başlatılamadı"), std::path::Path::new(&program).file_stem().and_then(|s| s.to_str()).unwrap_or(&program)),
                         Some(format!("{program}\n{why}")),
                         None,
                         vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],

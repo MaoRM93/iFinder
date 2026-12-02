@@ -19,7 +19,6 @@ use rf_mac::recycle::RecycleItem;
 use crate::actions::{DeleteItems, DeletePermanently, InvertSelection, SelectAll};
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::image_cache::ImageCache;
-use crate::recycle_settings_view::{BinDialogEvent, BinSettingsDialog, Store};
 use crate::recycle_text;
 use crate::theme::{self, Palette};
 
@@ -51,9 +50,6 @@ pub struct RecycleView {
     took_focus: bool,
     /// What the last command did, under the title; `true` = it is a problem.
     status: Option<(String, bool)>,
-    /// The bin's settings dialog, while it is open.
-    settings: Option<Entity<BinSettingsDialog>>,
-    _settings_sub: Option<Subscription>,
     /// The shared cache of the shell's own icons: a row asks it for the picture of the item's stored copy.
     images: Entity<ImageCache>,
     _images_sub: Subscription,
@@ -99,8 +95,6 @@ impl RecycleView {
             focus: cx.focus_handle(),
             took_focus: false,
             status: None,
-            settings: None,
-            _settings_sub: None,
             images,
             _images_sub,
         };
@@ -171,24 +165,15 @@ impl RecycleView {
 
     fn empty_bin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.status = None;
-        // Windows' shell asks before emptying; the macOS Trash backend leaves the question to
-        // us, so this page asks it there (the same dialog as "delete for good").
-        #[cfg(windows)]
-        {
-            let _ = window;
-            self.run(cx, || rf_mac::recycle::empty(true));
-        }
-        #[cfg(not(windows))]
-        {
-            let count = crate::i18n::items(self.items.len());
-            let me = cx.entity().downgrade();
-            let message = format!(
-                "{count} {}\n{}",
-                if cfg!(target_os = "macos") { t!("Çöp Sepetinden kalıcı olarak silinecek.") } else { t!("Geri Dönüşüm Kutusu'ndan kalıcı olarak silinecek.") },
-                t!("Bu işlem geri alınamaz.")
-            );
-            crate::prompt::show(
-                if cfg!(target_os = "macos") { t!("Çöp Sepetini boşalt") } else { t!("Geri Dönüşüm Kutusu'nu boşalt") },
+        let count = crate::i18n::items(self.items.len());
+        let me = cx.entity().downgrade();
+        let message = format!(
+            "{count} {}\n{}",
+            t!("Çöp Sepetinden kalıcı olarak silinecek."),
+            t!("Bu işlem geri alınamaz.")
+        );
+        crate::prompt::show(
+            t!("Çöp Sepetini boşalt"),
                 Some(message),
                 None,
                 vec![
@@ -201,7 +186,6 @@ impl RecycleView {
                 window,
                 cx,
             );
-        }
     }
 
     /// Delete, Shift+Delete and Ctrl+D reach the page also while the search box has the keyboard (the box does not take the
@@ -217,7 +201,7 @@ impl RecycleView {
 
     /// "Kalıcı olarak sil": asks (our dialog: how many items, that it cannot be undone), then deletes exactly the selected, shown items.
     pub fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.settings.is_some() {
+        if self.busy {
             return;
         }
         let rows = rf_core::recycle_bin::command_targets(&self.order, &self.selected);
@@ -264,35 +248,8 @@ impl RecycleView {
         cx.notify();
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
-            return;
-        }
-        let store: Store = std::sync::Arc::new(rf_mac::recycle_settings::SystemBinSettings);
-        let dlg = cx.new(|cx| BinSettingsDialog::new(store, window, cx));
-        self._settings_sub = Some(cx.subscribe_in(&dlg, window, |this, _, ev: &BinDialogEvent, window, cx| {
-            let BinDialogEvent::Closed(saved) = ev;
-            this.settings = None;
-            this.status = match saved {
-                Some(rf_core::recycle_bin::SaveOutcome::Saved { .. }) => Some((
-                    if cfg!(target_os = "macos") { t!("Çöp Sepeti ayarları kaydedildi") } else { t!("Geri Dönüşüm Kutusu ayarları kaydedildi") }.to_string(),
-                    false,
-                )),
-                Some(rf_core::recycle_bin::SaveOutcome::Unchanged) => Some((t!("Ayarlarda değişiklik yok").to_string(), false)),
-                None => this.status.take(),
-            };
-            window.focus(&this.focus, cx);
-            cx.notify();
-        }));
-        self.settings = Some(dlg);
-        cx.notify();
-    }
-
     /// Our menu: on a row, for the rows selected; on the background, the bin's own commands.
     fn context_menu(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
-            return;
-        }
         if let Some(i) = row {
             if !self.selected.contains(&i) {
                 self.selected.clear();
@@ -322,13 +279,6 @@ impl RecycleView {
                 .enabled(has_sel),
             );
         }
-        items.push(Item::Separator);
-        items.push(Item::action(
-            if cfg!(target_os = "macos") { t!("Çöp Sepeti ayarları…") } else { t!("Geri Dönüşüm Kutusu ayarları…") },
-            MenuIcon::Lucide(L::Settings),
-            move |window, cx| {
-            let _ = me.update(cx, |v, cx| v.open_settings(window, cx));
-        }));
         fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 }
@@ -437,7 +387,7 @@ impl Render for RecycleView {
             .child(
                 v_flex()
                     .flex_1()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if cfg!(target_os = "macos") { t!("Çöp Sepeti") } else { t!("Geri Dönüşüm Kutusu") }))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Çöp Sepeti")))
                     .child(div().text_xs().text_color(p.text_secondary).child(if filtered {
                         format!("{} / {} · {}", self.order.len(), crate::i18n::items(self.items.len()), format::size(total))
                     } else {
@@ -470,9 +420,6 @@ impl Render for RecycleView {
             .child(
                 button("rb-empty", L::Trash, t!("Kutuyu boşalt"), !self.items.is_empty() && !self.busy, &p)
                     .on_click(cx.listener(|this, _, window, cx| this.empty_bin(window, cx))),
-            )
-            .child(
-                button("rb-settings", L::Settings, t!("Ayarlar"), true, &p).on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             );
 
         let body: AnyElement = if self.loading && self.items.is_empty() {
@@ -484,15 +431,13 @@ impl Render for RecycleView {
                 .justify_center()
                 .gap_2()
                 .child(Icon::new(L::Trash).size(px(40.)).text_color(p.text_tertiary))
-                .child(div().text_color(p.text_secondary).child(if cfg!(target_os = "macos") { t!("Çöp sepeti boş") } else { t!("Geri dönüşüm kutusu boş") }))
-                .when(cfg!(target_os = "macos"), |d| {
-                    d.child(div().pt_2().text_xs().text_color(p.text_tertiary).child(t!("Başka uygulamaların çöp sepetine attığı öğeler yalnızca Tam Disk Erişimi verildiğinde listelenir.")))
-                        .child(
-                            button("rb-fda", L::Settings, t!("Tam Disk Erişimi ayarlarını aç"), true, &p).on_click(|_, _, _| {
-                                rf_mac::open_full_disk_access_settings();
-                            }),
-                        )
-                })
+                .child(div().text_color(p.text_secondary).child(t!("Çöp sepeti boş")))
+                .child(div().pt_2().text_xs().text_color(p.text_tertiary).child(t!("Başka uygulamaların çöp sepetine attığı öğeler yalnızca Tam Disk Erişimi verildiğinde listelenir.")))
+                .child(
+                    button("rb-fda", L::Settings, t!("Tam Disk Erişimi ayarlarını aç"), true, &p).on_click(|_, _, _| {
+                        rf_mac::open_full_disk_access_settings();
+                    }),
+                )
                 .into_any_element()
         } else if self.order.is_empty() {
             div().p_6().text_sm().text_color(p.text_secondary).child(t!("Eşleşen öğe yok")).into_any_element()
@@ -606,7 +551,6 @@ impl Render for RecycleView {
             .child(header)
             .when(!self.items.is_empty(), |d| d.child(columns))
             .child(body)
-            .children(self.settings.clone())
     }
 }
 

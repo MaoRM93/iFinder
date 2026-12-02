@@ -17,7 +17,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -25,8 +25,7 @@ use anyhow::{Context, Result, bail};
 
 use super::{
     Cancelled, CompressCtx, Item, Kind, Options, PasswordError, Progress, collect, kind_of, names,
-    open_7z_archive, open_source, open_stream, sanitize, split_name, sz_content_methods, sz_is_encrypted,
-    sz_password, sz_put, tar_put, volume, zip_put, zstd_level, CHUNK,
+    open_source, open_stream, sanitize, split_name, volume, zip_put, CHUNK,
 };
 
 /// What an edit did.
@@ -405,24 +404,7 @@ fn rewrite_zip(
     Ok(n_removed)
 }
 
-/// Reader that forwards to the 7z entry stream while reporting progress / honouring cancel.
-struct Pump<'a, 'b> {
-    r: &'a mut dyn Read,
-    ctx: &'a mut CompressCtx<'b>,
-}
-
-impl Read for Pump<'_, '_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if (self.ctx.cancelled)() {
-            self.ctx.was_cancelled = true;
-            return Err(io::Error::other("iptal"));
-        }
-        let n = self.r.read(buf)?;
-        self.ctx.done += n as u64;
-        self.ctx.emit(false);
-        Ok(n)
-    }
-}
+// (Pump removed: 7z rewriting now uses 7zz directly)
 
 fn rewrite_7z(
     archive: &Path,
@@ -433,69 +415,111 @@ fn rewrite_7z(
     items: &[Item],
     ctx: &mut CompressCtx,
 ) -> Result<u64> {
-    // Header-encrypted archives only open with the password; otherwise look at the coders.
-    let (ar, header_encrypted) = match open_7z_archive(archive, &Options::default()) {
-        Ok(a) => (a, false),
-        Err(e) if e.downcast_ref::<PasswordError>() == Some(&PasswordError::Required) => {
-            (open_7z_archive(archive, opts)?, true)
-        }
-        Err(e) => return Err(e),
-    };
-    let encrypted = header_encrypted || sz_is_encrypted(&ar);
+    let encrypted = super::sevenzip::needs_password(archive)?;
     if encrypted && opts.pw().is_none() {
         return Err(PasswordError::Required.into());
     }
-    let mut keep = 0u64;
-    for e in &ar.files {
-        if !e.is_anti_item && !e.is_directory && !removed(&e.name) {
-            keep += e.size;
+    let entries = super::sevenzip::list(archive, opts)?;
+    let mut n_removed = 0u64;
+    for e in &entries {
+        if removed(&e.path) {
+            n_removed += 1;
         }
     }
-    ctx.total += keep;
-    let mut reader = sevenz_rust2::ArchiveReader::from_archive(ar, open_source(archive)?, sz_password(opts));
-    let mut sw = sevenz_rust2::ArchiveWriter::create(part).map_err(|e| anyhow::Error::new(e).context("7z oluşturulamadı"))?;
-    sw.set_content_methods(sz_content_methods(5, if encrypted { opts.pw() } else { None }));
 
-    let mut n_removed = 0u64;
-    let mut failure: Option<anyhow::Error> = None;
-    let res = reader.for_each_entries(|e, r| {
-        if e.is_anti_item {
-            return Ok(true);
+    let stage_dir = std::env::temp_dir().join(format!(
+        "rf-7z-edit-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    struct CleanDir(PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        if removed(&e.name) {
-            n_removed += 1;
-            return Ok(true);
+    }
+    fs::create_dir_all(&stage_dir)?;
+    let _guard = CleanDir(stage_dir.clone());
+
+    let mut dummy_prog = |_: Progress| {};
+    super::sevenzip::extract(archive, &stage_dir, opts, &mut dummy_prog, ctx.cancelled)?;
+
+    // Apply deletions and renames inside staging directory.
+    let mut to_remove: Vec<String> = Vec::new();
+    let mut to_rename: Vec<(String, String)> = Vec::new();
+    for e in &entries {
+        let n = norm(&e.path);
+        if n.is_empty() {
+            continue;
         }
-        if let Err(err) = check(ctx) {
-            failure = Some(err);
-            return Ok(false);
+        if removed(&e.path) {
+            to_remove.push(n);
+        } else if let Some(new_name) = map(&e.path) {
+            to_rename.push((n, norm(&new_name)));
         }
-        ctx.current = e.name.clone();
-        let mut entry = e.clone();
-        if let Some(new) = map(&e.name) {
-            entry.name = new;
-        }
-        let pushed = if e.is_directory {
-            sw.push_archive_entry::<&[u8]>(entry, None).map(|_| ())
+    }
+    for r in &to_remove {
+        let p = stage_dir.join(r);
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(&p);
         } else {
-            sw.push_archive_entry(entry, Some(Pump { r, ctx: &mut *ctx })).map(|_| ())
-        };
-        match pushed {
-            Ok(()) => Ok(true),
-            Err(err) => {
-                failure = Some(anyhow::Error::new(err).context(format!("7z'ye yazılamadı: {}", e.name)));
-                Ok(false)
+            let _ = fs::remove_file(&p);
+        }
+    }
+    // Rename shortest paths first so renaming a folder moves all its children in one atomic step.
+    to_rename.sort_by_key(|(a, _)| a.len());
+    for (old_rel, new_rel) in &to_rename {
+        let src = stage_dir.join(old_rel);
+        let dst = stage_dir.join(new_rel);
+        if src.exists() && src != dst {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let _ = fs::rename(&src, &dst);
+        }
+    }
+
+    // Copy/link new items into staging directory.
+    for item in items {
+        let dst = stage_dir.join(&item.name);
+        if item.is_dir {
+            fs::create_dir_all(&dst)?;
+        } else {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if let Some(target) = item.link() {
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::symlink(target, &dst);
+                }
+            } else {
+                fs::copy(&item.path, &dst)?;
             }
         }
-    });
-    if let Some(e) = failure {
-        return Err(e);
     }
-    res.map_err(|e| super::map_7z_pw(e, opts))?;
-    for item in items {
-        sz_put(&mut sw, item, ctx)?;
+
+    // Collect top-level entries in staging to pass to 7zz a.
+    let mut top_sources = Vec::new();
+    for e in fs::read_dir(&stage_dir)? {
+        top_sources.push(e?.path());
     }
-    sw.finish()?.flush()?;
+    if top_sources.is_empty() {
+        // Empty 7z archive: create an empty 7z header.
+        let empty_7z = [0x37u8, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04, 0x8D, 0x9B, 0xD5, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        fs::write(part, empty_7z)?;
+    } else {
+        super::sevenzip::compress_7z(
+            &top_sources,
+            part,
+            5,
+            if encrypted { opts.pw() } else { None },
+            None,
+            ctx,
+        )?;
+    }
     Ok(n_removed)
 }
 
@@ -511,91 +535,8 @@ fn rewrite_tar(
     let old_len = super::source_len(archive)?;
     ctx.total += old_len;
     let counter = Rc::new(Cell::new(0u64));
-    let mut ar = tar::Archive::new(open_stream(kind, archive, counter.clone())?);
-    let out = BufWriter::with_capacity(CHUNK, File::create(part)?);
-    let n: u64;
-    let finish: Box<dyn FnOnce() -> io::Result<()>>;
-    match kind {
-        Kind::Tar => {
-            let (k, out) = tar_copy(out, &mut ar, &counter, old_len, removed, map, items, ctx)?;
-            n = k;
-            finish = Box::new(move || out.into_inner().map_err(|e| e.into_error())?.flush());
-        }
-        Kind::TarGz => {
-            let enc = flate2::write::GzEncoder::new(out, flate2::Compression::new(6));
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
-            n = k;
-            finish = Box::new(move || enc.finish()?.flush());
-        }
-        Kind::TarZst => {
-            let enc = zstd::Encoder::new(out, zstd_level(5))?;
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
-            n = k;
-            finish = Box::new(move || enc.finish()?.flush());
-        }
-        Kind::TarXz => {
-            let enc = lzma_rust2::XzWriter::new(out, lzma_rust2::XzOptions::with_preset(5))?;
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
-            n = k;
-            finish = Box::new(move || enc.finish()?.flush());
-        }
-        Kind::TarBz2 => {
-            let enc = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(6));
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
-            n = k;
-            finish = Box::new(move || enc.finish()?.flush());
-        }
-        _ => bail!("Bu arşiv biçimi düzenlenemez"),
-    }
-    finish().context("Arşiv yazılamadı")?;
-    Ok(n)
-}
-
-/// Copies the old tar entries (minus the removed ones) into a new builder, then the new items.
-fn tar_copy<W: Write, R: Read>(
-    w: W,
-    ar: &mut tar::Archive<R>,
-    counter: &Rc<Cell<u64>>,
-    old_len: u64,
-    removed: &dyn Fn(&str) -> bool,
-    map: &dyn Fn(&str) -> Option<String>,
-    items: &[Item],
-    ctx: &mut CompressCtx,
-) -> Result<(u64, W)> {
-    let mut tb = tar::Builder::new(w);
-    let mut n_removed = 0u64;
-    for e in ar.entries().context("Tar okunamadı")? {
-        check(ctx)?;
-        let mut e = e.context("Tar girdisi okunamadı")?;
-        let t = e.header().entry_type();
-        if !(t.is_file() || t.is_dir() || t.is_contiguous() || t.is_symlink() || t.is_hard_link()) {
-            continue; // pax / GNU metadata records are regenerated by the builder
-        }
-        let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
-        if removed(&name) {
-            n_removed += 1;
-            continue;
-        }
-        let new_name = map(&name).unwrap_or_else(|| name.clone());
-        let mut h = e.header().clone();
-        if t.is_symlink() || t.is_hard_link() {
-            let target = e.link_name().context("Tar bağlantısı okunamadı")?.map(|l| l.into_owned());
-            match target {
-                Some(l) => tb.append_link(&mut h, &new_name, l)?,
-                None => continue,
-            }
-        } else {
-            tb.append_data(&mut h, &new_name, &mut e).with_context(|| format!("Kopyalanamadı: {name}"))?;
-        }
-        ctx.current = name;
-        ctx.done = counter.get();
-        ctx.emit(false);
-    }
-    ctx.done = old_len;
-    for item in items {
-        tar_put(&mut tb, item, ctx)?;
-    }
-    Ok((n_removed, tb.into_inner()?))
+    let stream = open_stream(kind, archive, counter.clone())?;
+    super::libarchive_ffi::rewrite_tar_archive(kind, stream, part, old_len, counter, removed, map, items, ctx)
 }
 
 #[cfg(test)]
@@ -633,11 +574,8 @@ mod tests {
                 compress_with(&[root], &arch, format, 5, &co, &mut |_| {}, &|| false).unwrap();
             }
             None => {
-                // tar.gz has no writer in the public API; build it directly
-                let enc = flate2::write::GzEncoder::new(File::create(&arch).unwrap(), flate2::Compression::new(6));
-                let mut tb = tar::Builder::new(enc);
-                tb.append_dir_all("proje", &root).unwrap();
-                tb.into_inner().unwrap().finish().unwrap();
+                let co = CompressOptions::default();
+                compress_with(&[root], &arch, Format::TarGz, 5, &co, &mut |_| {}, &|| false).unwrap();
             }
         }
         (out, arch)

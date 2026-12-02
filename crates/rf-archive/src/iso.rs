@@ -72,7 +72,11 @@ fn walk<F: FileSystem>(fs: &mut F) -> Result<Vec<Node>> {
             let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             let mtime = meta.modified().map(|d| {
                 let s = d.unix_seconds();
-                if s >= 0 { UNIX_EPOCH + Duration::from_secs(s as u64) } else { UNIX_EPOCH - Duration::from_secs(s.unsigned_abs()) }
+                if s >= 0 {
+                    UNIX_EPOCH.checked_add(Duration::from_secs(s as u64)).unwrap_or(UNIX_EPOCH)
+                } else {
+                    UNIX_EPOCH.checked_sub(Duration::from_secs(s.unsigned_abs())).unwrap_or(UNIX_EPOCH)
+                }
             });
             match meta.file_type() {
                 FileType::Dir => children.push(Node { path, id: e.node(), is_dir: true, size: 0, mtime }),
@@ -160,7 +164,7 @@ fn extract_fs<F: FileSystem>(
     let mut total = 0u64;
     for n in &nodes {
         sanitize(&n.path)?;
-        total += n.size;
+        total = total.saturating_add(n.size);
     }
     let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(only.clone());
     for n in &nodes {

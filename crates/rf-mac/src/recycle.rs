@@ -133,10 +133,22 @@ fn remove_for_good(path: &Path) -> std::io::Result<()> {
 /// Moves a path back out of the Trash: a rename on one volume, a copy and a delete when the
 /// fallback put an item of another volume into the home Trash.
 fn move_path(from: &Path, to: &Path) -> anyhow::Result<()> {
-    std::fs::rename(from, to).or_else(|_| {
-        crate::fileops::copy_recursive(from, to)?;
-        crate::fileops::remove_recursive(from)
-    })
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let parent = to.parent().ok_or_else(|| anyhow::anyhow!("missing parent directory"))?;
+    let tracker = std::sync::Arc::new(crate::fileops::Tracker::new(
+        Box::new(|_, _, _| {}),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
+    crate::fastcopy::transfer(crate::fileops::Transfer::Move, &[from.to_path_buf()], parent, tracker.clone())?;
+    let actual = tracker.results.lock().unwrap().last().map(|(_, dst)| dst.clone());
+    if let Some(actual) = actual {
+        if actual != to {
+            std::fs::rename(&actual, to)?;
+        }
+    }
+    Ok(())
 }
 
 /// Moves `path` to the Trash with `NSFileManager`, so it lands in the right volume's Trash,
@@ -166,10 +178,7 @@ pub fn trash(path: &Path) -> anyhow::Result<PathBuf> {
     let name = path.file_name().ok_or_else(|| anyhow::anyhow!("ad yok"))?.to_string_lossy().into_owned();
     let is_dir = std::fs::symlink_metadata(path).map(|m| m.file_type().is_dir()).unwrap_or(false);
     let dest = available(&dir, &name, is_dir);
-    std::fs::rename(path, &dest).or_else(|_| {
-        crate::fileops::copy_recursive(path, &dest)?;
-        crate::fileops::remove_recursive(path)
-    })?;
+    move_path(path, &dest)?;
     record_original(path, &dest);
     Ok(dest)
 }

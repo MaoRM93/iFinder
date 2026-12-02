@@ -21,8 +21,11 @@ pub fn is_browsable(p: &Path) -> bool {
         || (n.ends_with(".001") && rf_archive::is_supported(p))
 }
 
-const ARCHIVE_SUFFIXES: [&str; 18] =
-    [".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar.bz2", ".tbz2", ".tbz", ".jar", ".apk", ".nupkg", ".vsix", ".rar", ".iso"];
+const ARCHIVE_SUFFIXES: [&str; 26] = [
+    ".zip", ".zipx", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tzst",
+    ".tar.bz2", ".tbz2", ".tbz", ".jar", ".apk", ".nupkg", ".vsix", ".rar", ".iso",
+    ".cab", ".wim", ".cpio", ".deb", ".rpm", ".xar", ".arj",
+];
 
 fn lower_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
@@ -43,12 +46,6 @@ pub fn is_browsable_by_name(p: &Path) -> bool {
 /// Never opens the file.
 pub fn may_be_archive_name(p: &Path) -> bool {
     is_browsable_by_name(p) || lower_name(p).ends_with(".001")
-}
-
-/// WinRAR's Rar.exe (looked up once; RAR creation needs it).
-pub fn winrar() -> Option<PathBuf> {
-    static EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    EXE.get_or_init(rf_archive::rar_exe).clone()
 }
 
 // ---------- passwords (remembered for this session only, never written to disk) ----------
@@ -112,17 +109,30 @@ pub fn needs_password_now(archive: &Path) -> bool {
 
 /// Paste / drop into an archive's folder view: adds `sources` under `inner`.
 pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, sources: Vec<PathBuf>) {
+    add_into_inner(cx, archive, inner, sources, None);
+}
+
+/// Like [`add_into`], but removes `temp_file` after the archive operation completes.
+pub fn add_temp_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, temp_file: PathBuf) {
+    add_into_inner(cx, archive, inner, vec![temp_file.clone()], Some(temp_file));
+}
+
+fn add_into_inner(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, sources: Vec<PathBuf>, cleanup: Option<PathBuf>) {
     let title = format!("{} {} → {}", t!("Arşive ekleniyor:"), crate::i18n::items(sources.len()), rf_core::history::display_name(&archive));
     let inner_dir = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
     crate::status_center::start(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
-        match rf_archive::add(&archive, &sources, &inner_dir, &opts, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+        let res = match rf_archive::add(&archive, &sources, &inner_dir, &opts, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
             Ok(_) => Ok(true),
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
             Err(e) => Err(e),
+        };
+        if let Some(p) = cleanup {
+            let _ = std::fs::remove_file(p);
         }
+        res
     });
 }
 
@@ -379,7 +389,7 @@ pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
             Err(e) => return Err(e),
         };
         for p in real {
-            rf_mac::openrules::open(&p)?;
+            rf_mac::shell::open(&p)?;
         }
         Ok(true)
     });

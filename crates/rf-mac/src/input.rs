@@ -9,7 +9,13 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
 /// The mouse pointer in screen points (top-left origin, as GPUI uses).
 pub fn cursor_pos() -> (i32, i32) {
-    CGEvent::new(CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok().unwrap_or_else(|| CGEventSource::new(CGEventSourceStateID::HIDSystemState).unwrap()))
+    let Some(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+        .or_else(|_| CGEventSource::new(CGEventSourceStateID::HIDSystemState))
+        .ok()
+    else {
+        return (0, 0);
+    };
+    CGEvent::new(source)
         .map(|e| {
             let p = e.location();
             (p.x.round() as i32, p.y.round() as i32)

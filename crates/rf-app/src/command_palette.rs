@@ -33,21 +33,14 @@ fn commands() -> Vec<Cmd> {
         cmd!("Diğer sekmeleri kapat", "", L::X, CloseOtherTabs),
         cmd!("Tüm sekmeleri kapat", "", L::X, CloseAllTabs),
         cmd!("Kapatılan sekmeyi yeniden aç", "Ctrl+Shift+T", L::RotateCcw, ReopenClosedTab),
-        #[cfg(target_os = "macos")]
         cmd!("Çoğalt", "Cmd+D", L::Copy, DuplicateItems),
-        #[cfg(target_os = "macos")]
         cmd!("Buraya taşı", "Cmd+Alt+V", L::ClipboardPaste, MoveHere),
-        #[cfg(target_os = "macos")]
         cmd!("Klasöre git…", "Cmd+Shift+G", L::FolderOpen, GoToFolder),
         cmd!("Yeni klasör", "Ctrl+Shift+N", L::FolderPlus, NewFolder),
         cmd!("Yeni metin belgesi", "", L::FilePlus, NewTextFile),
         cmd!("Yenile", "F5", L::RotateCw, Refresh),
-        #[cfg(windows)]
-        cmd!("Ağ sürücüsüne bağlan…", "", L::Network, MapNetworkDrive),
         cmd!("Brysk'ı yeniden başlat", "Ctrl+Alt+Shift+R", L::RotateCw, RestartApp),
         cmd!("Oturumu kaydet…", "", L::Save, SaveSession),
-        #[cfg(windows)]
-        cmd!("Ağ sürücüsü bağlantısını kes…", "", L::Network, DisconnectNetworkDrive),
         cmd!("Geri", "Alt+←", L::ArrowLeft, GoBack),
         cmd!("İleri", "Alt+→", L::ArrowRight, GoForward),
         cmd!("Üst klasör", "Alt+↑", L::ArrowUp, GoUp),
@@ -69,10 +62,6 @@ fn commands() -> Vec<Cmd> {
         cmd!("Her zaman üstte", "", L::Pin, ToggleAlwaysOnTop),
         cmd!("Kompakt görünüm", "", L::PictureInPicture2, ToggleCompactOverlay),
         cmd!("Klasör takma adına git", "@", L::AtSign, GoToFolderAlias),
-        #[cfg(windows)]
-        cmd!("Sağa döndür", "", L::RotateCw, RotateRight),
-        #[cfg(windows)]
-        cmd!("Sola döndür", "", L::RotateCcw, RotateLeft),
         cmd!("Simgeleri küçült", "Ctrl+-", L::ZoomOut, ZoomOut),
         cmd!("Çift panel aç/kapat", "Ctrl+Shift+D", L::Columns2, ToggleDualPane),
         cmd!("Panel değiştir", "F6", L::ArrowLeftRight, SwitchPane),
@@ -82,11 +71,7 @@ fn commands() -> Vec<Cmd> {
         cmd!("Önizleme paneli", "Alt+P", L::PanelRight, TogglePreview),
         cmd!("Kenar çubuğu", "Ctrl+B", L::PanelLeft, ToggleSidebar),
         cmd!("Terminalde aç", "Ctrl+Shift+`", L::SquareTerminal, OpenTerminal),
-        #[cfg(windows)]
-        cmd!("Terminalde yönetici olarak aç", "", L::ShieldCheck, OpenTerminalAdmin),
         cmd!("Düzenleyicide aç", "", L::Code, OpenInIde),
-        #[cfg(windows)]
-        cmd!("Klasörü düzenle", "", L::WandSparkles, OrganizeFolder),
         cmd!("Açık / koyu tema", "Ctrl+Alt+T", L::SunMoon, ToggleTheme),
         cmd!("Yeni pencerede aç", "Ctrl+Alt+Enter", L::AppWindow, OpenInNewWindow),
         cmd!("Tümünü seç", "Ctrl+A", L::SquareCheck, SelectAll),
@@ -97,15 +82,12 @@ fn commands() -> Vec<Cmd> {
         cmd!("Yapıştır", "Ctrl+V", L::ClipboardPaste, PasteItems),
         cmd!("Seçili klasöre yapıştır", "Ctrl+Shift+V", L::ClipboardPaste, PasteIntoSelected),
         cmd!("Kısayol olarak yapıştır", "", L::Link, PasteShortcut),
-        cmd!(if cfg!(target_os = "macos") { "Çöp Sepetine taşı" } else { "Geri dönüşüm kutusuna taşı" }, "Del", L::Trash, DeleteItems),
+        cmd!("Çöp Sepetine taşı", "Del", L::Trash, DeleteItems),
         cmd!("Kalıcı olarak sil", "Shift+Del", L::TrashOff, DeletePermanently),
         cmd!("Yeniden adlandır", "F2", L::Pencil, RenameItem),
         cmd!("Geri al", "Ctrl+Z", L::Undo2, Undo),
         cmd!("Yolu kopyala", "Ctrl+Shift+C", L::Link, CopyPath),
         cmd!("Birlikte aç…", "", L::AppWindow, OpenWith),
-        #[cfg(not(target_os = "macos"))]
-        cmd!("Özellikler", "Alt+Enter", L::Info, Properties),
-        #[cfg(target_os = "macos")]
         cmd!("Bilgi Al", "Cmd+I", L::Info, Properties),
         cmd!("Sağ tık menüsü", "Shift+F10", L::Menu, ShowContextMenu),
     ]

@@ -428,69 +428,6 @@ mod tests {
         z.finish().unwrap();
     }
 
-    /// CorelDRAW: the whole drawing, not the page; a blank page is passed over.
-    // (a Windows fixture: paths and ZIP timestamps)
-    #[cfg(windows)]
-    #[test]
-    fn coreldraw_shows_the_drawing() {
-        let p = temp("a.cdr");
-        zip_file(&p, &[("mimetype", b"application/x-vnd.corel.zcf.draw.document+zip".to_vec()), ("previews/page1.png", png(18, 25, [255, 255, 255])), ("previews/thumbnail.png", png(34, 25, [200, 30, 30]))]);
-        let img = preview(&p).expect("picture");
-        assert_eq!(img.dimensions(), (34, 25));
-        assert_eq!(img.get_pixel(3, 3).0, [200, 30, 30, 255]);
-        // no thumbnail and a blank page: nothing (the icon stays)
-        let q = temp("b.cdr");
-        zip_file(&q, &[("previews/page1.png", png(18, 25, [255, 255, 255]))]);
-        assert!(preview(&q).is_none());
-        // no thumbnail, a page with something on it: the page
-        let r = temp("c.cdr");
-        zip_file(&r, &[("previews/page1.png", png(18, 25, [10, 10, 10]))]);
-        assert_eq!(preview(&r).map(|i| i.dimensions()), Some((18, 25)));
-    }
-
-    // (a Windows fixture: paths and ZIP timestamps)
-    #[cfg(windows)]
-    #[test]
-    fn other_zip_formats() {
-        let p = temp("a.kra");
-        zip_file(&p, &[("preview.png", png(8, 8, [1, 2, 3])), ("mergedimage.png", png(40, 30, [9, 9, 9]))]);
-        assert_eq!(preview(&p).map(|i| i.dimensions()), Some((40, 30)));
-        let q = temp("a.procreate");
-        zip_file(&q, &[("Art/QuickLook/Thumbnail.png", png(12, 16, [9, 9, 9]))]);
-        assert_eq!(preview(&q).map(|i| i.dimensions()), Some((12, 16)));
-    }
-
-    // (a Windows fixture: paths and ZIP timestamps)
-    #[cfg(windows)]
-    #[test]
-    fn xmp_thumbnail_in_postscript() {
-        let jpeg = {
-            let mut out = Vec::new();
-            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(20, 10, image::Rgb([0, 128, 255])))
-                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg)
-                .unwrap();
-            out
-        };
-        let b64 = {
-            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut s = String::new();
-            for (i, c) in jpeg.chunks(3).enumerate() {
-                let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-                for k in 0..4 {
-                    s.push(if k <= c.len() { T[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
-                }
-                if i % 19 == 18 {
-                    s.push_str("&#xA;");
-                }
-            }
-            s
-        };
-        let p = temp("a.eps");
-        std::fs::write(&p, format!("%!PS-Adobe-3.1 EPSF-3.0\r<xmpGImg:image>{b64}</xmpGImg:image>\r%%EOF")).unwrap();
-        assert!(sniff("eps", &std::fs::read(&p).unwrap()));
-        assert_eq!(preview(&p).map(|i| i.dimensions()), Some((20, 10)));
-    }
-
     #[test]
     fn dos_eps_palette_tiff() {
         // a 2×1 palette TIFF with alpha (index, alpha per pixel), as Photoshop writes it

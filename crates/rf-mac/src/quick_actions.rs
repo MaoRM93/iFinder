@@ -1,19 +1,21 @@
-//! Native macOS Quick Actions, Quick Look fallback, and Shortcuts integration.
+//! Native macOS Quick Actions, Quick Look, and Shortcuts integration.
 
 use std::path::{Path, PathBuf};
 
-/// Opens macOS's native Quick Look panel (`qlmanage -p`) for `paths`.
-/// Useful as a fallback for third-party Quick Look generators that DirectLook does not render.
+/// Shows the selected files in the macOS Quick Look preview window.
 pub fn quick_look(paths: &[PathBuf]) -> anyhow::Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    std::process::Command::new("/usr/bin/qlmanage")
+    let mut child = std::process::Command::new("/usr/bin/qlmanage")
         .arg("-p")
         .args(paths)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 

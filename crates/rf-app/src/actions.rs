@@ -142,7 +142,6 @@ pub fn bind_user(cx: &mut App) {
 }
 
 pub fn bind(cx: &mut App) {
-    #[cfg(target_os = "macos")]
     {
         // macOS conventions, alongside the Explorer shortcuts: both work. The shortcuts
         // written in menus (with `shortcuts::hint`) map to these.
@@ -232,13 +231,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("alt-up", GoUp, None),
         KeyBinding::new("alt-home", GoHome, None),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("backspace", GoBack, f),
         KeyBinding::new("f5", Refresh, None),
         KeyBinding::new("ctrl-r", Refresh, None),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("enter", OpenSelected, f),
-        #[cfg(target_os = "macos")]
         KeyBinding::new("enter", RenameItem, f),
         KeyBinding::new("down", SelectNext, f),
         KeyBinding::new("up", SelectPrev, f),
