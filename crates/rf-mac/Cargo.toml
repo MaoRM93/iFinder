@@ -31,8 +31,6 @@ crc32fast.workspace = true
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "aes-crypto"] }
 resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 kamadak-exif = "0.6"
-psd = "0.3"
-roxmltree = "0.20"
 encoding_rs = "0.8"
 libc = "0.2"
 objc2 = "0.6"

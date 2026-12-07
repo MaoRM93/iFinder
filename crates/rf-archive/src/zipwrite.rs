@@ -26,8 +26,8 @@ use flate2::write::DeflateEncoder;
 use super::{CompressCtx, Item, timeconv};
 
 // tests use a small threshold so the streaming path runs on small files
-const IN_MEMORY: u64 = if cfg!(test) { 64 << 10 } else { 64 << 20 };
-const BUDGET: u64 = 512 << 20;
+const IN_MEMORY: u64 = if cfg!(test) { 64 << 10 } else { 16 << 20 };
+const BUDGET: u64 = 64 << 20;
 const STORED: u16 = 0;
 const DEFLATE: u16 = 8;
 

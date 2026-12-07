@@ -83,7 +83,9 @@ struct PlayerUi {
 }
 
 impl Drop for Preview {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        self.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 enum Extra {
@@ -103,7 +105,12 @@ fn is_text_like(e: &Entry) -> bool {
 
 impl Preview {
     pub fn new(images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        cx.observe(&images, |this, _, cx| {
+            if this.target.is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             target: None,
             text: None,

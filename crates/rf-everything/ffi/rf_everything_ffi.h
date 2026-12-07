@@ -19,6 +19,7 @@ typedef struct RfMeStatus {
     bool is_syncing;
 } RfMeStatus;
 
+// kind follows MacEverything FileRecord: 1 = file, 2 = directory.
 typedef void (*RfMeHitCb)(
     void* ctx,
     const char* name,
@@ -32,7 +33,9 @@ typedef void (*RfMeHitCb)(
 RfEverythingEngine* rf_me_create(
     const char* scan_root,
     const char* cache_dir,
-    const char* log_dir
+    const char* log_dir,
+    const char* const* excluded_paths,
+    size_t excluded_count
 );
 
 void rf_me_destroy(RfEverythingEngine* handle);

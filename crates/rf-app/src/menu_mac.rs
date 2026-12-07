@@ -76,6 +76,7 @@ pub fn install(cx: &mut App) {
         MenuItem::action(t!("İzlenceler"), GoUtilities),
         MenuItem::separator(),
         MenuItem::action(t!("Klasöre git…"), GoToFolder),
+        MenuItem::action(t!("Hızlı arama…"), OpenQuickSearch),
     ]);
     let window = Menu::new(t!("Pencere")).items([
         MenuItem::action(t!("Simge durumuna küçült"), MinimizeWindow),

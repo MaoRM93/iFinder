@@ -37,6 +37,7 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
     if what == Next::Nothing {
         return;
     }
+    crate::quick_search::hide();
     // menus / flyouts left behind go too
     for w in cx.windows() {
         let _ = w.update(cx, |_, window, _| window.remove_window());

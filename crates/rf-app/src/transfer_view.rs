@@ -461,7 +461,7 @@ const CARD_W: f32 = 340.0;
 
 /// The cards at the bottom right corner of the content, `bottom` pixels above its lower edge
 /// (above the status bar). `None` when no card is due.
-pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Option<AnyElement> {
+pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, show_center: bool, cx: &App) -> Option<AnyElement> {
     let views = ops.read(cx).views();
     let stages: Vec<(u64, Stage)> = views.iter().map(|v| (v.id, v.stage)).collect();
     let stack = xfer::stack(&stages);
@@ -470,7 +470,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Op
     }
     let animate = crate::settings::animations();
     let mut col = v_flex().id("transfer-cards").absolute().right(px(16.)).bottom(px(bottom)).w(px(CARD_W)).gap_2().items_end();
-    if stack.more > 0 {
+    if show_center && stack.more > 0 {
         let ops = ops.clone();
         col = col.child(
             div()
@@ -492,7 +492,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Op
     }
     for id in &stack.shown {
         let Some(v) = views.iter().find(|v| v.id == *id) else { continue };
-        let card = card(ops, p, v);
+        let card = card(ops, p, v, show_center);
         col = col.child(if animate {
             // slides up and fades in once (the id is the operation's, so a redraw does not restart it)
             card.with_animation(("card-in", v.id as usize), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
@@ -503,7 +503,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, cx: &App) -> Op
     Some(col.into_any_element())
 }
 
-fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
+fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, show_center: bool) -> Stateful<Div> {
     let id = v.id as usize;
     let shell = v_flex()
         .id(("card", id))
@@ -539,14 +539,14 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
     let green: Hsla = gpui_kit::rgb(0x30D158).into();
     match v.stage {
         Stage::Result(Outcome::Failed) => {
-            let details = {
+            let details = show_center.then(|| {
                 let ops = ops.clone();
                 text_button(("card-details", id), p, t!("Ayrıntılar"), false, move |window, cx| open_center(&ops, window, cx))
-            };
+            });
             shell
                 .child(title(L::CircleAlert, p.danger, v.title.clone()))
                 .child(div().text_xs().text_color(p.text_secondary).child(failure_text(v)))
-                .child(h_flex().gap_2().items_center().child(details).child(div().flex_1()).child(dismiss))
+                .child(h_flex().gap_2().items_center().children(details).child(div().flex_1()).child(dismiss))
         }
         Stage::Result(Outcome::Done) => {
             let open = v.open_dest.clone().map(|dir| {

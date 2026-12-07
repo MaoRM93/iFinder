@@ -175,16 +175,24 @@ fn switches() -> std::sync::MutexGuard<'static, BTreeMap<String, SwitchMotion>> 
     SWITCHES.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The track and thumb of a switch, over glass. The caller adds the state word beside it. `toggle` runs on a click; a disabled switch
-/// takes none. Keyboard behaviour is the same as the classic switch's (it has none of its own).
-pub fn switch_track(id: ElementId, p: &Palette, on: bool, disabled: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+pub(crate) fn switch_position(id: &ElementId, on: bool) -> (f32, bool) {
     let now = Instant::now();
     let animate = crate::settings::animations();
-    let (progress, running) = {
-        let mut all = switches();
-        let m = all.entry(id.to_string()).or_insert_with(|| SwitchMotion::new(on, now));
-        (m.see(on, now, animate), m.running(now, animate))
-    };
+    let mut all = switches();
+    let motion = all.entry(id.to_string()).or_insert_with(|| SwitchMotion::new(on, now));
+    (motion.see(on, now, animate), motion.running(now, animate))
+}
+
+pub(crate) fn keep_switch_position(id: &ElementId, on: bool) {
+    // A visible switch may have been idle for longer than SW_STALE. Mark it
+    // as seen before the click changes the setting so the next draw can slide.
+    switch_position(id, on);
+}
+
+/// The track and thumb of a switch, over glass. The caller adds the state word beside it. `toggle` runs on a click; a disabled switch
+/// takes none. Keyboard behaviour is the same as the classic switch's.
+pub fn switch_track(id: ElementId, p: &Palette, on: bool, disabled: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+    let (progress, running) = switch_position(&id, on);
     let group: SharedString = format!("liquid-switch-{id}").into();
     let (rest, held) = (switch_thumb(progress, false), switch_thumb(progress, true));
     let mut thumb = div()
@@ -207,7 +215,7 @@ pub fn switch_track(id: ElementId, p: &Palette, on: bool, disabled: bool, toggle
         });
     }
     let mut track = div()
-        .id(id)
+        .id(id.clone())
         .group(group)
         // Tab reaches the switch, Enter / Space flips it (as the classic one)
         .tab_index(0)
@@ -234,7 +242,10 @@ pub fn switch_track(id: ElementId, p: &Palette, on: bool, disabled: bool, toggle
         )
         .child(thumb);
     if !disabled {
-        track = track.cursor_pointer().on_click(move |_, window, cx| toggle(window, cx));
+        track = track.cursor_pointer().on_click(move |_, window, cx| {
+            keep_switch_position(&id, on);
+            toggle(window, cx);
+        });
     }
     track.into_any_element()
 }

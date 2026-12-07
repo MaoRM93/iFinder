@@ -7,10 +7,15 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+/// Maximum number of keys allowed in a single global shortcut (modifiers + primary key).
+pub const MAX_KEYS: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyError {
-    /// Not a shortcut we can register (no modifier, unknown key).
+    /// Not a shortcut we can register (no modifier, unknown key, or malformed).
     Invalid,
+    /// More than [`MAX_KEYS`] keys pressed simultaneously.
+    TooManyKeys,
     /// Another app (or the system) has it.
     Taken,
 }
@@ -87,12 +92,33 @@ extern "C" fn on_event(_handler: *mut std::ffi::c_void, event: *mut std::ffi::c_
 }
 
 fn key_code(name: &str) -> Option<u32> {
-    // Carbon virtual key codes (the layout-independent ones).
+    // Carbon virtual key codes (HIToolbox/Events.h).
     Some(match name {
         "space" => 49,
         "return" | "enter" => 36,
         "tab" => 48,
         "escape" | "esc" => 53,
+        "backspace" => 51,
+        "delete" => 117,
+        "left" => 123,
+        "right" => 124,
+        "down" => 125,
+        "up" => 126,
+        "home" => 115,
+        "end" => 119,
+        "pageup" => 116,
+        "pagedown" => 121,
+        "`" => 50,
+        "-" => 27,
+        "=" => 24,
+        "[" => 33,
+        "]" => 30,
+        "\\" => 42,
+        ";" => 41,
+        "'" => 39,
+        "," => 43,
+        "." => 47,
+        "/" => 44,
         "a" => 0,
         "b" => 11,
         "c" => 8,
@@ -131,13 +157,21 @@ fn key_code(name: &str) -> Option<u32> {
         "9" => 25,
         _ => {
             if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
-                // F1..F12 are 122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111
-                const F: [u32; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];
-                return (1..=12).contains(&n).then(|| F[(n - 1) as usize]);
+                // F1..F20 Carbon virtual key codes
+                const F: [u32; 20] = [
+                    122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111,
+                    105, 107, 113, 106, 64, 79, 80, 90,
+                ];
+                return (1..=20).contains(&n).then(|| F[(n - 1) as usize]);
             }
             return None;
         }
     })
+}
+
+/// Whether `name` (lowercase GPUI key name) can be bound as the primary key of a global hotkey.
+pub fn is_supported_key(name: &str) -> bool {
+    key_code(&name.to_ascii_lowercase()).is_some()
 }
 
 fn with_main<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -170,29 +204,91 @@ pub fn set_handler(f: impl Fn() + Send + 'static) {
 }
 
 fn parse(keys: &str) -> Result<(u32, u32), HotkeyError> {
+    let lower = keys.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err(HotkeyError::Invalid);
+    }
     let mut mods = 0u32;
     let mut code = None;
-    for part in keys.to_ascii_lowercase().split(['-', '+']) {
+    let mut token_count = 0usize;
+
+    // Handle trailing "--" or "+-" where "-" is the primary key (e.g. "alt--").
+    let (head, trailing_minus) = if let Some(prefix) = lower.strip_suffix("--").or_else(|| lower.strip_suffix("+-")) {
+        (prefix, true)
+    } else {
+        (lower.as_str(), false)
+    };
+
+    for raw in head.split(['-', '+']) {
+        let part = raw.trim();
+        if part.is_empty() {
+            return Err(HotkeyError::Invalid);
+        }
         match part {
-            "alt" | "option" | "opt" => mods |= OPTION_KEY,
-            "ctrl" | "control" => mods |= CONTROL_KEY,
-            "shift" => mods |= SHIFT_KEY,
-            "cmd" | "meta" | "super" | "win" => mods |= CMD_KEY,
-            other => code = key_code(other).or(code),
+            "alt" | "option" | "opt" => {
+                if mods & OPTION_KEY == 0 {
+                    mods |= OPTION_KEY;
+                    token_count += 1;
+                }
+            }
+            "ctrl" | "control" => {
+                if mods & CONTROL_KEY == 0 {
+                    mods |= CONTROL_KEY;
+                    token_count += 1;
+                }
+            }
+            "shift" => {
+                if mods & SHIFT_KEY == 0 {
+                    mods |= SHIFT_KEY;
+                    token_count += 1;
+                }
+            }
+            "cmd" | "meta" | "super" | "win" => {
+                if mods & CMD_KEY == 0 {
+                    mods |= CMD_KEY;
+                    token_count += 1;
+                }
+            }
+            other => {
+                if code.is_some() {
+                    return Err(HotkeyError::Invalid);
+                }
+                code = Some(key_code(other).ok_or(HotkeyError::Invalid)?);
+                token_count += 1;
+            }
         }
     }
+    if trailing_minus {
+        if code.is_some() {
+            return Err(HotkeyError::Invalid);
+        }
+        code = key_code("-");
+        token_count += 1;
+    }
+
     let code = code.ok_or(HotkeyError::Invalid)?;
     if mods == 0 {
         return Err(HotkeyError::Invalid);
     }
+    if token_count > MAX_KEYS {
+        return Err(HotkeyError::TooManyKeys);
+    }
     Ok((code, mods))
+}
+
+/// Validates a global shortcut string without registering it.
+pub fn validate(keys: &str) -> Result<(), HotkeyError> {
+    parse(keys).map(|_| ())
 }
 
 /// Makes `keys` (GPUI syntax: "alt-space", "ctrl-shift-k") the global shortcut, or drops it.
 pub fn set(keys: Option<&str>) -> Result<(), HotkeyError> {
-    unregister();
-    let Some(keys) = keys else { return Ok(()) };
+    let Some(keys) = keys else {
+        unregister();
+        return Ok(());
+    };
     let (code, mods) = parse(keys)?;
+    unregister();
     let installed = with_main(move || unsafe {
         // one handler for the application's key events, installed once per process
         static HANDLER: Mutex<bool> = Mutex::new(false);
@@ -244,7 +340,24 @@ mod tests {
         assert_eq!(parse("ctrl-shift-k"), Ok((40, CONTROL_KEY | SHIFT_KEY)));
         assert_eq!(parse("win-shift-k"), Ok((40, CMD_KEY | SHIFT_KEY)));
         assert_eq!(parse("cmd-shift-k"), parse("win-shift-k"));
+        assert_eq!(parse("alt--"), Ok((27, OPTION_KEY)));
+        assert_eq!(parse("cmd-f13"), Ok((105, CMD_KEY)));
+        assert_eq!(parse("alt-left"), Ok((123, OPTION_KEY)));
         assert_eq!(parse("space"), Err(HotkeyError::Invalid));
         assert_eq!(parse("alt"), Err(HotkeyError::Invalid));
+        assert_eq!(parse("alt-a-b"), Err(HotkeyError::Invalid));
+        assert_eq!(parse("alt-unknown"), Err(HotkeyError::Invalid));
+    }
+
+    #[test]
+    fn rejects_combinations_exceeding_three_keys() {
+        // 2 keys and 3 keys are accepted
+        assert_eq!(validate("alt-space"), Ok(()));
+        assert_eq!(validate("cmd-shift-space"), Ok(()));
+        assert_eq!(validate("ctrl-alt-f5"), Ok(()));
+        // 4 keys (3 modifiers + 1 key) and 5 keys are rejected
+        assert_eq!(parse("ctrl-alt-shift-space"), Err(HotkeyError::TooManyKeys));
+        assert_eq!(parse("ctrl-alt-cmd-k"), Err(HotkeyError::TooManyKeys));
+        assert_eq!(parse("ctrl-alt-shift-cmd-k"), Err(HotkeyError::TooManyKeys));
     }
 }

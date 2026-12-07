@@ -302,44 +302,47 @@ pub fn run_saved_search(
     use objc2_foundation::{NSArray, NSData, NSDictionary, NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSString};
 
     let bytes = std::fs::read(saved_search)?;
-    let plist = unsafe {
-        NSPropertyListSerialization::propertyListWithData_options_format_error(
-            &NSData::with_bytes(&bytes),
-            NSPropertyListMutabilityOptions(0),
-            std::ptr::null_mut(),
-        )
-    }
-    .map_err(|e| anyhow::anyhow!("Invalid savedSearch plist: {e}"))?;
-    let dict = plist
-        .downcast::<NSDictionary>()
-        .map_err(|_| anyhow::anyhow!("savedSearch plist is not a dictionary"))?;
+    let (raw_query, roots) = objc2::rc::autoreleasepool(|_| -> anyhow::Result<(String, Vec<PathBuf>)> {
+        let plist = unsafe {
+            NSPropertyListSerialization::propertyListWithData_options_format_error(
+                &NSData::with_bytes(&bytes),
+                NSPropertyListMutabilityOptions(0),
+                std::ptr::null_mut(),
+            )
+        }
+        .map_err(|e| anyhow::anyhow!("Invalid savedSearch plist: {e}"))?;
+        let dict = plist
+            .downcast::<NSDictionary>()
+            .map_err(|_| anyhow::anyhow!("savedSearch plist is not a dictionary"))?;
 
-    let raw_query = dict
-        .objectForKey(&NSString::from_str("RawQuery"))
-        .and_then(|v| v.downcast::<NSString>().ok())
-        .map(|s| s.to_string())
-        .filter(|q| !q.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("savedSearch has no RawQuery"))?;
+        let raw_query = dict
+            .objectForKey(&NSString::from_str("RawQuery"))
+            .and_then(|v| v.downcast::<NSString>().ok())
+            .map(|s| s.to_string())
+            .filter(|q| !q.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("savedSearch has no RawQuery"))?;
 
-    let mut roots = Vec::new();
-    if let Some(criteria) = dict
-        .objectForKey(&NSString::from_str("SearchCriteria"))
-        .and_then(|v| v.downcast::<NSDictionary>().ok())
-    {
-        if let Some(scopes) = criteria
-            .objectForKey(&NSString::from_str("FXScopeArrayOfPaths"))
-            .and_then(|v| v.downcast::<NSArray>().ok())
+        let mut roots = Vec::new();
+        if let Some(criteria) = dict
+            .objectForKey(&NSString::from_str("SearchCriteria"))
+            .and_then(|v| v.downcast::<NSDictionary>().ok())
         {
-            for i in 0..scopes.count() {
-                if let Ok(s) = scopes.objectAtIndex(i).downcast::<NSString>() {
-                    let text = s.to_string();
-                    if text != "kMDQueryScopeComputer" && text != "kMDQueryScopeNetwork" {
-                        roots.push(PathBuf::from(text));
+            if let Some(scopes) = criteria
+                .objectForKey(&NSString::from_str("FXScopeArrayOfPaths"))
+                .and_then(|v| v.downcast::<NSArray>().ok())
+            {
+                for i in 0..scopes.count() {
+                    if let Ok(s) = scopes.objectAtIndex(i).downcast::<NSString>() {
+                        let text = s.to_string();
+                        if text != "kMDQueryScopeComputer" && text != "kMDQueryScopeNetwork" {
+                            roots.push(PathBuf::from(text));
+                        }
                     }
                 }
             }
         }
-    }
+        Ok((raw_query, roots))
+    })?;
     spotlight_search(&roots, &raw_query, max_results, cancelled, on_batch)
 }
 

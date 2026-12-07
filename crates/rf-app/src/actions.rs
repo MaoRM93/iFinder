@@ -30,6 +30,7 @@ gpui_kit::actions!(
         ReopenClosedTab,
         FocusAddress,
         FocusSearch,
+        OpenQuickSearch,
         ToggleHidden,
         OpenTerminal,
         Properties,

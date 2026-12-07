@@ -14,6 +14,7 @@ mod dual_icons;
 mod fluent_menu;
 mod flyout;
 mod glass;
+mod native_glass;
 mod glass_watch;
 pub(crate) mod gpui_windows;
 mod liquid;
@@ -75,8 +76,12 @@ use crate::workspace::Workspace;
 
 /// The window title bar's options: in a 48 px titlebar the horizontal axis is at y = 24 px;
 /// macOS traffic lights are 14 px tall, so y = 17 px puts their centerline at 24 px.
+pub(crate) fn traffic_light_position(native_glass: bool) -> gpui_kit::Point<gpui_kit::Pixels> {
+    if native_glass { point(px(20.), px(19.)) } else { point(px(16.), px(17.)) }
+}
+
 pub(crate) fn titlebar_options() -> TitlebarOptions {
-    TitlebarOptions { traffic_light_position: Some(point(px(16.), px(17.))), ..TitleBar::title_bar_options() }
+    TitlebarOptions { traffic_light_position: Some(traffic_light_position(false)), ..TitleBar::title_bar_options() }
 }
 
 /// Panics are written to the app's crash.log.

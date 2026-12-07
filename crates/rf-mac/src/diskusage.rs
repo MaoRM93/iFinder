@@ -4,6 +4,7 @@
 //! `FindFirstFileEx` walk). The finished tree keeps names, sizes and parent ids and answers the
 //! treemap's queries without touching the disk again.
 
+use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,8 +38,9 @@ struct Node {
     size: u64,
     alloc: u64,
     files: u32,
+    first_child: u32,
+    child_count: u32,
     flags: Flags,
-    children: Vec<u32>,
 }
 
 /// The finished tree. Id 0 is the folder that was walked.
@@ -51,7 +53,9 @@ pub struct DiskTree {
 
 impl DiskTree {
     pub fn build(root: &Path, cancel: &AtomicBool, progress: &Progress) -> DiskTree {
-        let mut t = DiskTree { root: root.to_path_buf(), nodes: vec![Node { name: root.to_string_lossy().into_owned(), ..Node::default() }], skipped: 0, cancelled: false };
+        let root_dev = std::fs::metadata(root).ok().map(|m| m.dev());
+        let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+        let mut t = DiskTree { root: root.to_path_buf(), nodes: vec![Node { name: root.to_string_lossy().into_owned(), flags: Flags::Dir, ..Node::default() }], skipped: 0, cancelled: false };
         let mut stack = vec![(root.to_path_buf(), 0u32)];
         while let Some((dir, id)) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
@@ -65,6 +69,7 @@ impl DiskTree {
                     continue;
                 }
             };
+            let first_child = t.nodes.len() as u32;
             for e in rd.flatten() {
                 if cancel.load(Ordering::Relaxed) {
                     t.cancelled = true;
@@ -74,13 +79,23 @@ impl DiskTree {
                 if name.starts_with('.') {
                     continue;
                 }
-                let Ok(md) = std::fs::symlink_metadata(e.path()) else { continue };
+                let path = e.path();
+                let Ok(md) = std::fs::symlink_metadata(&path) else { continue };
                 if md.file_type().is_symlink() {
                     continue;
                 }
+                // Stay on the starting filesystem (don't walk into /Volumes, snapshots, or network mounts).
+                if let Some(rd_dev) = root_dev && md.dev() != rd_dev {
+                    continue;
+                }
                 let is_dir = md.is_dir();
-                let size = if is_dir { 0 } else { md.len() };
-                let alloc = md.blocks() as u64 * 512;
+                let (size, alloc) = if is_dir {
+                    (0, md.blocks() as u64 * 512)
+                } else if md.nlink() > 1 && !seen_hardlinks.insert((md.dev(), md.ino())) {
+                    (0, 0)
+                } else {
+                    (md.len(), md.blocks() as u64 * 512)
+                };
                 let child = t.nodes.len() as u32;
                 t.nodes.push(Node {
                     name,
@@ -88,17 +103,21 @@ impl DiskTree {
                     size,
                     alloc,
                     files: (!is_dir) as u32,
+                    first_child: 0,
+                    child_count: 0,
                     flags: if is_dir { Flags::Dir } else { Flags::None },
-                    children: Vec::new(),
                 });
-                t.nodes[id as usize].children.push(child);
                 if is_dir {
-                    stack.push((e.path(), child));
+                    stack.push((path, child));
                 }
                 progress.entries.fetch_add(1, Ordering::Relaxed);
                 progress.bytes.fetch_add(size, Ordering::Relaxed);
             }
+            let count = (t.nodes.len() as u32).saturating_sub(first_child);
+            t.nodes[id as usize].first_child = first_child;
+            t.nodes[id as usize].child_count = count;
         }
+        t.nodes.shrink_to_fit();
         // totals bottom-up, by id (children always have larger ids than their parent)
         for i in (0..t.nodes.len()).rev() {
             let (size, alloc, files, parent) = {
@@ -135,7 +154,7 @@ impl DiskTree {
     }
 
     pub fn memory(&self) -> usize {
-        self.nodes.capacity() * std::mem::size_of::<Node>() + self.nodes.iter().map(|n| n.name.len() + n.children.capacity() * 4).sum::<usize>()
+        self.nodes.capacity() * std::mem::size_of::<Node>() + self.nodes.iter().map(|n| n.name.capacity()).sum::<usize>()
     }
 
     pub fn name(&self, i: u32) -> &str {
@@ -192,21 +211,19 @@ impl DiskTree {
     }
 
     pub fn children(&self, i: u32) -> std::ops::Range<u32> {
-        match self.nodes[i as usize].children.split_first() {
-            Some((first, _)) => *first..(*first + self.nodes[i as usize].children.len() as u32),
-            None => 0..0,
-        }
+        let n = &self.nodes[i as usize];
+        n.first_child..(n.first_child + n.child_count)
     }
 
     /// The id of `i`'s `nth` child.
     pub fn child_at(&self, i: u32, nth: u32) -> u32 {
-        self.nodes[i as usize].children[nth as usize]
+        self.nodes[i as usize].first_child + nth
     }
 }
 
 impl Default for Node {
     fn default() -> Self {
-        Node { name: String::new(), parent: 0, size: 0, alloc: 0, files: 0, flags: Flags::None, children: Vec::new() }
+        Node { name: String::new(), parent: 0, size: 0, alloc: 0, files: 0, first_child: 0, child_count: 0, flags: Flags::None }
     }
 }
 

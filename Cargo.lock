@@ -5602,15 +5602,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "psd"
-version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a25f9b8cfffd65d911baf31a033239f7a0facb755faa2481575b70db5dc9195"
-dependencies = [
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "pulp"
 version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6167,7 +6158,6 @@ dependencies = [
  "chardetng",
  "chrono",
  "encoding_rs",
- "log",
  "memchr",
  "parking_lot",
  "regex",
@@ -6182,7 +6172,6 @@ name = "rf-everything"
 version = "101.0.0"
 dependencies = [
  "dirs 6.0.0",
- "parking_lot",
 ]
 
 [[package]]
@@ -6211,11 +6200,9 @@ dependencies = [
  "objc2-pdf-kit",
  "objc2-quick-look-thumbnailing",
  "parking_lot",
- "psd",
  "rayon",
  "resvg 0.46.0",
  "rf-core",
- "roxmltree 0.20.0",
  "serde",
  "serde_json",
  "sha1 0.10.7",

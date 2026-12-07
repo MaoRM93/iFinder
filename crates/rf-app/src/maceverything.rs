@@ -11,7 +11,7 @@ use crate::settings::Settings;
 
 pub const DEFAULT_PORT: u16 = 19860;
 
-pub const DEFAULT_EXCLUDED_PATHS: [&str; 8] = [
+pub const DEFAULT_EXCLUDED_PATHS: [&str; 15] = [
     "/System",
     "/usr",
     "/bin",
@@ -20,7 +20,63 @@ pub const DEFAULT_EXCLUDED_PATHS: [&str; 8] = [
     "/private/var",
     "/private/tmp",
     "/cores",
+    "/dev",
+    "/Volumes",
+    "/Library/Caches",
+    "/Library/Logs",
+    "/Library/Updates",
+    "/Library/Developer",
+    "/opt/homebrew/Cellar",
 ];
+
+const HOME_NOISE_EXCLUDES: [&str; 22] = [
+    "Library/Caches",
+    "Library/Logs",
+    "Library/Saved Application State",
+    "Library/WebKit",
+    "Library/HTTPStorages",
+    "Library/Cookies",
+    "Library/Metadata",
+    "Library/Suggestions",
+    "Library/Biome",
+    "Library/Trial",
+    "Library/Assistant",
+    "Library/Developer",
+    "Library/Application Support/iFinder/search-index",
+    "Library/Application Support/com.maceverything.app",
+    "Library/Application Support/CrashReporter",
+    ".rustup",
+    ".cargo",
+    ".gradle",
+    ".pub-cache",
+    ".cache",
+    ".npm",
+    ".pnpm-store",
+];
+
+/// Builds the full exclusion list passed to the embedded engine: user exclusions plus
+/// system/cache/toolchain directories that would otherwise inflate index RAM by 5-10x.
+fn effective_excluded_paths(user_excluded: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = user_excluded.to_vec();
+    for p in DEFAULT_EXCLUDED_PATHS {
+        if !out.iter().any(|e| e == p) {
+            out.push(p.to_string());
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in HOME_NOISE_EXCLUDES {
+            let full = home.join(rel).to_string_lossy().into_owned();
+            if !out.iter().any(|e| e == &full) {
+                out.push(full);
+            }
+        }
+    }
+    let index_dir = rf_everything::cache_dir().to_string_lossy().into_owned();
+    if !out.contains(&index_dir) {
+        out.push(index_dir);
+    }
+    out
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -40,7 +96,7 @@ impl Default for Config {
         Self {
             enabled: true,
             port: DEFAULT_PORT,
-            trigram: true,
+            trigram: false,
             case_sensitive: false,
             regex: false,
             whole_word: false,
@@ -60,9 +116,11 @@ fn config_lock() -> &'static RwLock<Config> {
 pub fn sync_config(s: &Settings) {
     let excluded = s.mac_everything_excluded.clone();
     let enabled = s.mac_everything_enabled;
-    let mut changed = false;
+    let mut should_unload = false;
+    let mut excl_changed = false;
     if let Ok(mut g) = config_lock().write() {
-        changed = (!g.enabled && enabled) || g.excluded_paths != excluded;
+        should_unload = !enabled && rf_everything::is_running();
+        excl_changed = g.excluded_paths != excluded;
         g.enabled = enabled;
         g.port = if s.mac_everything_port == 0 { DEFAULT_PORT } else { s.mac_everything_port };
         g.trigram = s.mac_everything_trigram;
@@ -73,32 +131,30 @@ pub fn sync_config(s: &Settings) {
         g.limit = s.mac_everything_limit.clamp(10, 500);
         g.excluded_paths = excluded.clone();
     }
-    if enabled && changed && !crate::background::side_process() {
-        queue_exclusions();
+    if crate::background::side_process() {
+        return;
+    }
+    // Always keep the stored exclusion list up to date (cheap, never cold-starts the engine).
+    if excl_changed || !rf_everything::is_running() {
+        let effective = effective_excluded_paths(&excluded);
+        rf_everything::set_excluded_paths(&effective);
+    }
+    // Toggling search off immediately unloads the engine and returns its RAM to macOS.
+    if should_unload {
+        std::thread::Builder::new()
+            .name("rf-me-unload".into())
+            .spawn(rf_everything::unload)
+            .ok();
     }
 }
 
-fn queue_exclusions() {
-    static WORKER: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
-    let worker = WORKER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new().name("rf-me-sync".into()).spawn(move || {
-            while rx.recv().is_ok() {
-                while rx.try_recv().is_ok() {}
-                let config = current_config();
-                if config.enabled {
-                    rf_everything::set_excluded_paths(&config.excluded_paths);
-                }
-            }
-        }).expect("search configuration worker");
-        tx
-    });
-    let _ = worker.send(());
-}
-
 pub fn start_background() {
-    if !crate::background::side_process() && is_enabled() {
-        queue_exclusions();
+    // Lazy startup: only register effective exclusions without booting the C++ index engine.
+    // The engine loads on-demand upon the first search and auto-unloads after idle inactivity.
+    if !crate::background::side_process() {
+        let cfg = current_config();
+        let effective = effective_excluded_paths(&cfg.excluded_paths);
+        rf_everything::set_excluded_paths(&effective);
     }
 }
 
@@ -171,13 +227,6 @@ pub fn build_query(raw: &str, cfg: &Config) -> String {
     } else {
         format!("{prefix}{trimmed}")
     }
-}
-
-pub(crate) fn is_excluded(path: &str, excluded: &[String]) -> bool {
-    excluded.iter().any(|prefix| {
-        let p = prefix.trim_end_matches('/');
-        !p.is_empty() && (path == p || (path.starts_with(p) && path.as_bytes().get(p.len()) == Some(&b'/')))
-    })
 }
 
 fn is_hidden_path(path: &Path, root: Option<&Path>) -> bool {
@@ -294,25 +343,12 @@ pub fn search_content_in_root(
     Some(out)
 }
 
-/// Queries recent files from the embedded MacEverything engine.
-pub fn recent(limit: u32) -> Option<Vec<SearchHit>> {
-    if !is_enabled() {
-        return None;
-    }
-    rf_everything::recent(limit).map(|v| v.into_iter().map(SearchHit::from).collect())
-}
-
-/// Queries the embedded MacEverything engine.
-pub fn search(raw_query: &str) -> Option<Vec<SearchHit>> {
-    search_with_cancel(raw_query, &|| false)
-}
-
-/// Queries MacEverything's status.
+/// Queries MacEverything's status ONLY if already running (never cold-starts the engine).
 pub fn status() -> Option<StatusInfo> {
     if !is_enabled() {
         return None;
     }
-    let st = rf_everything::status();
+    let st = rf_everything::status_if_running()?;
     Some(StatusInfo {
         total_records: st.total_records,
         live_records: st.live_records,
@@ -320,6 +356,10 @@ pub fn status() -> Option<StatusInfo> {
         indexing: st.is_scanning || st.is_syncing,
         monitoring: st.is_monitoring,
     })
+}
+
+pub fn is_engine_loaded() -> bool {
+    rf_everything::is_loaded()
 }
 
 /// Triggers full index rebuild on the embedded MacEverything engine.

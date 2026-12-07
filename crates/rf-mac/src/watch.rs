@@ -44,10 +44,43 @@ pub fn watch_dir_changes(dir: &Path, debounce: Duration, on_change: impl Fn(Chan
     let (tx, rx) = crossbeam_channel::bounded::<Ev>(MAX_QUEUE);
     let overflow = Arc::new(AtomicBool::new(false));
     let over = overflow.clone();
+    // FSEvents reports canonical paths (`/private/var` for `/var`) and is ALWAYS recursive at the
+    // kernel level on macOS: filter out deep descendant noise BEFORE pushing into the channel so
+    // background writes in e.g. `~/Library/Caches` do not trigger endless full folder rescans.
+    let target = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let watched = Arc::new(target.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('/').trim_end_matches('\\').to_lowercase());
+    let watched_cb = watched.clone();
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
         Ok(ev) => {
             if !matches!(ev.kind, notify::EventKind::Access(_)) {
-                let ev = if ev.need_rescan() || ev.paths.is_empty() { Ev::Rescan } else { Ev::Paths(ev.paths) };
+                if ev.need_rescan() || ev.paths.is_empty() {
+                    if let Err(crossbeam_channel::TrySendError::Full(_)) = tx.try_send(Ev::Rescan) {
+                        over.store(true, Ordering::Relaxed);
+                    }
+                    return;
+                }
+                let mut direct = Vec::new();
+                let mut self_hit = false;
+                for p in ev.paths {
+                    let norm_p = p.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('/').trim_end_matches('\\').to_lowercase();
+                    if norm_p == *watched_cb {
+                        self_hit = true;
+                        break;
+                    }
+                    let parent_matches = p.parent().is_some_and(|par| {
+                        par.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('/').trim_end_matches('\\').to_lowercase() == *watched_cb
+                    });
+                    if parent_matches {
+                        direct.push(p);
+                    }
+                }
+                let ev = if self_hit {
+                    Ev::Rescan
+                } else if !direct.is_empty() {
+                    Ev::Paths(direct)
+                } else {
+                    return;
+                };
                 if let Err(crossbeam_channel::TrySendError::Full(_)) = tx.try_send(ev) {
                     over.store(true, Ordering::Relaxed);
                 }
@@ -60,14 +93,9 @@ pub fn watch_dir_changes(dir: &Path, debounce: Duration, on_change: impl Fn(Chan
             }
         }
     })?;
-    // FSEvents reports canonical paths (`/private/var` for `/var`): compare against the same
-    // spelling, or every report looks like it came from outside the folder and rescans it.
-    let target = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let watched = target.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('\\').to_lowercase();
     let name_of = move |p: &Path| -> Option<String> {
-        // a direct child of the folder (anything else, the folder itself included: rescan)
-        let parent = p.parent()?.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('\\').to_lowercase();
-        if parent != watched {
+        let parent = p.parent()?.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('/').trim_end_matches('\\').to_lowercase();
+        if parent != *watched {
             return None;
         }
         Some(p.file_name()?.to_str()?.to_string())

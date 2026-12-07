@@ -46,6 +46,15 @@ pub fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
     if let Ok(s) = std::str::from_utf8(raw) {
         return Cow::Owned(s.to_string());
     }
+    // An explicit Unicode extra field may already have supplied a decoded name.
+    if decode_codepage(raw, 437).as_deref() != Some(fallback.as_ref()) {
+        return fallback;
+    }
+    if let Some(name) = decode_codepage(raw, 936)
+        && name.chars().filter(|c| matches!(c, '一'..='鿿')).count() >= 2
+    {
+        return Cow::Owned(name);
+    }
     match decode_codepage(raw, legacy_oem_codepage()) {
         Some(s) => Cow::Owned(s),
         None => fallback,
@@ -55,6 +64,14 @@ pub fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chinese_windows_names_keep_explicit_unicode() {
+        let raw = [0xd6, 0xd0, 0xce, 0xc4, b'.', b'p', b'd', b'f'];
+        let cp437 = decode_codepage(&raw, 437).unwrap();
+        assert_eq!(entry_name(&raw, Cow::Owned(cp437)), "中文.pdf");
+        assert_eq!(entry_name(&raw, Cow::Borrowed("显式.pdf")), "显式.pdf");
+    }
 
     #[test]
     fn cp857_names() {

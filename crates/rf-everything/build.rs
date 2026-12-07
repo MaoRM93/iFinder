@@ -71,6 +71,13 @@ fn main() {
     for entry in fs::read_dir(&core_dir).expect("read MacEverything/Core") {
         let path = entry.expect("dir entry").path();
         if path.extension().and_then(|e| e.to_str()) == Some("cpp") {
+            // Skip HeapArena.cpp in embedded iFinder: overriding global ::operator new
+            // hijacks Metal/AppKit/CoreText/PDFKit allocations into a leaky 4 GB sparse
+            // bump arena that eventually overflows into system malloc. Stubs live in
+            // rf_everything_ffi.cpp.
+            if path.file_name().and_then(|n| n.to_str()) == Some("HeapArena.cpp") {
+                continue;
+            }
             println!("cargo:rerun-if-changed={}", path.display());
             srcs.push(path);
         } else if matches!(path.extension().and_then(|e| e.to_str()), Some("h" | "hpp")) {
@@ -82,10 +89,9 @@ fn main() {
     let obj_dir = out_dir.join("objs");
     fs::create_dir_all(&obj_dir).expect("create obj dir");
 
-    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("x86_64") => "x86_64",
-        _ => "arm64",
-    };
+    assert_eq!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("aarch64"),
+        "The macOS embedded search engine requires Apple Silicon");
+    let arch = "arm64";
     let opt = if env::var("OPT_LEVEL").as_deref() == Ok("0") {
         "-O0"
     } else {

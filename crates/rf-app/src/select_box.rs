@@ -57,21 +57,25 @@ pub fn select_box(id: impl Into<SharedString>, p: &Palette, label: impl Into<Sha
 
 /// [`select_box`] at a given height (to line up with other controls in a row).
 pub fn select_box_h(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
-    field(id, p, label, height, false, choices)
+    field(id, p, label, height, false, false, choices)
 }
 
 /// [`select_box_h`] as wide as the box it is put in, for a column of a row that has a width of its own. The field's usual smallest
 /// width ([`MIN_W`]) is wider than a narrow column: there the field stood out of its column and over what was beside it (issue 12, a
 /// user's picture of the rule editor: "Extension" lay over "is one of").
-pub fn select_box_fill(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
-    field(id, p, label, height, true, choices)
+pub fn settings_select_box_fill(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
+    field(id, p, label, height, true, true, choices)
+}
+
+pub fn settings_select_box(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
+    field(id, p, label, 32., false, true, choices)
 }
 
 /// The smallest and the largest width of a field that sizes itself.
 pub const MIN_W: f32 = 180.0;
 const MAX_W: f32 = 320.0;
 
-fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, fill: bool, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
+fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, height: f32, fill: bool, settings_style: bool, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
     let key: SharedString = id.into();
     let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let seen = bounds.clone();
@@ -80,7 +84,9 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
         .tab_index(0);
     let base = if fill { base.w_full().min_w_0() } else { base.min_w(px(MIN_W)).max_w(px(MAX_W)) };
     // over glass: a capsule with a chevron-down, a wash of white or black and no border; otherwise the bordered field
-    let (field, chevron) = if p.liquid {
+    let (field, chevron) = if settings_style {
+        (base.px_3().rounded(theme::RADIUS).bg(p.hover).hover(|s| s.bg(p.pressed)), L::ChevronDown)
+    } else if p.liquid {
         let dark = p.dark;
         (
             base.px(px(14.)).rounded(px(height / 2.)).bg(liquid::dropdown_fill(dark, false)).hover(move |s| s.bg(liquid::dropdown_fill(dark, true))),
@@ -100,7 +106,7 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
                 .and_then(|h| h.closed.clone())
                 .is_some_and(|(k, at)| k == key && at.elapsed() < Duration::from_millis(250));
             if !just_closed {
-                open(key, bounds.get(), choices(cx), window, cx);
+                open(key, bounds.get(), choices(cx), settings_style, window, cx);
             }
         })
         .into_any_element()
@@ -146,14 +152,15 @@ fn filter(labels: &[SharedString], query: &str) -> Vec<usize> {
     starts
 }
 
-fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: &mut Window, cx: &mut App) {
+fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, settings_style: bool, window: &mut Window, cx: &mut App) {
     if choices.is_empty() {
         return;
     }
     close_open(cx);
     let search = choices.len() > SEARCH_FROM;
     // opened from a window that shows glass (or from a popup that does): the liquid list on real glass
-    let liquid = crate::glass::liquid(crate::look::window::hwnd_of(window));
+    let settings_radius = settings_style.then(|| crate::native_glass::window_corner(window).max(theme::RADIUS));
+    let liquid = !settings_style && crate::glass::liquid(crate::look::window::hwnd_of(window));
     let m = liquid::metrics(liquid);
     // wide enough for the longest label (estimated: the popup is sized before it is drawn); the leading tick column adds its width
     let longest = choices.iter().map(|c| c.label.chars().count()).max().unwrap_or(0) as f32;
@@ -190,7 +197,7 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
         is_resizable: false,
         is_minimizable: false,
         // over glass the window is see-through and the glass engine draws behind it (the view paints its own fill until it does)
-        window_background: theme::popup_material(liquid),
+        window_background: if settings_style { WindowBackgroundAppearance::Transparent } else { theme::popup_material(liquid) },
         ..Default::default()
     };
     let opened = cx.open_window(opts, move |w, cx| {
@@ -201,7 +208,7 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, window: 
                 crate::glass::keep_out_of_capture(h.hwnd.get());
             }
         }
-        cx.new(|cx| SelectView::new(key, choices, search, main, liquid.then_some(dark), w, cx))
+        cx.new(|cx| SelectView::new(key, choices, search, main, liquid.then_some(dark), settings_radius, w, cx))
     });
     match opened {
         Ok(h) => {
@@ -237,6 +244,7 @@ struct SelectView {
     done: bool,
     /// The liquid look: the list sits on real glass (`glass`), its rows are 34 high and one capsule (`glide`) is the highlight.
     liquid: bool,
+    settings_radius: Option<Pixels>,
     glass: Option<PopupGlass>,
     glide: Glide,
     _watch: Option<Task<()>>,
@@ -245,7 +253,7 @@ struct SelectView {
 
 impl SelectView {
     /// `liquid`: `Some(dark)` for the liquid look over glass (and which tint), `None` for the Acrylic list.
-    fn new(key: SharedString, choices: Vec<Choice>, search: bool, main: AnyWindowHandle, liquid: Option<bool>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(key: SharedString, choices: Vec<Choice>, search: bool, main: AnyWindowHandle, liquid: Option<bool>, settings_radius: Option<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let labels: Vec<SharedString> = choices.iter().map(|c| c.label.clone()).collect();
         let hl = choices.iter().position(|c| c.selected).unwrap_or(0);
         let focus = cx.focus_handle();
@@ -295,6 +303,7 @@ impl SelectView {
             main,
             done: false,
             liquid: is_liquid,
+            settings_radius,
             glass,
             glide,
             _watch: watch,
@@ -412,20 +421,26 @@ impl Render for SelectView {
                 row.px(px(12.)).children(liquid::tick_cell(liquid::tick_slot(column, c.selected), p.text)).child(label)
             } else {
                 row.px_3()
-                    .rounded(px(4.))
-                    .when(pos == self.hl, |d| d.bg(p.hover))
+                    .rounded(self.settings_radius.map_or(px(4.), |radius| (radius - px(m.pad_x)).max(theme::RADIUS)))
+                    .when(self.settings_radius.is_some() && c.selected, |d| d.bg(p.selection))
+                    .when(pos == self.hl && (self.settings_radius.is_none() || !c.selected), |d| d.bg(p.hover))
                     .active(|s| s.bg(p.pressed))
                     .child(label)
                     .child(div().w(px(16.)).flex_shrink_0().when(c.selected, |d| d.child(Icon::new(L::Check).size(px(16.)).text_color(p.accent))))
             });
         }
         // the panel: over glass a wash (or the plain fill until the glass runs); the Acrylic list has no fill of its own
-        let fill = self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| theme::popup_fill(&p));
+        let fill = if self.settings_radius.is_some() {
+            Some(Hsla { a: 1., ..p.card_bg })
+        } else {
+            self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| theme::popup_fill(&p))
+        };
         v_flex()
             .size_full()
             .px(px(m.pad_x))
             .py(px(m.pad_y))
             .when_some(fill, |d, f| d.bg(f))
+            .when_some(self.settings_radius, |d, radius| d.rounded(radius).overflow_hidden())
             .text_color(p.text)
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))

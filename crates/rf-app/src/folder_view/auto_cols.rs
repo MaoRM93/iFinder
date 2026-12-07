@@ -139,7 +139,9 @@ impl FolderView {
     /// that draws the details list.
     pub(super) fn refresh_auto_cols(&mut self, window: &Window, cx: &App) {
         let prefs = cx.global::<crate::settings::Settings>();
-        let now = chrono::Local::now().timestamp_millis();
+        // Use a fixed representative timestamp instead of `Local::now()` so `auto_key` does not
+        // invalidate every 60 seconds and re-scan/re-layout up to 20,000 rows while idle.
+        const SAMPLE_DATE_MS: i64 = 1_700_000_000_000;
         let style = window.text_style();
         let rem = f32::from(window.rem_size());
         let dir = if self.is_search() { None } else { self.location().path().map(|p| p.to_path_buf()) };
@@ -151,7 +153,7 @@ impl FolderView {
         let tags_sig = tagged.iter().fold(0u64, |h, t| t.tags.iter().fold(h.rotate_left(7) ^ 0x9E37, |h, id| h.wrapping_mul(31).wrapping_add(u64::from(*id))));
         let key = Key {
             listing: self.entries_gen,
-            probes: [format::datetime(now - 400 * DAY), format::size(1023)],
+            probes: [format::datetime(SAMPLE_DATE_MS), format::size(1023)],
             language: t!("Boyut").as_ptr() as usize,
             calc_link: !prefs.calculate_folder_sizes,
             git: self.git.as_ref().map_or(0, |g| Arc::as_ptr(g) as usize),
@@ -162,6 +164,7 @@ impl FolderView {
         if self.auto_key.as_ref() == Some(&key) {
             return;
         }
+        let now = chrono::Local::now().timestamp_millis();
         let (sm, xs) = (px(rem * 0.875), px(rem * 0.75));
         let font = style.font();
         let ts = window.text_system();

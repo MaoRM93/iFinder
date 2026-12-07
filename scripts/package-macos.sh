@@ -34,16 +34,11 @@ for PLIST in packaging/macos/Info.plist packaging/macos/DirectLook-Info.plist; d
 done
 echo "Packaging iFinder version $VERSION"
 
-UNIVERSAL="${UNIVERSAL:-1}"
 APP="target/release/iFinder.app"
 DMG="dist/iFinder-$VERSION.dmg"
 mkdir -p dist
 
-if [[ "$UNIVERSAL" = "1" ]]; then
-    CODESIGN_ID="$IDENTITY" UNIVERSAL=1 PROFILE=release ./scripts/build-macos.sh
-else
-    CODESIGN_ID="$IDENTITY" PROFILE=release ./scripts/build-macos.sh
-fi
+CODESIGN_ID="$IDENTITY" PROFILE=release ./scripts/build-macos.sh
 
 for bundle in "$APP" "$APP/Contents/Helpers/DirectLook.app"; do
     mkdir -p "$bundle/Contents/Resources"

@@ -20,10 +20,10 @@ pub const SLOW_LOAD_MS: u64 = 300;
 /// A branch the user closed by hand stays closed for this long against the follow rule.
 pub const COLLAPSE_GRACE_MS: u64 = 30_000;
 /// At most this many folders are watched for changes at once; the rest are listed again when opened.
-pub const MAX_WATCHES: usize = 32;
+pub const MAX_WATCHES: usize = 12;
 /// Above this many nodes, closing a branch frees what other closed branches hold (oldest opened first). Open branches and the
 /// branch of the open folder are never freed; a freed branch is listed again when it is opened.
-pub const NODE_BUDGET: usize = 30_000;
+pub const NODE_BUDGET: usize = 8_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootKind {
@@ -376,6 +376,11 @@ impl NavTree {
             let (key, kids) = {
                 let node = &mut self.nodes[n as usize];
                 node.live = false;
+                // Release heap allocations in dead slots so collapsed subtrees return RAM.
+                node.path = PathBuf::new();
+                node.name = String::new();
+                node.label = None;
+                node.load = Load::Unloaded;
                 (std::mem::take(&mut node.key), std::mem::take(&mut node.children))
             };
             if let Some(v) = self.index.get_mut(&key) {
@@ -718,6 +723,7 @@ impl NavTree {
                 }
             }
         }
+        self.trim();
         self.rebuild();
         reqs.extend(self.pump(now_ms));
         reqs

@@ -1,7 +1,7 @@
 //! Folder sizes, the macOS half of `rf-win::foldersize`: the Size column, the preview pane and
 //! Properties share one cache, and measuring walks the tree on background threads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,9 +50,10 @@ pub struct FolderSizeCache {
     seq: AtomicU64,
     capacity: usize,
     path: Mutex<Option<PathBuf>>,
-    /// Something was added or removed since the last write: the 30-second timer has nothing to
-    /// do otherwise (no allocation, no disk write, no wake-up).
+    /// Something was added or removed since the last write; `save_cv` wakes the saver thread
+    /// only when dirty instead of waking on a 30s sleep loop forever when idle.
     dirty: AtomicBool,
+    save_wake: (Mutex<bool>, Condvar),
 }
 
 impl Default for FolderSizeCache {
@@ -61,7 +62,7 @@ impl Default for FolderSizeCache {
     }
 }
 
-pub const PERSIST_LIMIT: usize = 20_000;
+pub const PERSIST_LIMIT: usize = 5_000;
 
 impl FolderSizeCache {
     pub fn new(capacity: usize) -> Self {
@@ -71,6 +72,16 @@ impl FolderSizeCache {
             capacity: capacity.max(16),
             path: Mutex::new(None),
             dirty: AtomicBool::new(false),
+            save_wake: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
+        let mut pending = self.save_wake.0.lock().unwrap();
+        if !*pending {
+            *pending = true;
+            self.save_wake.1.notify_one();
         }
     }
 
@@ -104,7 +115,8 @@ impl FolderSizeCache {
             map.retain(|_, e| e.seq > cut);
         }
         map.insert(key(dir), CacheEntry { mtime, size, seq: self.seq.fetch_add(1, Ordering::Relaxed), provisional });
-        self.dirty.store(true, Ordering::Relaxed);
+        drop(map);
+        self.mark_dirty();
     }
 
     pub fn invalidate(&self, dir: &Path) {
@@ -124,8 +136,10 @@ impl FolderSizeCache {
         self.seq.fetch_add(1, Ordering::Relaxed);
         let before = map.len();
         map.retain(|p, _| *p != k && !p.starts_with(&prefix) && !ancestors.contains(p));
-        if map.len() != before {
-            self.dirty.store(true, Ordering::Relaxed);
+        let changed = map.len() != before;
+        drop(map);
+        if changed {
+            self.mark_dirty();
         }
     }
 
@@ -133,7 +147,9 @@ impl FolderSizeCache {
         let mut map = self.map.lock().unwrap();
         self.seq.fetch_add(1, Ordering::Relaxed);
         map.clear();
-        self.dirty.store(true, Ordering::Relaxed);
+        map.shrink_to_fit();
+        drop(map);
+        self.mark_dirty();
     }
 
     pub fn get_or_compute(
@@ -172,6 +188,16 @@ impl FolderSizeCache {
                 }
             }
             loop {
+                // Park completely when clean (0 idle wakeups/sec).
+                {
+                    let (mu, cv) = &self.save_wake;
+                    let mut pending = mu.lock().unwrap();
+                    while !*pending && !self.dirty.load(Ordering::Relaxed) {
+                        pending = cv.wait(pending).unwrap();
+                    }
+                    *pending = false;
+                }
+                // Coalesce bursts before writing once.
                 std::thread::sleep(Duration::from_secs(30));
                 if !self.dirty.swap(false, Ordering::Relaxed) {
                     continue;
@@ -179,7 +205,7 @@ impl FolderSizeCache {
                 if let Some(p) = self.path.lock().unwrap().clone()
                     && self.save_to(&p, PERSIST_LIMIT).is_err()
                 {
-                    self.dirty.store(true, Ordering::Relaxed);
+                    self.mark_dirty();
                 }
             }
         }).ok();
@@ -312,7 +338,7 @@ impl SizeBatch {
                     let _permit = walk_gate().enter();
                     if batch.stop.load(Ordering::Relaxed) { break; }
                     let mut size = FolderSize::default();
-                    walk(dir, &mut size, &batch);
+                    walk(dir, &mut size, &batch, &batch.slots[i].bytes);
                     if batch.stop.load(Ordering::Relaxed) { break; }
                     shared_cache().insert(dir, size);
                     batch.slots[i].bytes.store(size.bytes, Ordering::Relaxed);
@@ -356,25 +382,45 @@ impl SizeBatch {
     }
 }
 
-fn walk(dir: &Path, size: &mut FolderSize, batch: &SizeBatch) {
+fn walk(root: &Path, size: &mut FolderSize, batch: &SizeBatch, live_bytes: &AtomicU64) {
     if batch.stop.load(Ordering::Relaxed) {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let Ok(md) = std::fs::symlink_metadata(e.path()) else { continue };
-        if md.is_dir() && !md.file_type().is_symlink() {
-            size.dirs += 1;
-            walk(&e.path(), size, batch);
-        } else {
-            size.files += 1;
-            size.bytes += md.len();
-            size.allocated = Some(size.allocated.unwrap_or(0) + md.blocks() * 512);
-        }
+    let root_dev = std::fs::metadata(root).ok().map(|m| m.dev());
+    let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut steps: u32 = 0;
+    while let Some(dir) = stack.pop() {
         if batch.stop.load(Ordering::Relaxed) {
             return;
         }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            if batch.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let p = e.path();
+            let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+            if let Some(rd_dev) = root_dev && md.dev() != rd_dev {
+                continue;
+            }
+            if md.is_dir() && !md.file_type().is_symlink() {
+                size.dirs += 1;
+                stack.push(p);
+            } else {
+                size.files += 1;
+                if md.nlink() <= 1 || seen_hardlinks.insert((md.dev(), md.ino())) {
+                    size.bytes += md.len();
+                    size.allocated = Some(size.allocated.unwrap_or(0) + md.blocks() * 512);
+                }
+            }
+            steps = steps.wrapping_add(1);
+            if steps & 0xFF == 0 {
+                live_bytes.store(size.bytes, Ordering::Relaxed);
+            }
+        }
     }
+    live_bytes.store(size.bytes, Ordering::Relaxed);
 }
 
 /// Totals for everything under `dir` (blocking: call off the UI thread).
@@ -388,7 +434,7 @@ pub fn folder_size(dir: &Path, cancelled: &dyn Fn() -> bool, progress: &mut dyn 
             b.cancel();
             return Err(Cancelled.into());
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(50));
         if since.elapsed() >= Duration::from_millis(100) {
             since = std::time::Instant::now();
             progress(&b.totals(0));

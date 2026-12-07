@@ -270,8 +270,10 @@ fn listing(archive: &Path) -> anyhow::Result<Listing> {
     let l: Listing = Arc::new(rf_archive::list_with(archive, &options(archive))?);
     let mut g = LISTINGS.lock().unwrap();
     let c = g.get_or_insert_with(HashMap::new);
-    if c.len() > 32 {
+    let total_entries: usize = c.values().map(|(_, v)| v.len()).sum();
+    if c.len() >= 8 || total_entries + l.len() > 100_000 {
         c.clear();
+        c.shrink_to_fit();
     }
     c.insert(archive.to_path_buf(), (m, l.clone()));
     Ok(l)
@@ -471,8 +473,13 @@ pub fn real_copy(path: &Path) -> Option<PathBuf> {
             let p = v.pop()?;
             let mut g = LOOK_COPIES.lock().unwrap();
             let m = g.get_or_insert_with(HashMap::new);
-            if m.len() > 256 {
-                m.clear();
+            if m.len() >= 64 {
+                let old: Vec<PathBuf> = m.drain().map(|(_, p)| p).collect();
+                std::thread::spawn(move || {
+                    for p in old {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                });
             }
             m.insert(key, p.clone());
             Some(p)

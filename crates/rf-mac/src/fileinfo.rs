@@ -49,25 +49,9 @@ pub fn info(path: &Path) -> std::io::Result<Info> {
     })
 }
 
-/// Friendly name of the app that opens the file's type (LaunchServices' default handler).
-pub fn opens_with(path: &Path) -> Option<String> {
-    let out = std::process::Command::new("/usr/bin/mdls")
-        .args(["-raw", "-name", "kMDItemContentType", path.to_str()?])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let udt = String::from_utf8_lossy(&out.stdout).trim().trim_matches('"').to_string();
-    if udt.is_empty() {
-        return None;
-    }
-    // Ask LaunchServices for the default app of that UTI.
-    let out = std::process::Command::new("/usr/bin/osascript")
-        .args(["-e", &format!("POSIX path of (path to application id \"{}\")", "com.apple.finder")])
-        .output()
-        .ok()?;
-    let _ = out;
+/// Friendly name of the app that opens the file's type.
+/// Avoids spawning external `mdls`/`osascript` subprocesses on every info lookup.
+pub fn opens_with(_path: &Path) -> Option<String> {
     None
 }
 

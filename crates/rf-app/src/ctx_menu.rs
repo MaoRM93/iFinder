@@ -184,6 +184,23 @@ impl FolderView {
             })));
         }
 
+        if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
+            let parent = parent.to_path_buf();
+            let name = name.to_string_lossy().into_owned();
+            items.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(&me, move |v, _, cx| {
+                v.navigate(Location::Path(parent.clone()), cx);
+                v.expect_new_item(Some(name.clone()), cx);
+            })));
+        }
+        let hidden = target.clone();
+        items.push(Item::action(crate::i18n::tx("不再出现在最近访问中", "Remove from Recent"), icon(L::X), act(&me, move |_, _, cx| {
+            crate::settings::update(cx, |s| {
+                if !s.recent_hidden.contains(&hidden) {
+                    s.recent_hidden.push(hidden.clone());
+                }
+            });
+            cx.notify();
+        })));
         let menu_view = fluent_menu::show(Menu { quick, items }, window.mouse_position(), window, cx);
         if !is_dir {
             let menu_weak = menu_view.downgrade();

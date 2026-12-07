@@ -172,6 +172,8 @@ struct PopupState {
     area: Bounds<Pixels>,
     /// That display, named to every level window (`theme::popup_display`, issue 47).
     display: Option<DisplayId>,
+    /// Corner radius inherited from the main window's concentric corner configuration.
+    corner: Pixels,
     /// Open level windows with the layout key they were built for (shared with `Host`, so
     /// closing never has to read the view, which may be the one being updated).
     wins: Wins,
@@ -254,16 +256,19 @@ pub fn show(mut menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut Ap
         glides: RefCell::new(BTreeMap::new()),
     });
 
-    // Acrylic popups (Windows 11); RF_INWINDOW_MENU=1 or a failure falls back to drawing the
-    // menu inside the window. On macOS every menu level would be another NSWindow and the
-    // submenus (Layout, New, Git…) do not take the click, so the in-window menu is used there.
-    let popups = false;
+    // Allocate the system backdrop only when a menu is opened.
+    let popups = crate::native_glass::attached(window);
     if popups {
+        crate::native_glass::set_menu_open(window, true);
         let anchor = window.bounds().origin + pos;
         let area = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
         let display = crate::theme::popup_display(window, cx);
+        let corner = {
+            let r = crate::native_glass::window_corner(window);
+            if f32::from(r) > 0. { r } else { theme::RADIUS }
+        };
         let wins: Wins = Default::default();
-        view.update(cx, |m, _| m.popup = Some(PopupState { anchor, area, display, wins: wins.clone() }));
+        view.update(cx, |m, _| m.popup = Some(PopupState { anchor, area, display, corner, wins: wins.clone() }));
         cx.set_global(Host(Some(HostState { main, view: view.clone(), restore: restore.clone(), popup: true, wins })));
         crate::gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
         if sync_popups(&view, cx) {
@@ -277,6 +282,7 @@ pub fn show(mut menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut Ap
             watch_orphan(view.clone(), cx);
             return view;
         }
+        crate::native_glass::set_menu_open(window, false);
         log::warn!("menu: popup window failed, drawing in-window");
         crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
         view.update(cx, |m, _| m.popup = None);
@@ -367,6 +373,7 @@ pub fn close(window: &mut Window, cx: &mut App) {
             let _ = w.update(cx, |_, window, _| window.remove_window());
         }
         let _ = h.main.update(cx, |_, window, cx| {
+            crate::native_glass::set_menu_open(window, false);
             window.activate_window();
             if let Some(f) = &h.restore {
                 window.focus(f, cx);
@@ -391,10 +398,11 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
 /// Opens / rebuilds / closes level windows to match the menu state. False if the root popup
 /// could not be created.
 fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
-    let (wanted, have, dark, liquid, display) = {
+    let (wanted, have, dark, liquid, display, corner) = {
         let m = view.read(cx);
         let Some(pp) = &m.popup else { return false };
         let display = pp.display;
+        let corner = pp.corner;
         let rects = m.layout(pp.area, pp.anchor);
         let wanted: Vec<LevelKey> = rects
             .iter()
@@ -402,7 +410,7 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
             .map(|(lv, r)| LevelKey { root_gen: m.root_gen, path: m.open[..lv].to_vec(), bounds: *r })
             .collect();
         let have: Vec<(AnyWindowHandle, LevelKey)> = pp.wins.borrow().clone();
-        (wanted, have, matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark), m.liquid, display)
+        (wanted, have, matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark), m.liquid, display, corner)
     };
     let dark = match crate::settings::theme_override() {
         crate::settings::ThemePref::Light => false,
@@ -414,7 +422,7 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
     // open the new ones first (so focus moves to a menu window, never to nothing), then drop
     // the stale ones
     for (lv, key) in wanted.iter().enumerate().skip(keep) {
-        match open_level(view.clone(), lv, key.bounds, lv == 0, dark, liquid, display, cx) {
+        match open_level(view.clone(), lv, key.bounds, lv == 0, dark, liquid, display, corner, cx) {
             Some(h) => wins.push((h, key.clone())),
             None if lv == 0 => return false,
             None => break,
@@ -443,6 +451,7 @@ fn open_level(
     dark: bool,
     liquid: bool,
     display: Option<DisplayId>,
+    corner: Pixels,
     cx: &mut App,
 ) -> Option<AnyWindowHandle> {
     let opts = WindowOptions {
@@ -456,7 +465,7 @@ fn open_level(
         is_resizable: false,
         is_minimizable: false,
         // over glass the window is see-through and the glass engine draws behind it (the view paints its own fill until it does)
-        window_background: theme::popup_material(liquid),
+        window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
     let r = cx.open_window(opts, move |w, cx| {
@@ -467,7 +476,8 @@ fn open_level(
                 crate::glass::keep_out_of_capture(h.hwnd.get());
             }
         }
-        cx.new(|cx| LevelView::new(view, level, liquid.then_some(dark), w, cx))
+        crate::native_glass::menu_blur(w, corner, dark);
+        cx.new(|cx| LevelView::new(view, level, liquid.then_some(dark), corner, w, cx))
     });
     match r {
         Ok(h) => Some(h.into()),
@@ -482,6 +492,7 @@ fn open_level(
 struct LevelView {
     menu: Entity<MenuView>,
     level: usize,
+    corner: Pixels,
     focus: FocusHandle,
     /// The glass behind this level's window, in the liquid look.
     glass: Option<PopupGlass>,
@@ -491,7 +502,7 @@ struct LevelView {
 
 impl LevelView {
     /// `liquid`: `Some(dark)` to sit on glass, `None` for the Acrylic window.
-    fn new(menu: Entity<MenuView>, level: usize, liquid: Option<bool>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(menu: Entity<MenuView>, level: usize, liquid: Option<bool>, corner: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subs = vec![
             cx.observe(&menu, |_, _, cx| cx.notify()),
             // clicking anywhere outside the menu's windows closes it
@@ -516,7 +527,7 @@ impl LevelView {
         }
         let glass = liquid.map(|dark| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
         let watch = glass.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        Self { menu, level, focus, glass, _watch: watch, _subs: subs }
+        Self { menu, level, corner, focus, glass, _watch: watch, _subs: subs }
     }
 }
 
@@ -535,10 +546,13 @@ impl Render for LevelView {
         }
         // over glass a wash, or the plain fill until the glass runs (never a see-through panel with nothing behind it)
         // macOS composites the native blur; only the tint follows the existing settings.
-        let fill = Some(p.window_bg);
+        let (reduce_transparency, increase_contrast) = crate::native_glass::accessibility();
+        let fill = Hsla { a: if reduce_transparency || increase_contrast { 1. } else if p.dark { 0.66 } else { 0.56 }, ..p.card_bg };
         div()
             .size_full()
-            .when_some(fill, |d, f| d.bg(f))
+            .rounded(self.corner)
+            .overflow_hidden()
+            .bg(fill)
             .track_focus(&self.focus)
             .text_color(p.text)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -1043,7 +1057,26 @@ impl MenuView {
 impl Render for MenuView {
     /// The in-window fallback (popup mode renders through `LevelView`s instead).
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_window(window);
+        let mut p = Palette::for_window(window);
+        let glass = crate::native_glass::attached(window);
+        let fill = if glass {
+            let (reduce_transparency, increase_contrast) = crate::native_glass::accessibility();
+            crate::native_glass::adjust_workspace_palette(&mut p, increase_contrast);
+            let prefs = cx.global::<crate::settings::Settings>();
+            let active = window.is_window_active() && !reduce_transparency && !increase_contrast;
+            let black = crate::settings::theme_override() == crate::settings::ThemePref::Black;
+            let fill = crate::native_glass::workspace_fill(&p, prefs.glass_workspace_appearance, active, black);
+            // This overlay sits above unblurred rows, including their text.
+            Hsla { a: 1., ..fill }
+        } else {
+            p.card_bg
+        };
+        let corner = if glass {
+            let r = crate::native_glass::window_corner(window);
+            if f32::from(r) > 0. { r } else { theme::RADIUS }
+        } else {
+            theme::RADIUS
+        };
         let vp = window.viewport_size();
         let area = Bounds::new(point(px(0.), px(0.)), vp);
         let levels = self.levels();
@@ -1059,8 +1092,9 @@ impl Render for MenuView {
                     .left(px(x))
                     .top(px(y))
                     .w(px(W))
-                    .rounded(theme::RADIUS)
-                    .bg(p.card_bg)
+                    .rounded(corner)
+                    .overflow_hidden()
+                    .bg(fill)
                     .border_1()
                     .border_color(p.border)
                     .shadow_lg()
@@ -1071,7 +1105,7 @@ impl Render for MenuView {
                     .child(content)
                     // Fluent flyout entrance: a short fade with a few pixels of drop
                     .with_animation(("menu-in", lv), Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()), move |el, t| {
-                        el.opacity(t).top(px(y - 6. * (1. - t)))
+                        el.opacity(if glass { 1. } else { t }).top(px(y - 6. * (1. - t)))
                     })
                     .into_any_element(),
             );

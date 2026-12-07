@@ -3,6 +3,7 @@
 //! process only (not installed).
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
@@ -18,6 +19,7 @@ pub struct FontViewer {
     error: Option<String>,
 }
 
+#[derive(Clone)]
 struct FontInfo {
     family: SharedString,
     style: String,
@@ -60,12 +62,28 @@ impl Viewer for FontViewer {
         f.is_file() && EXTENSIONS.contains(&f.ext.as_str())
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
+        // GPUI's TextSystem retains added font bytes for the lifetime of the process:
+        // cap file size (16 MiB) and deduplicate loaded font paths so repeat previews don't leak.
+        const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
+        static LOADED_FONTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, FontInfo>>> =
+            std::sync::OnceLock::new();
+        let cache = LOADED_FONTS.get_or_init(Default::default);
+        if let Some(info) = cache.lock().unwrap().get(&f.path).cloned() {
+            self.info = Some(info);
+            return Prepared::new((900.0, 760.0), super::file_name(&f.path));
+        }
+        let len = std::fs::metadata(&f.path).map(|m| m.len()).unwrap_or(0);
+        if len > MAX_FONT_BYTES {
+            self.error = Some(crate::t!("Yazı tipi dosyası önizleme için çok büyük").to_string());
+            return Prepared::new((900.0, 760.0), super::file_name(&f.path));
+        }
         match std::fs::read(&f.path) {
             Ok(data) => match read_info(&data) {
                 Some(info) => {
                     if let Err(e) = cx.text_system().add_fonts(vec![Cow::Owned(data)]) {
                         self.error = Some(e.to_string());
                     } else {
+                        cache.lock().unwrap().insert(f.path.clone(), info.clone());
                         self.info = Some(info);
                     }
                 }

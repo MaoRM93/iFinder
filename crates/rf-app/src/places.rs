@@ -168,12 +168,29 @@ pub struct Places {
     /// The recent items and the cloud / WSL entries are in too (they come a little after `loaded`: see `refresh`).
     pub extras_loaded: bool,
     _task: Option<Task<()>>,
+    _drive_task: Option<Task<()>>,
+    _volume_observer: Option<rf_mac::drives::VolumeObserver>,
 }
 
 impl Places {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut this =
-            Self { drives: Vec::new(), cloud: Vec::new(), pinned: Vec::new(), recent: Vec::new(), libraries: Vec::new(), network: Vec::new(), devices: Vec::new(), loaded: false, extras_loaded: false, _task: None };
+            Self { drives: Vec::new(), cloud: Vec::new(), pinned: Vec::new(), recent: Vec::new(), libraries: Vec::new(), network: Vec::new(), devices: Vec::new(), loaded: false, extras_loaded: false, _task: None, _drive_task: None, _volume_observer: None };
+        use futures::StreamExt;
+        let (tx, mut rx) = futures::channel::mpsc::channel(1);
+        let tx = std::sync::Mutex::new(tx);
+        this._volume_observer = Some(rf_mac::drives::VolumeObserver::new(move || {
+            if let Ok(mut tx) = tx.lock() {
+                let _ = tx.try_send(());
+            }
+        }));
+        cx.spawn(async move |this, cx| {
+            while rx.next().await.is_some() {
+                if this.update(cx, |places, cx| places.refresh_drives(cx)).is_err() {
+                    break;
+                }
+            }
+        }).detach();
         this.refresh(cx);
         // the drives the user hides (Settings > Files and folders, a drive's own menu) leave and come back at once
         let mut hidden = rf_mac::drives::hidden();
@@ -198,14 +215,19 @@ impl Places {
         })
         .detach();
         // Notice drives appearing/disappearing (USB, network mappings) without any shell hooks.
+        // Exit promptly once this `Places` entity (and its window) is dropped so closed windows
+        // never leak background polling loops.
         cx.spawn(async move |this, cx| {
             let mut mask = cx.background_spawn(async { rf_mac::drives::drive_mask() }).await;
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                if this.upgrade().is_none() {
+                    break;
+                }
                 let now = cx.background_spawn(async { rf_mac::drives::drive_mask() }).await;
                 if now != mask {
                     mask = now;
-                    if this.update(cx, |p, cx| p.refresh(cx)).is_err() {
+                    if this.update(cx, |p, cx| p.refresh_drives(cx)).is_err() {
                         break;
                     }
                 }
@@ -215,7 +237,19 @@ impl Places {
         this
     }
 
+    fn refresh_drives(&mut self, cx: &mut Context<Self>) {
+        let work = cx.background_spawn(async { rf_mac::drives::visible_drives() });
+        self._drive_task = Some(cx.spawn(async move |this, cx| {
+            let drives = work.await;
+            let _ = this.update(cx, |places, cx| {
+                places.drives = drives;
+                cx.notify();
+            });
+        }));
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_drives(cx);
         let (user_pins, pin_labels) = cx
             .try_global::<crate::settings::Settings>()
             .map(|s| (s.pinned.clone(), s.pinned_labels.clone()))
@@ -250,11 +284,9 @@ impl Places {
                     })
                     .collect(),
             };
-            // (less the drives the user hides and the ones Explorer hides)
-            let drives = rf_mac::drives::visible_drives();
             let libraries = rf_mac::libraries::list();
             let network = rf_mac::network::network_shortcuts();
-            (pinned, drives, libraries, network)
+            (pinned, libraries, network)
         });
         let extras = cx.background_spawn(async move {
             let recent = load_recent(14);
@@ -264,14 +296,13 @@ impl Places {
             (recent, load_cloud_and_wsl())
         });
         self._task = Some(cx.spawn(async move |this, cx| {
-            let (pinned, drives, libraries, network) = work.await;
+            let (pinned, libraries, network) = work.await;
             // the names of the pinned folders and of the folders above them (the breadcrumb of a click on a pin), read off the UI
             // thread and not in the piece the sidebar waits for
             let pin_paths: Vec<PathBuf> = pinned.iter().flat_map(|p| crate::nav_touch::label_paths(&p.path)).collect();
             let pin_names = cx.background_spawn(async move { rf_mac::localized::warm(pin_paths) });
             let _ = this.update(cx, |p, cx| {
                 p.pinned = pinned;
-                p.drives = drives;
                 p.libraries = libraries;
                 p.network = network;
                 p.loaded = true;
@@ -360,14 +391,14 @@ mod pins_follow_tests {
 
     #[test]
     fn a_pin_goes_with_its_folder_or_follows_it() {
-        let pins = vec![PathBuf::from(r"C:\a\Work"), PathBuf::from(r"C:\a\Work\inner"), PathBuf::from(r"D:\Photos")];
-        assert_eq!(pins_after(&pins, Path::new(r"C:\a\Work"), None), Some(vec![PathBuf::from(r"D:\Photos")]), "deleted: it and what was inside go");
+        let pins = vec![PathBuf::from("/a/Work"), PathBuf::from("/a/Work/inner"), PathBuf::from("/other-volume/Photos")];
+        assert_eq!(pins_after(&pins, Path::new("/a/Work"), None), Some(vec![PathBuf::from("/other-volume/Photos")]), "deleted: it and what was inside go");
         assert_eq!(
-            pins_after(&pins, Path::new(r"C:\a\Work"), Some(Path::new(r"C:\a\Job"))),
-            Some(vec![PathBuf::from(r"C:\a\Job"), PathBuf::from(r"C:\a\Job\inner"), PathBuf::from(r"D:\Photos")])
+            pins_after(&pins, Path::new("/a/Work"), Some(Path::new("/a/Job"))),
+            Some(vec![PathBuf::from("/a/Job"), PathBuf::from("/a/Job/inner"), PathBuf::from("/other-volume/Photos")])
         );
-        assert_eq!(pins_after(&pins, Path::new(r"C:\a\Wor"), None), None, "a name that only starts the same is another folder");
-        assert_eq!(pins_after(&pins, Path::new(r"E:\x"), None), None);
+        assert_eq!(pins_after(&pins, Path::new("/a/Wor"), None), None, "a name that only starts the same is another folder");
+        assert_eq!(pins_after(&pins, Path::new("/third-volume/x"), None), None);
     }
 }
 
@@ -412,7 +443,7 @@ pub fn merged_recent(system: &[Recent], settings: &crate::settings::Settings) ->
             target: path.clone(), used_ms: *used_ms, is_dir: false,
         });
     }
-    recent.retain(|r| (!r.is_dir || rf_core::is_package_name(&r.name)) && r.used_ms > settings.recent_cleared_ms);
+    recent.retain(|r| (!r.is_dir || rf_core::is_package_name(&r.name)) && r.used_ms > settings.recent_cleared_ms && !settings.recent_hidden.contains(&r.target));
     recent.sort_by_key(|r| std::cmp::Reverse(r.used_ms));
     recent.truncate(14);
     recent

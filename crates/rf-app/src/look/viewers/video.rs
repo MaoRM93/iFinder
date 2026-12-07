@@ -24,8 +24,8 @@ use crate::t;
 
 /// Kontroller fare durunca bu kadar sonra gizlenir.
 const HIDE_AFTER: Duration = Duration::from_millis(1500);
-/// Oynatma döngüsünün yoklama aralığı.
-const TICK: Duration = Duration::from_millis(8);
+/// Oynatma döngüsünün yoklama aralığı (~60 Hz video, 10 Hz audio-only, 4 Hz paused).
+const TICK: Duration = Duration::from_millis(16);
 /// While the timeline is dragged the player is sent a new position at most this often (every
 /// jump makes it decode from a key frame; the bar itself follows the pointer at once).
 const SCRUB_EVERY: Duration = Duration::from_millis(80);
@@ -355,7 +355,13 @@ impl MediaView {
                 let job = this.update(cx, |v, cx| {
                     let p = v.player.as_ref()?;
                     let st = p.state();
-                    wait = if st.playing { TICK } else { std::time::Duration::from_millis(33) };
+                    wait = if !st.playing {
+                        std::time::Duration::from_millis(250)
+                    } else if v.video {
+                        TICK
+                    } else {
+                        std::time::Duration::from_millis(100)
+                    };
                     let coarse = |s: &PlayerState| ((s.position * 10.0) as i64, s.playing, s.ended, (s.duration * 10.0) as i64);
                     if coarse(&st) != coarse(&v.state) {
                         cx.notify();
@@ -482,7 +488,20 @@ impl MediaView {
         if let Some(p) = &mut self.player {
             p.set_volume(self.volume);
         }
-        crate::look::config::update(cx, |s| s.look_volume = self.volume);
+        // Debounce config persistence so mouse-wheel volume scrubbing does not rewrite
+        // directlook.toml on disk synchronously on every single wheel tick.
+        let vol = self.volume;
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = this.update(cx, |v, cx| {
+                if (v.volume - vol).abs() < 1e-4 {
+                    crate::look::config::update(cx, |s| s.look_volume = vol);
+                }
+            });
+        }));
+        if self._tasks.len() > 12 {
+            self._tasks.drain(2..self._tasks.len() - 2);
+        }
         cx.notify();
     }
 

@@ -11,10 +11,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
-use crate::select_box::{Choice, select_box};
+use crate::select_box::{Choice, settings_select_box as select_box, settings_select_box_fill as select_box_fill};
 use crate::i18n::Lang;
 use crate::settings::{
-    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, IdePref, Settings, StartupPref, ThemePref,
+    self, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, IdePref, Settings, StartupPref, ThemePref,
 };
 use crate::t;
 use crate::look::config::LookSettings;
@@ -68,8 +68,6 @@ fn experimental_pill(p: &Palette) -> Div {
 
 /// Which page is shown and which expanders are open (kept while the app runs).
 struct Ui {
-    index_count: Option<(std::time::Instant, u64)>,
-    index_count_pending: bool,
     page: Page,
     open: HashSet<&'static str>,
     /// The search box above the pages (made at the first draw: it needs a window).
@@ -105,7 +103,20 @@ pub(crate) fn nav_is_strip(pane_w: f32) -> bool {
 
 fn ui(cx: &mut App) -> &mut Ui {
     if !cx.has_global::<Ui>() {
-        cx.set_global(Ui { index_count: None, index_count_pending: false, page: Page::General, open: HashSet::new(), search: None, hg_focus: Vec::new(), pane_w: 0.0, scroll_gen: 0, scroll: ScrollHandle::new(), reveal: None, reveal_gen: 0, reveal_pending: false, exp_anim: std::collections::HashMap::new(), exp_gen: 0 });
+        cx.set_global(Ui {
+            page: Page::General,
+            open: HashSet::new(),
+            search: None,
+            hg_focus: Vec::new(),
+            pane_w: 0.,
+            scroll_gen: 0,
+            scroll: ScrollHandle::new(),
+            reveal: None,
+            reveal_gen: 0,
+            reveal_pending: false,
+            exp_anim: Default::default(),
+            exp_gen: 0,
+        });
     }
     cx.global_mut::<Ui>()
 }
@@ -222,6 +233,9 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
 }
 
 pub fn open_page(page: Page, cx: &mut App) {
+    if page != Page::MacEverything {
+        crate::quick_search::cancel_capture(cx);
+    }
     let u = ui(cx);
     u.reveal = None;
     u.reveal_pending = false;
@@ -242,8 +256,10 @@ pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: im
         crate::liquid::switch_track(id, p, on, false, toggle)
     } else {
         let knob = if on { p.accent_text } else { p.text_secondary };
+        let (progress, sliding) = crate::liquid::switch_position(&id, on);
         h_flex()
-            .id(id)
+            .id(id.clone())
+            .relative()
             .w(px(40.))
             .h(px(20.))
             .px(px(3.))
@@ -252,10 +268,19 @@ pub(crate) fn switch(id: impl Into<ElementId>, p: &Palette, on: bool, toggle: im
             .border_1()
             // Tab reaches the switch, Enter / Space flips it
             .tab_index(0)
-            .when(on, |d| d.bg(p.accent).border_color(p.accent).justify_end())
+            .when(on, |d| d.bg(p.accent).border_color(p.accent))
             .when(!on, |d| d.border_color(p.text_secondary).hover(|s| s.bg(p.hover)))
-            .child(div().size(px(12.)).rounded_full().bg(knob))
-            .on_click(move |_, window, cx| toggle(window, cx))
+            .child(div().ml(px(20.0 * progress)).size(px(12.)).rounded_full().bg(knob))
+            .when(sliding, |d| {
+                d.child(canvas(
+                    |_, window, _| window.request_animation_frame(),
+                    |_, _, _, _| {},
+                ).absolute().top_0().left_0().size_full())
+            })
+            .on_click(move |_, window, cx| {
+                crate::liquid::keep_switch_position(&id, on);
+                toggle(window, cx);
+            })
             .into_any_element()
     };
     h_flex()
@@ -306,9 +331,6 @@ pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<Sha
 
 /// The shortcut hints a few rows show. On macOS the native Command/Control conventions are the ones the app binds; the
 /// Explorer-style Ctrl keys still work, but a Windows hint would be the wrong thing to teach there.
-const HINT_TOOLBAR: &str = "Cmd+Shift+B";
-const HINT_PREVIEW: &str = "Cmd+Option+P";
-const HINT_HIDDEN: &str = "Cmd+Shift+.";
 
 /// The narrowest a setting's words (its title and the line under it) are drawn, logical px.
 ///
@@ -476,7 +498,7 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 
 fn credit_row(p: &Palette, id: &'static str, title: &str, desc: &str, url: &'static str, image: Option<std::sync::Arc<RenderImage>>) -> AnyElement {
     let icon = div().size(px(18.)).flex_shrink_0().child(match image {
-        Some(image) => gpui_kit::img(image).size(px(18.)).into_any_element(),
+        Some(image) => gpui_kit::img(image).size(px(18.)).object_fit(ObjectFit::Contain).into_any_element(),
         None => Icon::new(L::Globe).size(px(18.)).text_color(p.text).into_any_element(),
     }).into_any_element();
     shell(p)
@@ -707,65 +729,149 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool) 
 
 /// MacEverything search integration settings.
 fn maceverything_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
-    let state = ui(cx);
-    let cached = state.index_count;
-    if s.mac_everything_enabled && !state.index_count_pending
-        && cached.is_none_or(|(updated, _)| updated.elapsed().as_secs() >= 2)
-    {
-        state.index_count_pending = true;
-        let read = cx.background_spawn(async { crate::maceverything::status() });
-        cx.spawn(async move |cx| {
-            let count = read.await.map_or(0, |info| info.live_records);
-            cx.update(|cx| {
-                let state = ui(cx);
-                state.index_count = Some((std::time::Instant::now(), count));
-                state.index_count_pending = false;
-                cx.refresh_windows();
-            });
-        }).detach();
-    }
-    let status_sub = match (s.mac_everything_enabled, cached) {
-        (false, _) => "搜索索引已停用".to_string(),
-        (true, None) => "正在读取索引状态…".to_string(),
-        (true, Some((_, count))) => format!("当前已索引文件数：{count}"),
-    };
     vec![
         card(
             p,
             L::Search,
-            "启用内置支持",
-            Some(&status_sub),
+            "启用此功能",
+            None,
             sw("me-enabled", p, s.mac_everything_enabled, |s, v| s.mac_everything_enabled = v),
         ),
-        card(
-            p,
-            L::Command,
-            "全局快捷键独立搜索框",
-            None,
-            sw("me-quick-search", p, s.quick_search, |s, v| s.quick_search = v),
-        ),
-        card(
-            p,
-            L::Keyboard,
-            "独立搜索框快捷键",
-            None,
-            {
-                const HOTKEYS: [&str; 4] = ["alt-space", "ctrl-space", "cmd-shift-space", "alt-shift-space"];
-                let cur_idx = HOTKEYS.iter().position(|k| *k == s.quick_search_keys).unwrap_or(0);
-                dropdown(
-                    "me-hotkey",
-                    p,
-                    cur_idx,
-                    vec![
-                        (0, "Option + Space".into()),
-                        (1, "Control + Space".into()),
-                        (2, "Cmd + Shift + Space".into()),
-                        (3, "Option + Shift + Space".into()),
-                    ],
-                    |s, idx| s.quick_search_keys = HOTKEYS[idx].to_string(),
+        {
+            const PRESETS: [(&str, &str); 4] = [
+                ("alt-space", "Option + Space"),
+                ("ctrl-space", "Control + Space"),
+                ("cmd-shift-space", "Cmd + Shift + Space"),
+                ("alt-shift-space", "Option + Shift + Space"),
+            ];
+            let cap = crate::quick_search::capture_ui_state(cx);
+            let cur_keys = s.quick_search_keys.clone();
+            let over_limit = cap.capturing && cap.held_count >= rf_mac::hotkey::MAX_KEYS;
+            let recorder_label: String = if cap.capturing {
+                if cap.held_count > 0 {
+                    let mods = crate::quick_search::format_modifiers(&cap.held_modifiers);
+                    if over_limit {
+                        format!("{mods}（超出上限）")
+                    } else {
+                        format!("{mods} + …")
+                    }
+                } else {
+                    "请按下快捷键…".to_string()
+                }
+            } else {
+                crate::quick_search::pretty_shortcut(&cur_keys)
+            };
+            let is_default = cur_keys.eq_ignore_ascii_case(crate::quick_search::DEFAULT_HOTKEY);
+            let (rec_bg, rec_border, rec_text) = if cap.capturing && (over_limit || cap.error.is_some()) {
+                (p.danger.opacity(0.12), p.danger, p.danger)
+            } else if cap.capturing {
+                (p.selection, p.accent, p.accent)
+            } else if cap.error.is_some() {
+                (p.content_bg, p.danger, p.text)
+            } else {
+                (p.content_bg, p.text_tertiary.opacity(0.35), p.text)
+            };
+            let preset_cur = cur_keys.clone();
+            let presets_box = div().w(px(96.)).child(select_box_fill(
+                "me-hotkey",
+                p,
+                "预设",
+                32.,
+                move |_| {
+                    let mut choices: Vec<Choice> = PRESETS
+                        .iter()
+                        .map(|(keys, label)| {
+                            let keys_str = *keys;
+                            Choice::new(*label, preset_cur.eq_ignore_ascii_case(keys_str), move |_, cx| {
+                                crate::quick_search::apply_preset(keys_str, cx);
+                            })
+                        })
+                        .collect();
+                    choices.push(Choice::new("自定义快捷键…", false, |window, cx| {
+                        crate::quick_search::start_capture(window, cx);
+                    }));
+                    choices
+                },
+            ));
+            let control = h_flex()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    h_flex()
+                        .id("me-hotkey-recorder")
+                        .track_focus(&cap.focus)
+                        .h(px(32.))
+                        .min_w(px(164.))
+                        .px_3()
+                        .gap_1p5()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(rec_bg)
+                        .border_1()
+                        .border_color(rec_border)
+                        .text_sm()
+                        .text_color(rec_text)
+                        .cursor_pointer()
+                        .when(!cap.capturing, |d| d.hover(|s| s.bg(p.pressed)))
+                        .on_modifiers_changed(|ev, window, cx| {
+                            crate::quick_search::on_capture_modifiers(ev, window, cx);
+                        })
+                        .on_click(|_, window, cx| {
+                            crate::quick_search::toggle_capture(window, cx);
+                        })
+                        .child(recorder_label),
                 )
-            },
-        ),
+                .child(presets_box)
+                .when(!is_default && !cap.capturing, |row| {
+                    row.child(
+                        div()
+                            .id("me-hotkey-reset")
+                            .h(px(32.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme::RADIUS_SM)
+                            .bg(p.hover)
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.pressed).text_color(p.text))
+                            .tooltip(|w, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new("恢复默认 (Option + Space)").build(w, cx)
+                            })
+                            .on_click(|_, _, cx| {
+                                crate::quick_search::apply_preset(crate::quick_search::DEFAULT_HOTKEY, cx);
+                            })
+                            .child(Icon::new(L::RotateCcw).size(px(14.))),
+                    )
+                })
+                .into_any_element();
+            shell(p)
+                .child(card_body(
+                    p,
+                    L::Keyboard,
+                    "搜索框唤醒".into(),
+                    None,
+                    Some(control),
+                ))
+                .when_some(cap.error, |card, msg| {
+                    card.child(
+                        h_flex()
+                            .pl(px(50.))
+                            .pr_4()
+                            .pb_3()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .text_color(p.danger)
+                            .child(Icon::new(L::CircleAlert).size(px(13.)).text_color(p.danger))
+                            .child(msg),
+                    )
+                })
+                .into_any_element()
+        },
         card(
             p,
             L::Zap,
@@ -1125,24 +1231,6 @@ fn macos_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
 }
 
 /// Background tint presets (Files' "Background color").
-const TINTS: [(&str, u32); 15] = [
-    ("Altın sarısı", 0xC19C00),
-    ("Turuncu", 0xCA5010),
-    ("Tuğla kırmızısı", 0xA4262C),
-    ("Kırmızı", 0xD13438),
-    ("Gül", 0xE3008C),
-    ("Mor", 0x881798),
-    ("İris", 0x8764B8),
-    ("Mavi", 0x0078D4),
-    ("Deniz", 0x038387),
-    ("Nane", 0x00B294),
-    ("Yeşil", 0x107C10),
-    ("Kamuflaj", 0x486860),
-    ("Fırtına", 0x4C4A48),
-    ("Mavi gri", 0x515C6B),
-    ("Gri", 0x7A7574),
-];
-
 /// The background material card. While Glass is in use (chosen, or forced for this run) a note under it says what the material
 /// costs; if the engine gave up on a window, another note says why that window is on Mica.
 /// The letter of a drive's root ("V:" or "V:\"), in capitals; `None` for any other path.
@@ -1606,156 +1694,68 @@ fn hyperglass_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
 }
 
 fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
+    use crate::settings::GlassWorkspaceAppearance;
+    let glass_supported = crate::native_glass::available();
+    let theme_choices = if glass_supported {
+        vec![
+            (false, crate::i18n::tx("色调", "Tonal").into()),
+            (true, "Liquid Glass".into()),
+        ]
+    } else {
+        vec![(false, crate::i18n::tx("色调", "Tonal").into())]
+    };
+    let theme_desc = (!glass_supported).then(|| {
+        crate::i18n::tx(
+            "Liquid Glass 需要 macOS 27.2 或更高版本，当前系统将强制使用色调主题。",
+            "Liquid Glass requires macOS 27.2 or later; Tonal theme is enforced on this system.",
+        )
+    });
     let mut v = vec![
         card(
-            p,
-            L::SunMoon,
-            t!("Tema"),
-            None,
+            p, L::Layers, t!("Tema"), theme_desc,
             dropdown(
-                "theme",
-                p,
-                s.theme,
-                vec![(ThemePref::System, t!("Sistem ayarını kullan").into()), (ThemePref::Light, crate::i18n::tx("Açık", "Light").into()), (ThemePref::Dark, t!("Koyu").into()), (ThemePref::Black, t!("Siyah (OLED)").into())],
+                "appearance-theme", p, s.experimental_liquid_glass && glass_supported,
+                theme_choices,
+                |s, glass| {
+                    let glass = glass && crate::native_glass::available();
+                    s.experimental_liquid_glass = glass;
+                    if glass {
+                        s.glass_workspace_appearance = GlassWorkspaceAppearance::Clear;
+                    } else {
+                        s.backdrop = BackdropPref::Acrylic;
+                        s.blur_strength = 10;
+                    }
+                },
+            ),
+        ),
+        card(
+            p, L::SunMoon, crate::i18n::tx("深色模式", "Dark mode"), None,
+            dropdown(
+                "dark-mode", p, if s.theme == ThemePref::Black { ThemePref::Dark } else { s.theme },
+                vec![
+                    (ThemePref::System, crate::i18n::tx("跟随系统", "Follow system").into()),
+                    (ThemePref::Light, crate::i18n::tx("浅色", "Light").into()),
+                    (ThemePref::Dark, crate::i18n::tx("深色", "Dark").into()),
+                ],
                 |s, v| s.theme = v,
             ),
         ),
         accent_card(p, s),
         card(
             p,
-            L::Activity,
-            t!("Animasyonlar"),
-            None,
-            dropdown(
-                "animations",
-                p,
-                if s.animations == AnimPref::System { AnimPref::On } else { s.animations },
-                vec![(AnimPref::On, t!("Açık").into()), (AnimPref::Off, t!("Kapalı").into())],
-                |s, v| s.animations = v,
-            ),
-        ),
-        card(
-            p,
             L::PanelRight,
             t!("Kaydırma çubuğunu göster"),
-            Some(t!("Ayrıntılar ve Izgara listelerinin sağında; sürükleyin ya da bir yere tıklayıp oraya atlayın.")),
+            None,
             sw("scrollbar", p, s.show_scrollbar, |s, v| s.show_scrollbar = v),
         ),
     ];
-    v.insert(1, backdrop_card(p, s));
-    if s.backdrop_in_use() != BackdropPref::Solid && crate::settings::materials_available() {
-        v.insert(2, blur_strength_card(p, s));
-    }
-    // tint swatches
-    let tint = s.tint;
-    let pp = *p;
-    let swatch_now: AnyElement = match tint {
-        Some(c) => div().size(px(20.)).rounded(px(4.)).bg(rgb(c)).into_any_element(),
-        None => div().text_sm().text_color(p.text_secondary).child(t!("Varsayılan")).into_any_element(),
-    };
-    v.push(expander(
-        "tint",
-        p,
-        L::Paintbrush,
-        t!("Arka plan rengi"),
-        None,
-        Some(swatch_now),
-        move || {
-            let tile = |id: usize, label: String, color: Option<u32>, selected: bool| {
-                v_flex()
-                    .id(("tint", id))
-                    .w(px(96.))
-                    .gap_1()
-                    .items_center()
-                    .p_1()
-                    .rounded(theme::RADIUS_SM)
-                    .border_1()
-                    .border_color(if selected { pp.accent } else { transparent_black() })
-                    .hover(|s| s.bg(pp.pressed))
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(44.))
-                            .rounded(theme::RADIUS_SM)
-                            .when_some(color, |d, c| d.bg(hsla_alpha(c, 0.55)))
-                            .when(color.is_none(), |d| d.bg(pp.content_bg)),
-                    )
-                    .child(div().text_xs().text_color(pp.text_secondary).child(label))
-                    .on_click(move |_, _, cx| settings::update(cx, |s| s.tint = color))
-            };
-            let mut grid = div().px_4().py_3().flex().flex_wrap().gap_2();
-            grid = grid.child(tile(0, t!("Varsayılan").to_string(), None, tint.is_none()));
-            for (i, (name, c)) in TINTS.iter().enumerate() {
-                grid = grid.child(tile(i + 1, crate::i18n::t(name).to_string(), Some(*c), tint == Some(*c)));
-            }
-            vec![grid.into_any_element()]
-        },
-        cx,
-    ));
-    // background image
-    let img = s.background_image.clone();
-    let opacity = s.background_opacity;
-    let pp = *p;
-    let img_desc = img.as_ref().map(|i| i.display().to_string());
-    v.push(expander(
-        "bgimg",
-        p,
-        L::Image,
-        t!("Arka plan resmi"),
-        Some(img_desc.as_deref().unwrap_or(t!("Yok"))),
-        Some(button("bg-browse", p, t!("Gözat"), |window, cx| pick_into(window, cx, t!("Arka plan resmi"), PickTarget::BackgroundImage))),
-        move || {
-            vec![
-                sub(
-                    &pp,
-                    t!("Görünürlük"),
-                    None,
-                    dropdown(
-                        "bg-opacity",
-                        &pp,
-                        (opacity * 100.).round() as u32,
-                        vec![(10, "%10".into()), (20, "%20".into()), (35, "%35".into()), (50, "%50".into())],
-                        |s, v| s.background_opacity = v as f32 / 100.,
-                    ),
-                ),
-                sub(&pp, t!("Resmi kaldır"), None, button("bg-clear", &pp, t!("Kaldır"), |_, cx| settings::update(cx, |s| s.background_image = None))),
-            ]
-        },
-        cx,
-    ));
-    // font
-    let fonts = font_choices(cx);
-    let current_font = s.font.clone().unwrap_or_default();
-    let mut font_opts: Vec<(usize, String)> = vec![(0, t!("Varsayılan").to_string())];
-    font_opts.extend(fonts.iter().enumerate().map(|(i, f)| (i + 1, f.clone())));
-    let cur_ix = fonts.iter().position(|f| *f == current_font).map(|i| i + 1).unwrap_or(0);
-    let fonts2 = fonts.clone();
-    v.push(card(
-        p,
-        L::Type,
-        t!("Yazı tipi"),
-        None,
-        select_box("font", p, font_opts.iter().find(|(i, _)| *i == cur_ix).map(|x| x.1.clone()).unwrap_or_default(), move |_| {
-            font_opts
-                .iter()
-                .map(|(i, l)| {
-                    let name = if *i == 0 { None } else { fonts2.get(i - 1).cloned() };
-                    Choice::new(l.clone(), *i == cur_ix, move |_, cx| {
-                        let n = name.clone();
-                        settings::update(cx, |s| s.font = n)
-                    })
-                })
-                .collect()
-        }),
-    ));
-    v.push(card(p, L::PanelTop, t!("Araç çubuğunu göster"), Some(HINT_TOOLBAR), sw("toolbar", p, s.show_toolbar, |s, v| s.show_toolbar = v)));
     v.push(card(p, L::PanelBottom, t!("Durum çubuğunu göster"), None, sw("statusbar", p, s.show_statusbar, |s, v| s.show_statusbar = v)));
-    v.push(card(p, L::PanelRight, t!("Önizleme paneli"), Some(HINT_PREVIEW), sw("preview", p, s.preview_open, |s, v| s.preview_open = v)));
+    v.push(card(p, L::PanelRight, t!("Önizleme paneli"), None, sw("preview", p, s.preview_open, |s, v| s.preview_open = v)));
     v.push(card(
         p,
         L::PanelBottom,
         t!("Önizleme paneli yeri"),
-        Some(t!("Sağda: dosya listesinin yanında. Altta: listenin altında, tüm genişlikte; yüksekliği üst kenarından sürükleyerek ayarlanır")),
+        None,
         dropdown(
             "preview-position",
             p,
@@ -1771,7 +1771,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         "sidebar",
         p,
         L::PanelLeft,
-        t!("Kenar çubuğu bölümleri"),
+        t!("Kenar çubuğunu düzenle"),
         None,
         None,
         move || {
@@ -1781,10 +1781,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     let on = shown("pinned");
                     move |_, cx| settings::update(cx, |s| show_section(s, "pinned", !on))
                 })),
-                // macOS shows mounted volumes, not drives: the same section, named as the Finder does
-                sub(&pp, t!("Birimler"), None, switch("sb-drives", &pp, shown("drives"), {
-                    let on = shown("drives");
-                    move |_, cx| settings::update(cx, |s| show_section(s, "drives", !on))
+                sub(&pp, t!("Dahili birimler"), None, switch("sb-internal-volumes", &pp, shown("internal-volumes"), {
+                    let on = shown("internal-volumes");
+                    move |_, cx| settings::update(cx, |s| show_section(s, "internal-volumes", !on))
+                })),
+                sub(&pp, t!("Taşınabilir birimler"), None, switch("sb-portable-volumes", &pp, shown("portable-volumes"), {
+                    let on = shown("portable-volumes");
+                    move |_, cx| settings::update(cx, |s| show_section(s, "portable-volumes", !on))
                 })),
                 sub(&pp, t!("Bulut"), None, switch("sb-cloud", &pp, shown("cloud"), {
                     let on = shown("cloud");
@@ -1861,7 +1864,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push(expander(
         "home-sections",
         p,
-        L::LayoutDashboard,
+        L::House,
         t!("Gösterge paneli bölümleri"),
         None,
         None,
@@ -1934,7 +1937,7 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::LayoutGrid,
             t!("Varsayılan düzen"),
-            Some(t!("Uyarlanabilir: çoğunlukla resim/video olan klasörler ızgarada açılır.")),
+            None,
             dropdown(
                 "view",
                 p,
@@ -2003,7 +2006,7 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::Columns3,
         t!("Sütunlar"),
-        Some(t!("Ad sütunu her zaman görünür")),
+        None,
         None,
         move || {
             type Set = fn(&mut Settings, bool);
@@ -2047,11 +2050,11 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         None,
         move || {
             vec![
-                sub(&pp, t!("Gizli öğeleri göster"), Some(HINT_HIDDEN), switch("h1", &pp, h, move |_, cx| settings::update(cx, |s| s.show_hidden = !h))),
+                sub(&pp, t!("Gizli öğeleri göster"), None, switch("h1", &pp, h, move |_, cx| settings::update(cx, |s| s.show_hidden = !h))),
                 sub(
                     &pp,
                     t!("Nokta ile başlayan dosyaları göster"),
-                    Some(t!("Kapalıyken .git, .config gibi öğeler gizli sayılır")),
+                    None,
                     switch("h3", &pp, dot, move |_, cx| settings::update(cx, |s| s.show_dot_files = !dot)),
                 ),
             ]
@@ -2102,21 +2105,21 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::SquareTerminal,
         t!("Adres çubuğundan komut çalıştır"),
-        Some(t!("Adres çubuğuna yazılan metin var olan bir yer değilse program olarak aranır (open, code, subl…) ve açık klasörde başlatılır; Enter ile onaylanır")),
+        None,
         sw("addr-cmd", p, s.address_commands, |s, v| s.address_commands = v),
     ));
     v.push(card(
         p,
         L::FileArchive,
         t!("Arşivleri klasör gibi aç"),
-        Some(t!("ZIP, 7z ve tar dosyalarının içine çift tıklayarak girilir; içindeki dosyalar açılınca geçici bir klasöre çıkarılır")),
+        None,
         sw("browse-arc", p, s.browse_archives, |s, v| s.browse_archives = v),
     ));
     v.push(card(
         p,
         L::FolderOutput,
         t!("Çıkardıktan sonra klasörü aç"),
-        Some(t!("Bir arşiv yeni bir klasöre çıkarılınca o klasör yeni sekmede açılır")),
+        None,
         sw("open-extracted", p, s.open_after_extract, |s, v| s.open_after_extract = v),
     ));
     v.push(card(
@@ -2135,38 +2138,19 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             },
         ),
     ));
-    let pp = *p;
-    v.push(expander(
-        "folder-sizes",
+    v.push(card(
         p,
         L::FolderSearch,
         t!("Klasör boyutlarını hesapla"),
-        Some(t!("Boyut sütununda klasörlerin toplam boyutu gösterilir")),
-        Some(sw("calc-sizes", p, s.calculate_folder_sizes, |s, v| s.calculate_folder_sizes = v)),
-        move || {
-            vec![
-                h_flex()
-                    .mx_4()
-                    .my_2()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded(theme::RADIUS_SM)
-                    .bg(hsla_alpha(0xFCE100, 0.12))
-                    .child(Icon::new(L::CircleAlert).size(px(14.)).text_color(rgb(0xFCE100)))
-                    .child(div().text_xs().text_color(pp.text).child(t!("Büyük klasörlerde disk ve işlemci yükü artabilir; hesap arka planda yapılır, arayüz donmaz.")))
-                    .into_any_element(),
-            ]
-        },
-        cx,
+        None,
+        sw("calc-sizes", p, s.calculate_folder_sizes, |s, v| s.calculate_folder_sizes = v),
     ));
 
     v.push(card(
         p,
         L::HardDrive,
         t!("Klasörlerde disk üzerindeki boyutu göster"),
-        Some(t!("Boyut sütunu klasörler için dosya boyutlarının toplamı yerine kümelere yuvarlanmış boyutu gösterir; sıralama da buna göre yapılır")),
+        None,
         sw("folder-on-disk", p, s.folder_size_on_disk, |s, v| s.folder_size_on_disk = v),
     ));
     v
@@ -2268,7 +2252,7 @@ fn actions(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         grid = grid.child(
             h_flex()
                 .id(("kb", i))
-                .w(px(380.))
+                .w_full()
                 .h(px(32.))
                 .px_2()
                 .rounded(theme::RADIUS_SM)
@@ -3145,7 +3129,7 @@ static BRYSK_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
 static MACEVERYTHING_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
     std::sync::LazyLock::new(|| credit_png(include_bytes!("../assets/maceverything.png")));
 static FINDER_REPLACE_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
-    std::sync::LazyLock::new(|| rf_mac::thumbs::render_svg_to_bgra(include_str!("../assets/finder-replace.svg"), 64)
+    std::sync::LazyLock::new(|| rf_mac::thumbs::render_svg_rect_to_bgra(include_str!("../assets/finder-replace.svg"), 282, 101)
         .and_then(|image| crate::image_cache::to_render_image(&image)));
 
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
@@ -3167,13 +3151,15 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         .gap_2()
         .child(
             h_flex()
+                .w_full()
+                .justify_between()
                 .items_end()
                 .gap_3()
                 .child(match brand_img {
                     Some(im) => img(im).w(px(185.)).h(px(40.)).object_fit(ObjectFit::Contain).into_any_element(),
                     None => div().text_2xl().font_weight(FontWeight::BOLD).text_color(p.text).child("iFinder").into_any_element(),
                 })
-                .child(div().pb(px(3.)).text_sm().text_color(p.text_secondary).child(ver)),
+                .child(div().flex_shrink_0().text_right().text_sm().text_color(p.text_secondary).child(ver)),
         )
         .child(
             div()
@@ -3208,14 +3194,14 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             }
         }),
         section(p, "致谢"),
-        credit_row(p, "upstream", "rustyfiles (MIT)", "Original upstream project by Özer Güzel. MIT licensed.", UPSTREAM_URL,
+        credit_row(p, "upstream", "rustyfiles (MIT)", "原始上游项目由 Özer Güzel 开发，采用 MIT 许可证。", UPSTREAM_URL,
             RUSTYFILES_ICON.clone()),
-        credit_row(p, "brysk-source", "Brysk (MIT)", "macOS port by rexmont/brysk. MIT licensed.", BRYSK_URL,
+        credit_row(p, "brysk-source", "Brysk (MIT)", "由 rexmont/brysk 移植至 macOS，采用 MIT 许可证。", BRYSK_URL,
             BRYSK_ICON.clone()),
         credit_row(p, "maceverything-source", "MacEverything (MIT)", "内置极速全盘文件索引、FSEvents 增量监控与全文检索引擎。MIT 许可证。",
-            "https://github.com/joshua-wu/MacEverything", MACEVERYTHING_ICON.clone()),
+            "https://github.com/MaoRM93/EverythinginMac", MACEVERYTHING_ICON.clone()),
         credit_row(p, "finder-replace-source", "finder-replace (MIT)",
-            "Finder Dock-click integration adapted into Rust from Mikhail Khrustik's work. The full MIT notice is bundled with iFinder.",
+            "基于 Mikhail Khrustik 的作品，以 Rust 移植 Finder 程序坞点击集成功能。完整 MIT 声明随 iFinder 附带。",
             "https://github.com/mishamyrt/finder-replace", FINDER_REPLACE_ICON.clone()),
         link_row(
             p,
@@ -3224,7 +3210,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             crate::i18n::tx("Lisans ve bildirimler", "Licence and notices"),
             Some(crate::i18n::tx(
                 "Uygulamayla gelen MIT lisansını ve kaynak bildirimlerini aç.",
-                "Open the bundled MIT licence and attribution notices.",
+                "打开随应用附带的 MIT 许可证与署名声明。",
             )),
             |_, _| open_bundled_notices(),
         ),

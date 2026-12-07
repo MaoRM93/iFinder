@@ -4056,10 +4056,28 @@
   "en": "Show status bar"
  },
  {
-  "id": "ddf74c2d",
-  "key": "Kenar çubuğu bölümleri",
-  "tr": "Kenar çubuğu bölümleri",
-  "en": "Sidebar sections"
+  "id": "d778d72e",
+  "key": "Kenar çubuğunu düzenle",
+  "tr": "Kenar çubuğunu düzenle",
+  "en": "Edit Sidebar"
+ },
+ {
+  "id": "6aadaed8",
+  "key": "Dahili birimler",
+  "tr": "Dahili birimler",
+  "en": "Internal Volumes"
+ },
+ {
+  "id": "32323f8e",
+  "key": "Taşınabilir birimler",
+  "tr": "Taşınabilir birimler",
+  "en": "Portable Volumes"
+ },
+ {
+  "id": "34fa6267",
+  "key": "Hızlı arama…",
+  "tr": "Hızlı arama…",
+  "en": "Quick Search…"
  },
  {
   "id": "c49041fe",

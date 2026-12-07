@@ -72,10 +72,25 @@ fn atlas_stale(thumb_use: &HashMap<u64, (u64, usize)>, released: &HashSet<u64>, 
     v
 }
 pub const ICON_PX: u32 = 64;
+
+/// The inputs to a shared picture must match the inputs to its cache key.
+fn entry_request(key: u64, dir: &Path, entry: &Entry, size: u32, per_file: bool, kind: Kind) -> Request {
+    if per_file {
+        Request::new(key, dir.join(&*entry.name), size, kind)
+    } else if entry.is_dir() {
+        Request::new(key, Default::default(), size, Kind::FolderIcon)
+    } else {
+        Request::new(key, entry.ext.as_ref().into(), size, Kind::ExtensionIcon)
+    }
+}
+
 /// How often atlas tiles of pictures that left the screen are let go. Long enough that a scroll
 /// back and forth reuses them; short enough that a folder of previews does not keep a second,
 /// GPU-side copy of the whole cache.
-const ATLAS_SWEEP: std::time::Duration = std::time::Duration::from_secs(4);
+const ATLAS_SWEEP: std::time::Duration = std::time::Duration::from_secs(8);
+
+struct SharedImageCache(Entity<ImageCache>);
+impl Global for SharedImageCache {}
 
 /// Takes back what `lookup` charged for a picture that was asked for and then dropped before it was made.
 fn forget_pending(thumb_use: &mut HashMap<u64, (u64, usize)>, thumb_cost: &mut usize, key: u64) {
@@ -154,12 +169,21 @@ fn into_render_image(b: Arc<Bgra>) -> Option<Arc<RenderImage>> {
 }
 
 impl ImageCache {
+    /// Returns one process-wide `ImageCache` shared across main windows so opening multiple
+    /// windows does not duplicate worker threads or multiply the thumbnail memory budget.
+    pub fn shared(cx: &mut App) -> Entity<Self> {
+        if let Some(g) = cx.try_global::<SharedImageCache>() {
+            return g.0.clone();
+        }
+        let cache = cx.new(Self::new);
+        cx.set_global(SharedImageCache(cache.clone()));
+        cache
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = mpsc::unbounded::<Response>();
-        // (Quick Look and AppKit work happens in other processes, so a few more than the core count
-        // keeps the grid filling while one worker waits; still a handful, not one thread per tile.
-        // Windows' shell decodes in these threads: keep its old count.)
-        let workers = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(2, 6)).unwrap_or(3);
+        // Keep the pool compact so it does not spin up excess OS threads or peak concurrent decodes.
+        let workers = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(2, 4)).unwrap_or(2);
         let pool = ThumbPool::new(workers, move |r| {
             let _ = tx.unbounded_send(r);
         });
@@ -320,6 +344,21 @@ impl ImageCache {
             }
             Some(Slot::Pending(_)) | Some(Slot::Failed) => None,
             None => {
+                // Bound generic non-LRU extension icons so folders with thousands of exotic
+                // extensions cannot grow `self.map` without limit.
+                if !is_thumb && self.map.len().saturating_sub(self.thumb_use.len()) > 512 {
+                    let tracked = &self.thumb_use;
+                    let evicted = &mut self.evicted;
+                    self.map.retain(|k, slot| {
+                        if tracked.contains_key(k) || matches!(slot, Slot::Pending(_)) {
+                            return true;
+                        }
+                        if let Slot::Ready(img) = slot {
+                            evicted.push(img.clone());
+                        }
+                        false
+                    });
+                }
                 let token = request_picture(&self.pool, make);
                 self.map.insert(key, Slot::Pending(token));
                 // (a new pending slot is charged at once; this is the only miss path that can put
@@ -376,11 +415,13 @@ impl ImageCache {
     /// big previews the sprite atlas otherwise holds a second copy of the whole cache: 64 MB of
     /// pictures was 64 MB more in every window.
     fn release_stale_atlas(&mut self, cx: &mut Context<Self>) {
-        let cutoff = self.atlas_sweep_tick;
-        self.atlas_sweep_tick = self.tick;
-        if self.tick == 0 {
+        // Fast idle bailout: if nothing was looked up since the last sweep and every cached
+        // picture's atlas tile was already released, do zero work.
+        if self.tick == 0 || (self.tick == self.atlas_sweep_tick && self.atlas_released.len() >= self.thumb_ready) {
             return;
         }
+        let cutoff = self.atlas_sweep_tick;
+        self.atlas_sweep_tick = self.tick;
         let stale = atlas_stale(&self.thumb_use, &self.atlas_released, cutoff);
         if stale.is_empty() {
             return;
@@ -411,9 +452,20 @@ impl ImageCache {
         };
         // Per-file icons (exe/lnk/…) are unbounded in number: keep them in the LRU too.
         // (the path is built only on a miss: a hit must not allocate one per row per frame)
-        let r = self.lookup(key, || Request::new(key, dir.join(&*e.name), ICON_PX, Kind::Icon), unique);
+        let r = self.lookup(key, || entry_request(key, dir, e, ICON_PX, unique, Kind::Icon), unique);
         self.release_evicted(cx);
         r
+    }
+
+    pub fn volume_icon(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let key = key_of(&[&"volume", &path, &ICON_PX]);
+        let picture = self.lookup(
+            key,
+            || Request::new(key, path.to_path_buf(), ICON_PX, Kind::Icon),
+            true,
+        );
+        self.release_evicted(cx);
+        picture
     }
 
     /// Large thumbnail (falls back to the large icon when the file has no thumbnail).
@@ -468,7 +520,7 @@ impl ImageCache {
         let r = self.lookup(
             key,
             || {
-                let mut req = Request::new(key, dir.join(&*e.name), size, kind);
+                let mut req = entry_request(key, dir, e, size, per_file, kind);
                 req.urgent = urgent && wants_thumb;
                 req
             },
@@ -497,15 +549,42 @@ impl ImageCache {
     }
 }
 
-/// Whether an entry's icon is its own and not its kind's: a program, a shortcut and the like, and a folder that Windows marks as
-/// customised (its own icon from `desktop.ini`, or the picture of Downloads, Documents ...).
+/// Whether an entry's icon is its own and not its kind's: a program, a shortcut and the like, and a folder that has
+/// a custom or special icon (app bundles/packages, symlinks/aliases, customized folders, well-known macOS folders).
+/// Plain folders share one generic folder icon instead of decoding and caching thousands of identical bitmaps.
 fn own_picture(e: &Entry) -> bool {
-    #[cfg(target_os = "macos")]
-    if e.is_dir() || e.link || e.is_alias() { return true; }
-    if e.link || e.is_alias() { return true; }
+    if e.link || e.is_alias() {
+        return true;
+    }
     if e.is_dir() {
-        // macOS packages carry the application's/plug-in's own icon (NSWorkspace draws it).
-        e.is_package() || folder_has_own_icon(e.attrs) || e.name.as_ref() == "此电脑"
+        if e.is_package() || folder_has_own_icon(e.attrs) {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return matches!(
+                e.name.as_ref(),
+                "Applications"
+                    | "Desktop"
+                    | "Documents"
+                    | "Downloads"
+                    | "Library"
+                    | "Movies"
+                    | "Music"
+                    | "Pictures"
+                    | "Public"
+                    | "Developer"
+                    | "Sites"
+                    | "Users"
+                    | "System"
+                    | "此电脑"
+                    | "iCloud Drive"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return e.name.as_ref() == "此电脑";
+        }
     } else {
         has_unique_icon(&e.ext)
     }
@@ -516,18 +595,35 @@ mod tests {
     // (not `super::*`: the toolkit's glob import brings a `test` attribute of its own that shadows the standard one)
     use super::{atlas_stale, cost, file_picture_key, forget_pending, own_picture};
 
-    /// A plain folder shares the folders' one picture; a folder Windows marks as customised (read-only or system) is asked for its
-    /// own, as a program is; a document is not.
     #[test]
-    fn a_customised_folder_and_a_program_have_pictures_of_their_own() {
+    fn shared_folder_icon_ignores_volume_and_missing_paths() {
         use rf_core::{Entry, EntryKind};
-        let dir = |attrs: u32| Entry::new("klasör", EntryKind::Dir, 0, 0, 0, 0x10 | attrs);
-        assert!(!own_picture(&dir(0)), "a plain folder");
-        assert!(!own_picture(&dir(0x2)), "a hidden folder is not a customised one");
-        assert!(own_picture(&dir(0x1)), "read-only: how Explorer marks a folder with an icon of its own");
-        assert!(own_picture(&dir(0x4)), "a system folder (Downloads, Documents)");
-        assert!(own_picture(&Entry::new("a.exe", EntryKind::File, 1, 0, 0, 0x20)));
-        assert!(!own_picture(&Entry::new("a.txt", EntryKind::File, 1, 0, 0, 0x21)), "a read-only document is still its kind's picture");
+        use rf_mac::thumbs::{Kind, get_image};
+
+        let volume = Entry::new("External", EntryKind::Dir, 0, 0, 0, 0);
+        let folder = Entry::new("Missing", EntryKind::Dir, 0, 0, 0, 0);
+        for size in [super::ICON_PX, 128] {
+            let volume_request = super::entry_request(0, Path::new("/Volumes"), &volume, size, false, Kind::Icon);
+            let folder_request = super::entry_request(0, Path::new("/missing"), &folder, size, false, Kind::Icon);
+            assert!(volume_request.path.as_os_str().is_empty());
+            assert!(folder_request.path.as_os_str().is_empty());
+            let from_volume = get_image(Path::new("/"), size, volume_request.kind).unwrap();
+            let from_missing = get_image(Path::new("/missing"), size, folder_request.kind).unwrap();
+            assert_eq!((from_volume.width, from_volume.height), (size, size));
+            assert_eq!(from_volume.data, from_missing.data);
+        }
+    }
+
+    #[test]
+    fn macos_packages_and_special_folders_have_pictures_of_their_own() {
+        use rf_core::{Entry, EntryKind};
+        let dir = |name| Entry::new(name, EntryKind::Dir, 0, 0, 0, 0);
+        let file = |name| Entry::new(name, EntryKind::File, 1, 0, 0, 0);
+        assert!(!own_picture(&dir("ordinary")));
+        assert!(own_picture(&dir("Downloads")));
+        assert!(own_picture(&dir("Example.app")));
+        assert!(own_picture(&file("Example.icns")));
+        assert!(!own_picture(&file("example.txt")));
     }
     use std::collections::{HashMap, HashSet};
     use std::path::Path;

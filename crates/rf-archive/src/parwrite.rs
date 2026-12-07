@@ -23,11 +23,11 @@ pub(crate) const SMALL: u64 = 4 << 20;
 /// close), so more than the cores pays off: 20 000 small files, 8 threads 26.5 s, 16 21.6 s,
 /// 32 16.7 s (Windows' tar 21.7 s).
 pub(crate) fn threads() -> usize {
-    std::thread::available_parallelism().map_or(8, |n| n.get() * 2).clamp(4, 32)
+    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8)
 }
 
 /// Bytes waiting in the queue at most.
-const BUDGET: u64 = 64 << 20;
+const BUDGET: u64 = 24 << 20;
 
 struct Job {
     wanted: PathBuf,
@@ -111,7 +111,7 @@ fn write_new_mode(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, made: &
 impl ParWriter {
     pub(crate) fn new(threads: usize) -> Self {
         let sh = Arc::new(Shared::default());
-        let (tx, rx) = sync_channel::<Job>(1024);
+        let (tx, rx) = sync_channel::<Job>(256);
         let rx = Arc::new(Mutex::new(rx));
         let threads = (0..threads.max(1))
             .map(|i| {

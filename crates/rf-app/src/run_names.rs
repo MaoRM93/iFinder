@@ -122,13 +122,11 @@ mod tests {
         assert_eq!(resolve(""), None);
     }
 
-    /// Read-only, on the real system folders: the command prompt is a program every Windows has, and a made-up name is none.
     #[test]
-    fn the_command_prompt_is_found_and_a_made_up_name_is_not() {
-        let cmd = resolve("cmd").expect("cmd.exe is in System32");
-        assert!(cmd.to_string_lossy().to_lowercase().ends_with(r"\cmd.exe"));
-        assert_eq!(resolve("cmd"), Some(cmd), "the remembered answer is the same");
-        assert_eq!(resolve("no-such-program-Brysk-test"), None);
-        assert!(resolve("services.msc").is_some_and(|p| p.to_string_lossy().to_lowercase().ends_with(r"\services.msc")));
+    fn a_macos_program_is_found_and_a_made_up_name_is_not() {
+        let path = resolve("sw_vers").expect("macOS provides sw_vers");
+        assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("sw_vers"));
+        assert_eq!(resolve("sw_vers"), Some(path), "the remembered answer is the same");
+        assert_eq!(resolve("no-such-program-iFinder-test"), None);
     }
 }

@@ -1,4 +1,4 @@
-﻿//! Window chrome: title bar with tabs, toolbar (nav + breadcrumb/address + search),
+//! Window chrome: title bar with tabs, toolbar (nav + breadcrumb/address + search),
 //! sidebar, active tab content, status bar.
 
 use crate::t;
@@ -117,6 +117,7 @@ pub struct Workspace {
     places: Entity<Places>,
     images: Entity<ImageCache>,
     ops: Entity<crate::status_center::Ops>,
+    native_glass_active: bool,
     preview: Entity<Preview>,
     preview_open: bool,
     /// Space: big preview of the focused item over the file list.
@@ -667,7 +668,8 @@ impl Workspace {
             .detach();
         }
         let places = cx.new(Places::new);
-        let images = cx.new(ImageCache::new);
+        let images = ImageCache::shared(cx);
+        cx.observe(&images, |_, _, cx| cx.notify()).detach();
         let ops = cx.global::<crate::status_center::OpsGlobal>().0.clone();
         cx.observe(&ops, |_, _, cx| cx.notify()).detach();
         let preview = {
@@ -782,11 +784,16 @@ impl Workspace {
             }
         }));
 
-        // Repaint the status-bar renderer badge when the hybrid renderer switches devices.
+        // Hybrid renderer switch polling is Windows-only; on macOS `switch_count()` is always 0,
+        // so spawning a detached loop here leaked an infinite 800ms timer per closed window.
+        #[cfg(target_os = "windows")]
         cx.spawn(async move |this, cx| {
             let mut last = (crate::gpui_windows::hybrid::switch_count(), crate::gpui_windows::hybrid::mode());
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
+                if this.upgrade().is_none() {
+                    break;
+                }
                 let now = (crate::gpui_windows::hybrid::switch_count(), crate::gpui_windows::hybrid::mode());
                 if now != last {
                     last = now;
@@ -861,6 +868,7 @@ impl Workspace {
             places,
             images,
             ops,
+            native_glass_active: false,
             preview,
             quick_look: None,
             preview_open: prefs.preview_open,
@@ -1214,9 +1222,14 @@ impl Workspace {
             }
         });
         self._view_subs.push((tab.clone(), sub));
-        cx.observe(&tab, |this, _, cx| {
-            this.session_dirty = true;
-            cx.notify()
+        let mut last_loc = tab.read(cx).location().clone();
+        cx.observe(&tab, move |this, tab, cx| {
+            let cur_loc = tab.read(cx).location();
+            if *cur_loc != last_loc {
+                last_loc = cur_loc.clone();
+                this.session_dirty = true;
+            }
+            cx.notify();
         })
         .detach();
         tab
@@ -1761,7 +1774,7 @@ impl Workspace {
 
     /// The corner button's menu, like Files' "Tab actions": new window, compact overlay,
     /// split / arrange / close panes — plus the sidebar toggle that used to live there.
-    fn tab_actions_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn tab_actions_menu(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
         let me = cx.entity().downgrade();
         let with = |f: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
@@ -1815,7 +1828,6 @@ impl Workspace {
                 items.push(Item::action(label, MenuIcon::Lucide(icon), move |_, cx| preview_dock::set_preview_position(cx, pos)).checked(preview_pos == pos));
             }
         }
-        let pos = point(px(6.), theme::TITLEBAR_H);
         crate::fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);
     }
 
@@ -2044,9 +2056,24 @@ impl Workspace {
         let me = cx.entity().downgrade();
         crate::prompt::show(t!("Klasöre git…"), None, Some((path, String::new())), vec![
             crate::prompt::Button::new(t!("Git"), crate::prompt::Kind::Primary, move |text, w, cx| {
-                let path = text.unwrap_or_default().trim().to_string();
-                if path.is_empty() { return Err(t!("Ad boş olamaz").into()); }
-                let _ = me.update(cx, |ws, cx| ws.enter_address_text(path, false, w, cx));
+                let input = text.unwrap_or_default();
+                let location = parse_location(input.trim()).ok_or_else(|| t!("Ad boş olamaz").to_string())?;
+                let _ = me.update(cx, |ws, cx| {
+                    let location = match location {
+                        Location::Path(path) => {
+                            let resolved = if let Ok(rest) = path.strip_prefix("~") {
+                                dirs::home_dir().map(|home| home.join(rest))
+                            } else if path.is_relative() {
+                                ws.active_tab().read(cx).location().path().map(|base| base.join(&path))
+                            } else {
+                                None
+                            };
+                            Location::Path(resolved.unwrap_or(path))
+                        }
+                        other => other,
+                    };
+                    ws.navigate(location, w, cx);
+                });
                 Ok(())
             }),
             crate::prompt::Button::cancel(),
@@ -2177,7 +2204,24 @@ impl Workspace {
         crate::fluent_menu::is_open(cx) || crate::flyout::is_open(cx) || self.ops.read(cx).open
     }
 
-    fn render_titlebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_tab_actions(&self, p: &Palette, anchor: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let popups_open = self.popups_open(cx);
+        div()
+            .id("tab-actions")
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::RADIUS_SM)
+            .text_color(p.text_secondary)
+            .hover(|s| s.bg(p.hover))
+            .when(!popups_open, |d| d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Sekme eylemleri")).build(w, cx)))
+            .child(Icon::new(if self.compact.is_some() { L::PictureInPicture2 } else { L::PanelLeft }).size(px(16.)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| this.tab_actions_menu(anchor, window, cx)))
+    }
+
+    fn render_titlebar(&mut self, p: &Palette, native: bool, offset: f32, actions_in_sidebar: bool, tab_radius: Pixels, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let popups_open = self.popups_open(cx);
         let update_available = self.picker.is_none() && matches!(crate::installer::state(), crate::installer::State::Available(_));
         let content_width = (self.viewport_w - 80. - if update_available { 166. } else { 8. }).max(0.);
@@ -2190,7 +2234,7 @@ impl Workspace {
             .h_full()
             .items_center()
             .gap_1()
-            .pl_1()
+            .when(!native, |d| d.pl_1())
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
         if self.tab_scrolled_to != Some(self.active) {
@@ -2200,7 +2244,8 @@ impl Workspace {
         }
         // Equal-width tabs that share the strip (like Files / WinUI TabView "Equal"): wide
         // while there are few, shrinking as more open, scrolling only below the minimum.
-        let strip = (content_width - TITLEBAR_LEAD - 40.).max(120.);
+        let lead = if actions_in_sidebar { 0. } else { TITLEBAR_LEAD };
+        let strip = (content_width - lead - offset - 40.).max(120.);
         let n = self.tabs.len().max(1) as f32;
         let tab_w = ((strip - 4.) / n - 4.).clamp(TAB_MIN_W, TAB_MAX_W);
         let roomy = tab_w >= 110.;
@@ -2209,6 +2254,7 @@ impl Workspace {
             let v = tab.view().read(cx);
             let title = v.title(cx);
             let icon = v.tab_icon();
+            let is_home_tab = matches!(v.location(), Location::Home);
             let tab_dir = v.location().path().map(Path::to_path_buf);
             let active = i == self.active;
             let drag = TabDrag { ix: i, title: title.clone().into() };
@@ -2234,7 +2280,11 @@ impl Workspace {
                     .text_sm()
                     // while the tab moves (tabs open or close beside it, the window is resized) the scene paints the fill itself: the
                     // engine's lens would trail the tab (see glass::LensPhase)
-                    .when(active && (tab_lens.is_none() || crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_TAB) != crate::glass::LensPhase::Rest), |d| d.bg(p.tab_active))
+                    .when(native, |d| {
+                        d.relative().rounded(tab_radius)
+                            .child(crate::native_glass::surface(100 + i as u32, f64::from(f32::from(tab_radius))))
+                    })
+                    .when(!native && active && (tab_lens.is_none() || crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_TAB) != crate::glass::LensPhase::Rest), |d| d.bg(p.tab_active))
                     .when_some(tab_lens, |d, key| {
                         d.relative().child(crate::glass::lens_probe_shaped(
                             crate::glass::SLOT_TAB,
@@ -2242,8 +2292,15 @@ impl Workspace {
                             crate::glass::LensShape::Tab { radius: f32::from(theme::RADIUS) },
                         ))
                     })
-                    .when(!active, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
-                    .child(if icon == L::Folder {
+                    .when(!active, |d| {
+                        d.text_color(if native { p.text_tertiary } else { p.text_secondary }).hover(|s| s.bg(p.hover))
+                    })
+                    .child(if is_home_tab {
+                        match crate::folder_view::win11_icon("explorer-home") {
+                            Some(im) => img(im).size(px(15.)).flex_shrink_0().into_any_element(),
+                            None => Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(if active { p.accent } else { p.text_secondary }).into_any_element(),
+                        }
+                    } else if icon == L::Folder {
                         let kind = tab_dir.as_deref().map(crate::folder_view::win11_kind_for_path).unwrap_or("folder");
                         match crate::folder_view::win11_icon(kind) {
                             Some(im) => img(im).size(px(15.)).flex_shrink_0().into_any_element(),
@@ -2327,7 +2384,8 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(!plus_lens, |d| d.rounded(theme::RADIUS_SM))
+                .when(!native && !plus_lens, |d| d.rounded(theme::RADIUS_SM))
+                .when(native, |d| d.relative().rounded_full().child(crate::native_glass::capsule_surface(2)))
                 .when(plus_lens, |d| d.relative().rounded_full().child(crate::glass::lens_probe_shaped(crate::glass::SLOT_NEW_TAB, crate::glass::key_of("new-tab"), crate::glass::LensShape::Circle)))
                 // the button moves when a tab opens or closes: a plain round fill stands in for the lens meanwhile
                 .when(plus_lens && crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_NEW_TAB) != crate::glass::LensPhase::Rest, |d| d.bg(p.tab_active))
@@ -2356,43 +2414,30 @@ impl Workspace {
 
         TitleBar::new()
             .h(theme::TITLEBAR_H)
-            .bg(p.titlebar_bg)
+            .bg(if native { gpui_kit::transparent_black() } else { p.titlebar_bg })
+            .border_b_0()
             .border_color(gpui_kit::transparent_black())
             .child(
                 h_flex()
                     .h_full()
+                    .when(native, |d| d.pt(px(4.)))
                     // explicit width: the component's title bar never shrinks its content, so
                     // many tabs would push the window buttons off-screen (min/max/close ~140 px)
                     .w(px(content_width))
+                    .pl(px(offset))
                     .min_w_0()
                     .overflow_hidden()
                     .items_center()
-                    .child(
-                        // sidebar toggle in the corner (Files has the pane button here, no app name)
-                        // centered on the traffic-light horizontal axis
-                        h_flex().flex_shrink_0().w(px(TITLEBAR_LEAD)).h_full().items_center().child(
-                            div()
-                                .id("tab-actions")
-                                .ml(px(2.))
-                                .size(px(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(theme::RADIUS_SM)
-                                .text_color(p.text_secondary)
-                                .hover(|s| s.bg(p.hover))
-                                .when(!popups_open, |d| d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Sekme eylemleri")).build(w, cx)))
-                                .child(Icon::new(if self.compact.is_some() { L::PictureInPicture2 } else { L::PanelLeft }).size(px(16.)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, window, cx| this.tab_actions_menu(window, cx))),
-                        ),
-                    )
+                    .when(!actions_in_sidebar, |d| {
+                        d.child(h_flex().flex_shrink_0().w(px(TITLEBAR_LEAD)).h_full().items_center()
+                            .child(div().ml(px(2.)).child(self.render_tab_actions(p, point(px(6.), theme::TITLEBAR_H), cx))))
+                    })
                     .child(tabs)
                     .child(new_tab),
             )
             .when(update_available, |bar| {
                 bar.child(
-                    h_flex().w(px(158.)).h_full().flex_shrink_0().items_center().pr_2().child(
+                    h_flex().w(px(158.)).h_full().when(native, |d| d.pt(px(4.))).flex_shrink_0().items_center().pr_2().child(
                         h_flex().id("titlebar-update").role(Role::Button)
                             .aria_label(crate::i18n::tx("Güncelleme var", "Update available"))
                             .w_full().h(px(26.)).px_2().gap_2()
@@ -2534,8 +2579,8 @@ impl Workspace {
                     let _ = rf_mac::shell::open_terminal(&p);
                 });
             })),
-            if self.places.read(cx).drives.iter().any(|d| d.root == path && d.root.parent() == Some(Path::new("/Volumes"))) {
-                Item::action(t!("Diski çıkar"), MenuIcon::Lucide(L::LogOut), with(|_, p, _, cx| Self::eject_volume(p, cx))).hint("Cmd+E")
+            if self.places.read(cx).drives.iter().any(|d| d.root == path && d.is_portable()) {
+                Item::action(t!("Diski çıkar"), MenuIcon::Lucide(L::Eject), with(|_, p, _, cx| Self::eject_volume(p, cx))).hint("Cmd+E")
             } else {
                 Item::Separator
             },
@@ -2551,6 +2596,26 @@ impl Workspace {
         ];
         // a drive can be taken off the lists of places (it comes back from Settings > Files and folders)
         let mut items = items;
+        if is_pinned {
+            items.insert(5, Item::action("仅在侧边栏重命名", MenuIcon::Lucide(L::Pencil), with(|ws, path, window, cx| {
+                let title = ws.places.read(cx).pinned.iter().find(|pin| pin.path == path).map(|pin| pin.title.clone()).unwrap_or_default();
+                crate::prompt::show(
+                    "仅在侧边栏重命名",
+                    None,
+                    Some((title, String::new())),
+                    vec![crate::prompt::Button::cancel(),
+                        crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, move |text, _, cx| {
+                            let name = text.unwrap_or_default().trim().to_string();
+                            crate::settings::update(cx, |s| {
+                                if name.is_empty() { s.pinned_labels.remove(&path); }
+                                else { s.pinned_labels.insert(path.clone(), name); }
+                            });
+                            Ok(())
+                        }),
+                    ], window, cx,
+                );
+            })));
+        }
         if let Some(letter) = crate::settings_view::drive_letter(&path) {
             let at = items.iter().rposition(|it| matches!(it, Item::Separator)).unwrap_or(items.len());
             items.insert(
@@ -2771,6 +2836,7 @@ impl Workspace {
 
     fn nav_button(
         &self,
+        native: bool,
         id: &'static str,
         icon: L,
         enabled: bool,
@@ -2787,6 +2853,7 @@ impl Workspace {
             .items_center()
             .justify_center()
             .rounded(theme::RADIUS_SM)
+            .when(native, |d| d.rounded_full())
             .text_color(if enabled { p.text } else { p.text_tertiary })
             .when(enabled, |d| {
                 d.hover(|s| s.bg(p.hover))
@@ -2799,7 +2866,7 @@ impl Workspace {
 
     /// Navigation row: back / forward / up / refresh, the Omnibar (one box for path, search and
     /// commands, like Files) and the Status Center button.
-    fn render_toolbar(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_toolbar(&mut self, p: &Palette, native: bool, offset: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let popups_open = self.popups_open(cx);
         let tab = self.active_tab().read(cx);
         let can_back = tab.history.can_back();
@@ -2836,7 +2903,7 @@ impl Workspace {
         let omnibar = h_flex()
             .id("omnibar")
             .flex_1()
-            .min_w(px(140.))
+            .min_w(px(if native { 88. } else { 140. }))
             .h(px(36.))
             .ml_1()
             .pl_2()
@@ -2844,8 +2911,9 @@ impl Workspace {
             .gap_1()
             .items_center()
             .rounded(theme::RADIUS)
-            .bg(p.content_bg)
-            .border_1()
+            .when(native, |d| d.rounded_full().child(crate::native_glass::capsule_treated_surface(7, crate::native_glass::Treatment::Inset)))
+            .when(!native, |d| d.bg(p.content_bg).border_1())
+            .when(native && addr_focused, |d| d.border_1())
             .border_color(if addr_focused { p.accent } else { p.border })
             .relative()
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -2886,17 +2954,19 @@ impl Workspace {
 
         let search_box = h_flex()
             .id("search-box")
-            .w(px(220.))
+            .w(px(if native { ((self.viewport_w - offset) * 0.30).clamp(96., 187.2) } else { 220. }))
             .flex_shrink_0()
             .h(px(36.))
-            .mr_1()
+            .when(!native, |d| d.mr_1())
             .pl_2()
             .pr_1()
-            .gap_1p5()
+            .when(native, |d| d.gap_1())
+            .when(!native, |d| d.gap_1p5())
             .items_center()
             .rounded(theme::RADIUS)
-            .bg(p.content_bg)
-            .border_1()
+            .when(native, |d| d.rounded_full().child(crate::native_glass::capsule_treated_surface(8, crate::native_glass::Treatment::Inset)))
+            .when(!native, |d| d.bg(p.content_bg).border_1())
+            .when(native && searching, |d| d.border_1())
             .border_color(if searching { p.accent } else { p.border })
             .relative()
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -2911,28 +2981,40 @@ impl Workspace {
             .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).cleanable(true)))
             .children(search_suggestions);
 
-        h_flex()
-            .h(px(48.))
-            .px_2()
-            .gap_1()
+        let navigation = h_flex()
+            .flex_shrink_0()
             .items_center()
+            .when(native, |d| {
+                d.relative().h(px(36.)).px_1().rounded_full()
+                    .child(crate::native_glass::capsule_surface(3))
+            })
+            .when(!native, |d| d.gap_1())
             .child(
                 div()
                     .flex_shrink_0()
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(true, window, cx)))
-                    .child(self.nav_button("back", L::ArrowLeft, can_back, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.back(cx)))),
+                    .child(self.nav_button(native, "back", L::ArrowLeft, can_back, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.back(cx)))),
             )
             .child(
                 div()
                     .flex_shrink_0()
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| this.show_history_menu(false, window, cx)))
-                    .child(self.nav_button("fwd", L::ArrowRight, can_fwd, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.forward(cx)))),
+                    .child(self.nav_button(native, "fwd", L::ArrowRight, can_fwd, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.forward(cx)))),
             )
-            .child(self.nav_button("up", L::ArrowUp, can_up, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.up(cx))))
-            .child(self.nav_button("refresh", L::RotateCw, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
+            .child(self.nav_button(native, "up", L::ArrowUp, can_up, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.up(cx))))
+            .child(self.nav_button(native, "refresh", L::RotateCw, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))));
+
+        h_flex()
+            .h(px(if native { 46. } else { 48. }))
+            .when(native, |d| d.pr_2().pt(px(2.)).pb_2())
+            .when(!native, |d| d.px_2())
+            .ml(px(offset))
+            .gap_1()
+            .items_center()
+            .child(navigation)
             .child(omnibar)
             .child(search_box)
-            .child(crate::status_center::render_button(&self.ops, p, cx))
+            .when(!native, |d| d.child(crate::status_center::render_button(&self.ops, p, cx)))
     }
 
     fn enter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2972,6 +3054,16 @@ impl Workspace {
         let filter_on = self.filter_bar;
         let paste_ok = in_folder && rf_mac::clipboard::can_paste();
 
+        let command_color = |enabled| {
+            if enabled { p.text } else if p.dark { p.text.opacity(0.70) } else { p.text_tertiary }
+        };
+        let command_icon = |icon: L, enabled: bool| {
+            if p.dark && !enabled {
+                Icon::new(icon).size(px(16.)).text_color(command_color(false)).into_any_element()
+            } else {
+                crate::dual_icons::render(icon, px(16.), enabled, p.dark, None)
+            }
+        };
         let cmd = |id: &'static str, icon: L, tip: &'static str, enabled: bool, cx: &mut Context<Self>, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             div()
                 .id(id)
@@ -2982,14 +3074,14 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .rounded(theme::RADIUS_SM)
-                .text_color(if enabled { p.text } else { p.text_tertiary })
+                .text_color(command_color(enabled))
                 .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx))
                 .when(enabled, |d| {
                     d.hover(|s| s.bg(p.hover))
                         .active(|s| s.bg(p.pressed))
                         .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
                 })
-                .child(crate::dual_icons::render(icon, px(16.), enabled, p.dark, None))
+                .child(command_icon(icon, enabled))
         };
         let popups_open = self.popups_open(cx);
         let drop = |id: &'static str, icon: L, label: Option<&'static str>, tip: &'static str, enabled: bool, cx: &mut Context<Self>, which: fn(&Self, &App) -> crate::ctx_menu::BarMenu| {
@@ -3003,9 +3095,9 @@ impl Workspace {
                 .rounded(theme::RADIUS_SM)
                 .text_sm()
                 .font_weight(FontWeight::NORMAL)
-                .text_color(if enabled { p.text } else { p.text_tertiary })
+                .text_color(command_color(enabled))
                 .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx)))
-                .child(crate::dual_icons::render(icon, px(16.), enabled, p.dark, None))
+                .child(command_icon(icon, enabled))
                 .children(label.map(|l| div().child(crate::i18n::t(l))))
                 .child(Icon::new(L::ChevronDown).size(px(12.)).text_color(p.text_secondary))
                 .when(enabled, |d| {
@@ -3136,7 +3228,10 @@ impl Workspace {
             .py_0p5()
             .rounded(theme::RADIUS_SM)
             .hover(|s| s.bg(p.hover))
-            .child(Icon::new(L::LayoutDashboard).size(px(14.)).text_color(p.text_secondary))
+            .child(match crate::folder_view::win11_icon("explorer-home") {
+                Some(im) => img(im).size(px(14.)).into_any_element(),
+                None => Icon::new(L::House).size(px(14.)).text_color(p.text_secondary).into_any_element(),
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 this.navigate(Location::Home, window, cx);
@@ -3253,7 +3348,7 @@ impl Workspace {
             .gap_2()
             .items_center()
             .when(rail, |d| d.justify_center())
-            .rounded(theme::RADIUS_SM)
+            .rounded(if self.native_glass_active { crate::native_glass::SIDEBAR_ITEM_RADIUS } else { theme::RADIUS_SM })
             .text_sm()
             .relative()
             .when(fluent, |d| d.bg(p.selection))
@@ -3275,7 +3370,11 @@ impl Workspace {
                         let is_pinned = target3.path().is_some_and(|path| {
                             self.places.read(cx).pinned.iter().any(|f| f.path == path)
                         });
-                        let custom = if is_pinned || kind == Some("icloud") {
+                        let custom = if matches!(target3, Location::Home) {
+                            crate::folder_view::win11_icon("explorer-home")
+                        } else if cfg!(target_os = "macos") && icon == L::Usb && target3.path().is_some() {
+                            target3.path().and_then(|path| self.images.update(cx, |cache, cx| cache.volume_icon(path, cx)))
+                        } else if is_pinned || kind == Some("icloud") {
                             crate::folder_view::win11_icon(kind.unwrap_or("folder"))
                         } else if is_apps {
                             static APP_ICON_LIGHT: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
@@ -3306,7 +3405,7 @@ impl Workspace {
                         };
                         match custom {
                             Some(im) => img(im).size(sz).into_any_element(),
-                            None => Icon::new(icon).size(sz).text_color(icon_color).into_any_element(),
+                            None => Icon::new(icon).size(sz).when(icon == L::Usb, |i| i.rotate(Radians(-std::f32::consts::FRAC_PI_4))).text_color(icon_color).into_any_element(),
                         }
                     })
                     .when_some(letter, |d, l| {
@@ -3426,7 +3525,7 @@ impl Workspace {
         }
         col = col.child(self.sidebar_item(
             "sb-home".into(),
-            L::LayoutDashboard,
+            L::House,
             p.accent,
             t!("Gösterge paneli").into(),
             Location::Home,
@@ -3445,23 +3544,27 @@ impl Workspace {
             col = col.child(
                 div()
                     .id("sb-pin-header")
-                    .rounded(theme::RADIUS_SM)
+                    .rounded(if self.native_glass_active { crate::native_glass::SIDEBAR_ITEM_RADIUS } else { theme::RADIUS_SM })
                     .child(header(t!("Sabitlenenler")))
                     .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.pin_dropped_at(paths, Some(0), cx))),
             );
             for (i, f) in pinned.into_iter().enumerate() {
-                if ext_drag {
+                {
+                    // Keep insertion targets mounted before the drag enters the sidebar.
                     col = col.child(
                         div()
                             .id(("sb-pin-slot", i))
-                            .h(px(6.))
+                            .h(px(if ext_drag { 14. } else { 4. }))
                             .w_full()
                             .flex()
                             .items_center()
                             .rounded_full()
                             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(accent))
-                            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| this.pin_dropped_at(paths, Some(i), cx))),
+                            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                                cx.stop_propagation();
+                                this.pin_dropped_at(paths, Some(i), cx);
+                            })),
                     );
                 }
                 let loc = Location::Path(f.path.clone());
@@ -3491,7 +3594,7 @@ impl Workspace {
                         .px_2()
                         .gap_2()
                         .items_center()
-                        .rounded(theme::RADIUS_SM)
+                        .rounded(if self.native_glass_active { crate::native_glass::SIDEBAR_ITEM_RADIUS } else { theme::RADIUS_SM })
                         .border_1()
                         .border_dashed()
                         .border_color(p.divider)
@@ -3504,47 +3607,62 @@ impl Workspace {
                 );
             }
         }
-        // the folder tree stands right under the pinned folders, above the drives and the tags (where the user asked for it: the
-        // tree is what one works in, the drives and tags are looked at less often)
-        // (with the folder tree on, the drives are the tree's roots: the user found the second list of them needless)
-        let drives = if shown("drives") && !self.shows_tree(rail) { drives } else { Vec::new() };
-        shown_elsewhere |= drives.iter().any(|d| cur == Location::Path(d.root.clone()));
+        let shown_volumes = drives.into_iter().filter(|drive| {
+            if drive.is_portable() { shown("portable-volumes") } else { shown("internal-volumes") }
+        });
+        let (portable, internal): (Vec<_>, Vec<_>) = shown_volumes.partition(|drive| drive.is_portable());
+        shown_elsewhere |= internal.iter().chain(&portable).any(|d| cur.path() == Some(d.root.as_path()));
         col = self.append_tree(col, &cur, shown_elsewhere, rail, p, cx);
-        if !drives.is_empty() {
-            col = col.child(header(t!("Birimler")));
+        for (key, title, group, ejectable) in [
+            ("sb-internal-volume", t!("Dahili birimler"), internal, false),
+            ("sb-portable-volume", t!("Taşınabilir birimler"), portable, true),
+        ] {
+            if group.is_empty() {
+                continue;
+            }
+            col = col.child(header(title));
+            for (i, drive) in group.into_iter().enumerate() {
+                let path = drive.root.clone();
+                let loc = Location::Path(drive.root.clone());
+                let item = self.sidebar_item(
+                    (key, i).into(),
+                    places::drive_icon(&drive),
+                    p.text_secondary,
+                    crate::places::drive_name(&drive),
+                    loc.clone(),
+                    cur == loc,
+                    None,
+                    p,
+                    cx,
+                );
+                if ejectable && !rail {
+                    col = col.child(
+                        h_flex()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(item))
+                            .child(
+                                div()
+                                    .id(("sb-eject-volume", i))
+                                    .size(px(26.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(if self.native_glass_active { crate::native_glass::SIDEBAR_ITEM_RADIUS } else { theme::RADIUS_SM })
+                                    .text_color(p.text_secondary)
+                                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                                    .cursor_pointer()
+                                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Diski çıkar")).build(w, cx))
+                                    .on_click(move |_, _, cx| Self::eject_volume(path.clone(), cx))
+                                    .child(Icon::new(L::Eject).size(px(14.))),
+                            ),
+                    );
+                } else {
+                    col = col.child(item);
+                }
+            }
         }
-        for (i, d) in drives.into_iter().enumerate() {
-            let loc = Location::Path(d.root.clone());
-            let active = cur == loc;
-            self.sb_pill_cur_order.borrow_mut().clear();
-        if self.sb_pill_last_loc.as_ref() != Some(&cur) {
-            let old_ix = self
-                .sb_pill_last_loc
-                .as_ref()
-                .and_then(|old| self.sb_pill_prev_order.iter().position(|x| x == old));
-            let new_ix = self.sb_pill_prev_order.iter().position(|x| x == &cur);
-            self.sb_pill_delta = match (old_ix, new_ix) {
-                (Some(old), Some(new)) if (old as isize - new as isize).abs() <= 40 => (old as f32 - new as f32) * 34.0,
-                _ => 0.0,
-            };
-            self.sb_pill_serial = self.sb_pill_serial.wrapping_add(1);
-            self.sb_pill_last_loc = Some(cur.clone());
-        }
-        col = col.child(self.sidebar_item(
-                ("sb-drive", i).into(),
-                places::drive_icon(&d),
-                p.text_secondary,
-                crate::places::drive_name(&d),
-                loc,
-                active,
-                None,
-                p,
-                cx,
-            ));
-        }
-        // phones and cameras under This PC (issue 49: "The phone also doesn't show up as a location in sidebar"); they are no roots of
-        // the folder tree, so they are listed with the tree on too
-        let devices = if shown("drives") { self.places.read(cx).devices.clone() } else { Vec::new() };
+        let devices = if shown("portable-volumes") { self.places.read(cx).devices.clone() } else { Vec::new() };
         if !devices.is_empty() {
             col = col.child(header(t!("Cihazlar")));
             for (i, d) in devices.into_iter().enumerate() {
@@ -3722,11 +3840,11 @@ impl Workspace {
 
     fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tab = self.active_tab().read(cx);
-        let count = tab.item_count();
+        let count = tab.item_count(cx);
         let (sel, sel_size, has_dir) = tab.selection_summary();
         let loading = tab.loading;
         let ms = tab.load_ms;
-        let in_folder = tab.location().path().is_some() || matches!(tab.location(), Location::Tag(_) | Location::Library { .. });
+        let in_folder = tab.location().path().is_some() || matches!(tab.location(), Location::Tag(_) | Location::Library { .. } | Location::RecycleBin);
         let git = tab.git.clone();
         // Settings → Developer tools → "Open in editor" button
         let ide_button = {
@@ -4291,6 +4409,21 @@ impl Render for Workspace {
         // Mica / frame follow the app's theme, not only the system one (re-applied when either
         // changes: GPUI resets it on a system theme switch)
         let prefs = cx.global::<crate::settings::Settings>();
+        let native = prefs.experimental_liquid_glass
+            && self.picker.is_none() && crate::native_glass::available();
+        let (reduce_transparency, increase_contrast) = if native {
+            crate::native_glass::accessibility()
+        } else {
+            (false, false)
+        };
+        let workspace_appearance = prefs.glass_workspace_appearance;
+        let workspace_has_material = native && crate::native_glass::active_appearance(window) && !reduce_transparency && !increase_contrast;
+        let workspace_glass = workspace_has_material
+            && workspace_appearance == crate::settings::GlassWorkspaceAppearance::Clear;
+        let mut p = p;
+        if native {
+            crate::native_glass::adjust_workspace_palette(&mut p, increase_contrast);
+        }
         let (backdrop, tint, bg_image, bg_opacity, show_toolbar, show_statusbar) = (
             prefs.backdrop_in_use(),
             prefs.tint,
@@ -4319,7 +4452,7 @@ impl Render for Workspace {
         // (and it asks for no glass, Acrylic or tinted Mica of its own: the palette paints it; so does the pure black theme, whose
         // black must not let anything through)
         let black = crate::settings::theme_override() == crate::settings::ThemePref::Black;
-        let backdrop = if self.picker.is_some() || black { BackdropPref::Solid } else { backdrop };
+        let backdrop = if native || self.picker.is_some() || black { BackdropPref::Solid } else { backdrop };
         if self.applied_backdrop != Some(backdrop) {
             let was_glass = self.applied_backdrop == Some(BackdropPref::Glass);
             self.applied_backdrop = Some(backdrop);
@@ -4335,6 +4468,24 @@ impl Render for Workspace {
             if backdrop == BackdropPref::Glass {
                 self.start_glass(p.dark, window, cx);
             }
+        }
+        let native_changed = native != self.native_glass_active;
+        if native_changed {
+            self.native_glass_active = native;
+            window.set_traffic_light_position(crate::traffic_light_position(native));
+            if native {
+                self.ops.update(cx, |ops, cx| ops.close(cx));
+                window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+            } else {
+                window.set_background_appearance(theme::window_material(if backdrop == BackdropPref::Solid {
+                    WindowBackgroundAppearance::Opaque
+                } else {
+                    WindowBackgroundAppearance::Blurred
+                }));
+            }
+        }
+        if native || native_changed {
+            crate::native_glass::begin(window, native, p.dark);
         }
         // the theme changed: the glass changes its tint
         if self.glass_hwnd != 0 && self.glass_dark != Some(p.dark) {
@@ -4374,22 +4525,24 @@ impl Render for Workspace {
         self.viewport_h = f32::from(vp.height);
         // (the tab strip's selected tab and "+" button are lenses over glass; they claim them while the strip is built)
         let glass_on = self.glass_shown && self.glass_hwnd != 0;
-        self.tab_lens = glass_on;
+        let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
+        let show_sidebar = self.sidebar_open && self.compact.is_none() && self.viewport_w >= side_w + 380.;
+        let native_offset = if native && show_sidebar { side_w + 16. } else { 0. };
+        let content_radius = if native { crate::native_glass::window_corner(window) } else { theme::RADIUS };
+        let tab_radius = if native && f32::from(content_radius) > 0. { content_radius } else { theme::RADIUS };
+        self.tab_lens = glass_on && !native;
         self.tab_lens_claimed = false;
         self.plus_lens_claimed = false;
-        let titlebar = self.render_titlebar(&p, cx);
+        let titlebar = self.render_titlebar(&p, native, (native_offset - 80.).max(0.), native && show_sidebar, tab_radius, cx);
         self.tab_lens = false;
         let strip_frame = crate::glass::StripFrame { on_screen: true, tab_claimed: self.tab_lens_claimed, plus_claimed: self.plus_lens_claimed };
-        let toolbar = self.render_toolbar(&p, window, cx);
+        let toolbar = self.render_toolbar(&p, native, native_offset, window, cx);
         let commandbar = self.render_commandbar(&p, cx);
         let filter_strip = self.render_filter_bar(&p, window, cx);
         // the command bar acts on folder contents: not on Home, Settings, the Recycle Bin…
         let show_commandbar = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
         // Adaptive layout (as Files does): a narrow window gives the list its room first by
         // hiding the preview, then the sidebar. The settings themselves are not changed.
-        const LIST_MIN: f32 = 380.;
-        let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
-        let show_sidebar = self.sidebar_open && self.compact.is_none() && self.viewport_w >= side_w + LIST_MIN;
         // (at the right this is the old rule, `viewport_w >= preview_w + LIST_MIN + sidebar`; at the bottom the height decides)
         let preview_bottom = self.preview_at_bottom(cx);
         let side_used = if show_sidebar { side_w } else { 0. };
@@ -4403,7 +4556,7 @@ impl Render for Workspace {
         // Fluent selection.
         self.sidebar_lens = glass_on && !self.sidebar_rail;
         self.sidebar_lens_claimed.set(false);
-        self.ensure_side_tree(window, cx);
+        self.ensure_side_tree(native, window, cx);
         let sidebar = show_sidebar.then(|| self.render_sidebar(&p, cx));
         self.sidebar_lens = false;
         let plan = crate::glass::lens_plan(
@@ -4468,7 +4621,7 @@ impl Render for Workspace {
                 .bg(self.rail_peek_bg.unwrap_or(Hsla { a: 1., ..p.content_bg }))
                 .border_r_1()
                 .border_color(p.border)
-                .rounded_r(theme::RADIUS)
+                .rounded_r(if native { content_radius } else { theme::RADIUS })
                 .shadow_lg()
                 .on_hover(cx.listener(|this, h: &bool, _, cx| {
                     this.rail_peek[1] = *h;
@@ -4493,9 +4646,9 @@ impl Render for Workspace {
                 .into_any_element()
         });
         // (the status bar is the content panel's: the window less the sidebar when it is shown, and the panel's margin)
-        let strip_bar_w = (surface == crate::transfer_view::Surface::Strip).then(|| (f32::from(window.viewport_size().width) - side_used - 10.0).max(0.0));
-        let cards = (surface == crate::transfer_view::Surface::Card)
-            .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, cx))
+        let strip_bar_w = (!native && surface == crate::transfer_view::Surface::Strip).then(|| (f32::from(window.viewport_size().width) - side_used - 10.0).max(0.0));
+        let cards = (native || surface == crate::transfer_view::Surface::Card)
+            .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, !native, cx))
             .flatten();
         let status = self.render_statusbar(&p, strip_bar_w, cx);
         let picker_footer = self.picker.clone().map(|pk| crate::picker::footer(self, &pk, &p, window, cx));
@@ -4656,7 +4809,7 @@ impl Render for Workspace {
         v_flex()
             .id("workspace")
             .size_full()
-            .bg(p.window_bg)
+            .when(!native, |d| d.bg(p.window_bg))
             .text_color(p.text)
             // the pointer coming over the window gives its glass back the full rate (and thaws it): one event on entering, none while
             // it moves
@@ -4692,6 +4845,7 @@ impl Render for Workspace {
                 this.navigate(loc, window, cx)
             }))
             .on_action(cx.listener(|this, _: &GoToFolder, window, cx| this.go_to_folder(window, cx)))
+            .on_action(cx.listener(|_, _: &OpenQuickSearch, _, cx| crate::quick_search::toggle(cx)))
             .on_action(cx.listener(|this, _: &GoDesktop, w, cx| { if let Some(p) = dirs::desktop_dir() { this.navigate(Location::Path(p), w, cx); } }))
             .on_action(cx.listener(|this, _: &GoDocuments, w, cx| { if let Some(p) = dirs::document_dir() { this.navigate(Location::Path(p), w, cx); } }))
             .on_action(cx.listener(|this, _: &GoDownloads, w, cx| { if let Some(p) = dirs::download_dir() { this.navigate(Location::Path(p), w, cx); } }))
@@ -4815,7 +4969,7 @@ impl Render for Workspace {
                 }
             }))
             .relative()
-            .children(backdrop_layers)
+            .when(!native, |d| d.children(backdrop_layers))
             .child(titlebar)
             .child(toolbar)
             .child(
@@ -4828,17 +4982,38 @@ impl Render for Workspace {
                         let w = f32::from(e.bounds.right() - e.event.position.x) - 9.;
                         this.set_pane_width(false, w, cx);
                     }))
-                    .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ResizeSidebar>, _, cx| {
-                        let w = f32::from(e.event.position.x - e.bounds.left());
+                    .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<ResizeSidebar>, _, cx| {
+                        let inset = if native { px(8.) } else { px(0.) };
+                        let w = f32::from(e.event.position.x - e.bounds.left() - inset);
                         this.set_pane_width(true, w, cx);
                     }))
                     .children(sidebar.map(|s| {
                         div()
                             .id("sidebar-slot")
                             .h_full()
+                            .when(native, |d| d.mx_2())
                             .relative()
                             .flex_shrink_0()
-                            .child(s)
+                            .child(if native {
+                                let sidebar_inset = px(8.);
+                                let button_size = px(28.);
+                                let traffic_light_center = crate::traffic_light_position(true).y + px(7.);
+                                let button_top = if self.sidebar_rail {
+                                    px(38.)
+                                } else {
+                                    traffic_light_center - sidebar_inset - button_size / 2.
+                                };
+                                let anchor = point(px(side_w) - button_size, sidebar_inset + button_top + button_size);
+                                let header_height = if self.sidebar_rail { 68. } else { 34. };
+                                div().absolute().top(sidebar_inset - theme::TITLEBAR_H - px(46.)).bottom_0().w(px(side_w))
+                                    .pt(px(header_height)).flex().flex_col()
+                                    .child(crate::native_glass::concentric_surface(1))
+                                    .child(s)
+                                    .child(div().absolute().top(button_top).right(sidebar_inset)
+                                        .child(self.render_tab_actions(&p, anchor, cx)))
+                                    .into_any_element()
+                            } else { s.into_any_element() })
+                            .when(native, |d| d.w(px(side_w)))
                             .child(resize_handle("sidebar-resize", ResizeSidebar, false))
                             // on the rail, hovering opens the full sidebar over the content
                             .on_hover(cx.listener(|this, h: &bool, window, cx| {
@@ -4867,10 +5042,19 @@ impl Render for Workspace {
                             .min_w_0()
                             .h_full()
                             .mr_2()
-                            .rounded(theme::RADIUS)
-                            .bg(p.content_bg)
-                            .border_1()
-                            .border_color(p.border)
+                            .rounded(content_radius)
+                            .when(!native, |d| d.bg(p.content_bg).border_1().border_color(p.border))
+                            .when(native && workspace_has_material, |d| {
+                                let treatment = match workspace_appearance {
+                                    crate::settings::GlassWorkspaceAppearance::Tonal => crate::native_glass::Treatment::ContentTonal,
+                                    crate::settings::GlassWorkspaceAppearance::Soft => crate::native_glass::Treatment::ContentSoft,
+                                    crate::settings::GlassWorkspaceAppearance::Clear => crate::native_glass::Treatment::Standard,
+                                };
+                                d.relative().child(crate::native_glass::concentric_treated_surface(9, treatment))
+                            })
+                            .when(native && !workspace_has_material, |d| d.bg(crate::native_glass::workspace_fill(
+                                &p, workspace_appearance, workspace_has_material, black,
+                            )).border_1().border_color(p.border))
                             .overflow_hidden()
                             .flex()
                             .flex_col()
@@ -4885,7 +5069,7 @@ impl Render for Workspace {
             )
             .child(div().h(px(8.)))
             // Last children = painted on top.
-            .children(crate::status_center::render_flyout(&self.ops, &p, theme::TITLEBAR_H + px(44.), cx))
+            .when(!native, |d| d.children(crate::status_center::render_flyout(&self.ops, &p, theme::TITLEBAR_H + px(44.), cx)))
             .children(crate::status_center::update_toast(&p, self.picker.is_some()))
             .children(quick_look_layer)
             .children(self.palette.clone())
@@ -4941,14 +5125,13 @@ mod tests {
     #[test]
     fn crumbs() {
         // the names are read on a worker in the app (FolderView::warm_labels); here the same call, first
-        rf_mac::localized::warm(crate::nav_touch::label_paths(Path::new(r"C:\Users\demo")));
-        let c = breadcrumbs(Path::new(r"C:\Users\demo"));
+        rf_mac::localized::warm(crate::nav_touch::label_paths(Path::new("/Users/demo")));
+        let c = breadcrumbs(Path::new("/Users/demo"));
         let labels: Vec<_> = c.iter().map(|(l, _)| l.as_str()).collect();
-        // C:\Users shows Explorer's localized name ("Kullanıcılar" on Turkish Windows)
-        let users = rf_mac::localized::label_if_known(Path::new(r"C:\Users")).map_or("Users".to_string(), |l| l.to_string());
-        assert_eq!(labels, vec!["C:", users.as_str(), "demo"]);
+        let users = rf_mac::localized::label_if_known(Path::new("/Users")).map_or("Users".to_string(), |l| l.to_string());
+        assert_eq!(labels, vec![users.as_str(), "demo"]);
         assert_ne!(users, "");
-        assert_eq!(c[0].1, Location::Path(PathBuf::from(r"C:\")));
+        assert_eq!(c[0].1, Location::Path(PathBuf::from("/Users")));
         assert_eq!(parse_location("d:"), Some(Location::Path(PathBuf::from(r"d:\"))));
     }
 
@@ -4991,10 +5174,10 @@ mod launch_tests {
 
     #[test]
     fn select_messages() {
-        let (loc, sel) = parse_launch(&format!(r"{SELECT_PREFIX}C:\Klasör\rapor ü.txt"));
-        assert_eq!(loc, Location::Path(PathBuf::from(r"C:\Klasör")));
+        let (loc, sel) = parse_launch(&format!("{SELECT_PREFIX}/Klasör/rapor ü.txt"));
+        assert_eq!(loc, Location::Path(PathBuf::from("/Klasör")));
         assert_eq!(sel.as_deref(), Some("rapor ü.txt"));
-        assert_eq!(parse_launch(r"C:\Windows"), (Location::Path(PathBuf::from(r"C:\Windows")), None));
+        assert_eq!(parse_launch("/Windows"), (Location::Path(PathBuf::from("/Windows")), None));
         assert_eq!(parse_launch("  "), (Location::Home, None));
     }
 

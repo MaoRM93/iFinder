@@ -215,6 +215,16 @@ pub enum BackdropPref {
     Glass,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassWorkspaceAppearance {
+    #[default]
+    Tonal,
+    Soft,
+    #[serde(alias = "translucent")]
+    Clear,
+}
+
 /// Hızlı Bakış penceresinin arka planı.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -405,13 +415,14 @@ pub struct Settings {
     pub sidebar_rail: bool,
     /// Pane widths (drag the pane edge to resize).
     pub sidebar_width: f32,
-    /// Sidebar sections the user turned off ("drives", "cloud", "libraries", "network", "tags").
+    /// Sidebar sections the user turned off (including "internal-volumes" and "portable-volumes").
     pub sidebar_hidden: Vec<String>,
     /// Sections of the Home page that are hidden: "quick", "drives", "devices", "tags",
     /// "network", "recent".
     pub home_hidden: Vec<String>,
     /// "Clear" on Home's recent items: only items used after this moment are listed (Windows'
     /// own list of recent items is left alone).
+    pub recent_hidden: Vec<PathBuf>,
     pub recent_cleared_ms: i64,
     pub recent_access: Vec<(PathBuf, i64, bool)>,
     /// The last searches run with Enter (newest first, ten at most): offered under the empty
@@ -538,6 +549,10 @@ pub struct Settings {
     pub hg_freeze_behind: bool,
     /// UI font family; `None` = Segoe UI Variable / system.
     pub font: Option<String>,
+    #[serde(default)]
+    pub experimental_liquid_glass: bool,
+    #[serde(default)]
+    pub glass_workspace_appearance: GlassWorkspaceAppearance,
     pub show_toolbar: bool,
     pub show_statusbar: bool,
 
@@ -744,6 +759,7 @@ impl Default for Settings {
             sidebar_width: 232.,
             sidebar_hidden: Vec::new(),
             home_hidden: vec!["drives".to_string()],
+            recent_hidden: Vec::new(),
             recent_cleared_ms: 0,
             recent_access: Vec::new(),
             search_history: Vec::new(),
@@ -806,6 +822,8 @@ impl Default for Settings {
             hg_surface: HG_DEFAULT[4],
             hg_freeze_behind: false,
             font: None,
+            experimental_liquid_glass: false,
+            glass_workspace_appearance: GlassWorkspaceAppearance::default(),
             show_toolbar: true,
             show_statusbar: true,
             sync_layout: false,
@@ -853,7 +871,7 @@ impl Default for Settings {
             quick_search_recent: true,
             mac_everything_enabled: true,
             mac_everything_port: crate::maceverything::DEFAULT_PORT,
-            mac_everything_trigram: true,
+            mac_everything_trigram: false,
             mac_everything_case_sensitive: false,
             mac_everything_regex: false,
             mac_everything_whole_word: false,
@@ -1059,6 +1077,15 @@ impl Settings {
 
     /// Brings settings written by older versions up to date.
     fn migrate(&mut self) {
+        self.quick_search = true;
+        if self.sidebar_hidden.iter().any(|section| section == "drives") {
+            self.sidebar_hidden.retain(|section| section != "drives");
+            for section in ["internal-volumes", "portable-volumes"] {
+                if !self.sidebar_hidden.iter().any(|hidden| hidden == section) {
+                    self.sidebar_hidden.push(section.into());
+                }
+            }
+        }
         // older files: "restore_session = false" means "start with a new tab"
         if !self.restore_session && self.startup == StartupPref::Continue {
             self.startup = StartupPref::NewTab;
@@ -1108,6 +1135,12 @@ impl Settings {
         if self.quick_access.is_none() {
             self.quick_access = Some(self.pinned.clone().unwrap_or_else(|| rf_mac::known_folders().into_iter().map(|(_, p)| p).collect()));
             self.quick_access_labels = self.pinned_labels.clone();
+        }
+        // Liquid Glass requires macOS 27.2+; enforce Tonal theme on earlier versions.
+        if !crate::native_glass::available() && self.experimental_liquid_glass {
+            self.experimental_liquid_glass = false;
+            self.backdrop = BackdropPref::Acrylic;
+            self.blur_strength = 10;
         }
         self.parts_unnamed_in_old_file.clear();
     }
@@ -1290,6 +1323,19 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 #[cfg(test)]
 mod tests {
     #[cfg(debug_assertions)]
+    #[test]
+    fn legacy_hidden_volumes_migrate_once_and_can_be_shown_independently() {
+        let mut settings = Settings {
+            sidebar_hidden: vec!["drives".into(), "cloud".into()],
+            ..Settings::default()
+        };
+        settings.migrate();
+        assert_eq!(settings.sidebar_hidden, ["cloud", "internal-volumes", "portable-volumes"]);
+        settings.sidebar_hidden.retain(|section| section != "internal-volumes");
+        settings.migrate();
+        assert_eq!(settings.sidebar_hidden, ["cloud", "portable-volumes"]);
+    }
+
     #[test]
     fn debug_settings_do_not_migrate_release_preferences() {
         let base = std::env::temp_dir().join(format!("rf-debug-settings-{}", std::process::id()));
@@ -1497,8 +1543,8 @@ yeni_alan = 3").unwrap();
         assert_eq!(back.backdrop, BackdropPref::Glass);
         // through the loader the app uses
         assert_eq!(Settings::parse_lenient(&text).unwrap().backdrop, BackdropPref::Glass);
-        // the default stays Mica
-        assert_eq!(Settings::default().backdrop, BackdropPref::Mica);
+        // the macOS default stays Acrylic
+        assert_eq!(Settings::default().backdrop, BackdropPref::Acrylic);
     }
 
     #[test]
@@ -1566,13 +1612,13 @@ hg_tint = 101
     #[test]
     fn unknown_backdrop_value_costs_only_that_field() {
         // what a version without Glass meets after the user picked it and went back: the value
-        // is dropped (Mica), every other setting of the file survives
+        // is dropped (Acrylic), every other setting of the file survives
         use super::BackdropPref;
         let s = Settings::parse_lenient("backdrop = \"cam\"
 show_hidden = true
 theme = \"dark\"
 ").unwrap();
-        assert_eq!(s.backdrop, BackdropPref::Mica);
+        assert_eq!(s.backdrop, BackdropPref::Acrylic);
         assert!(s.show_hidden);
         assert_eq!(s.theme, super::ThemePref::Dark);
     }

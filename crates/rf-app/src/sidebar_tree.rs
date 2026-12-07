@@ -138,6 +138,7 @@ struct Goal {
 }
 
 pub struct SidebarTree {
+    native_glass: bool,
     model: NavTree,
     places: Entity<Places>,
     /// The window's icons: a customised folder's own icon on its row.
@@ -244,7 +245,8 @@ fn root_kind(k: DriveKind) -> RootKind {
 }
 
 impl SidebarTree {
-    fn new(places: Entity<Places>, images: Entity<crate::image_cache::ImageCache>, scroll: ScrollHandle, cx: &mut Context<Self>) -> Self {
+    fn new(native_glass: bool, places: Entity<Places>, images: Entity<crate::image_cache::ImageCache>, scroll: ScrollHandle, cx: &mut Context<Self>) -> Self {
+        cx.observe(&images, |_, _, cx| cx.notify()).detach();
         let (tx, mut rx) = mpsc::unbounded::<Msg>();
         let task = cx.spawn(async move |this, cx| {
             while let Some(msg) = rx.next().await {
@@ -256,6 +258,7 @@ impl SidebarTree {
         // drives come and go: the roots follow the sidebar's own list of places
         let sub = cx.observe(&places, |t, _, cx| t.refresh_roots(cx));
         let mut this = Self {
+            native_glass,
             model: NavTree::new(),
             places,
             images,
@@ -663,7 +666,7 @@ impl SidebarTree {
                 .pr_2()
                 .gap_1()
                 .items_center()
-                .rounded(theme::RADIUS_SM)
+                .rounded(if self.native_glass { crate::native_glass::SIDEBAR_ITEM_RADIUS } else { theme::RADIUS_SM })
                 .text_xs()
                 .text_color(p.text_tertiary)
                 .hover(|s| s.bg(p.hover))
@@ -679,13 +682,17 @@ impl SidebarTree {
         let cursor = info.cursor && focused;
         let (expanded, can_expand, root, hidden, slow) = (info.expanded, info.can_expand, info.root, info.hidden, info.slow);
         // a customised folder (not a root) shows the icon Windows gives it, as the file list does (issue 65)
-        let own_icon = (info.own_icon && root.is_none())
+        let own_icon = if cfg!(target_os = "macos") && root == Some(RootKind::Removable) {
+            self.images.update(cx, |cache, cx| cache.volume_icon(&info.path, cx))
+        } else {
+            (info.own_icon && root.is_none())
             .then(|| {
                 let (dir, name) = (info.path.parent()?.to_path_buf(), info.path.file_name()?.to_string_lossy().into_owned());
                 let e = rf_core::Entry::new(&name, rf_core::EntryKind::Dir, 0, 0, 0, 0x10 | 0x1);
                 self.images.update(cx, |c, cx| c.icon(&dir, &e, cx))
             })
-            .flatten();
+            .flatten()
+        };
         let icon_color = match root {
             Some(RootKind::Profile) => p.accent,
             Some(_) => p.text_secondary,
@@ -720,7 +727,7 @@ impl SidebarTree {
             .pr_2()
             .gap_1()
             .items_center()
-            .rounded(theme::RADIUS_SM)
+            .rounded(if self.native_glass { crate::native_glass::SIDEBAR_ITEM_RADIUS } else { theme::RADIUS_SM })
             .text_sm()
             .relative()
             .when(cut < 0., |d| d.overflow_hidden())
@@ -756,7 +763,7 @@ impl SidebarTree {
             )
             .child(match own_icon {
                 Some(picture) => img(picture).size(px(18.)).flex_shrink_0().into_any_element(),
-                None => Icon::new(Self::row_icon(root, expanded)).size(px(18.)).text_color(icon_color).flex_shrink_0().into_any_element(),
+                None => Icon::new(Self::row_icon(root, expanded)).size(px(18.)).when(matches!(root, Some(RootKind::Removable)), |i| i.rotate(Radians(-std::f32::consts::FRAC_PI_4))).text_color(icon_color).flex_shrink_0().into_any_element(),
             })
             .child(
                 div()
@@ -904,7 +911,7 @@ impl Render for SidebarTree {
 
 impl Workspace {
     /// Makes the tree when the setting is on (and drops it when it goes off). Called once per frame before the sidebar is built.
-    pub(super) fn ensure_side_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ensure_side_tree(&mut self, native_glass: bool, window: &mut Window, cx: &mut Context<Self>) {
         let on = cx.global::<crate::settings::Settings>().sidebar_tree;
         if !on {
             if self.side_tree.view.is_some() {
@@ -913,12 +920,18 @@ impl Workspace {
             }
             return;
         }
-        if self.side_tree.view.is_some() {
+        if let Some(view) = &self.side_tree.view {
+            if view.read(cx).native_glass != native_glass {
+                view.update(cx, |tree, cx| {
+                    tree.native_glass = native_glass;
+                    cx.notify();
+                });
+            }
             return;
         }
         let (places, scroll) = (self.places.clone(), self.side_tree.scroll.clone());
         let images = self.images.clone();
-        let view = cx.new(|cx| SidebarTree::new(places, images, scroll, cx));
+        let view = cx.new(|cx| SidebarTree::new(native_glass, places, images, scroll, cx));
         let sub = cx.subscribe_in(&view, window, |this, _, ev: &TreeEvent, window, cx| this.on_tree_event(ev, window, cx));
         self.side_tree.view = Some(view);
         self.side_tree.sub = Some(sub);
@@ -1107,7 +1120,7 @@ mod tests {
         assert_eq!(got[0].item.as_ref().map(|i| i.name.as_str()), Some("Yeni"), "the name as the disk spells it");
         assert!(got[1].item.is_none() && got[2].item.is_none());
         // a name that can't be a file name can't be told
-        assert!(read_changes(&d, vec!["a*b".into()]).is_err());
+        assert!(read_changes(&d, vec!["a\0b".into()]).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

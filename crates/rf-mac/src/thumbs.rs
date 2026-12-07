@@ -34,6 +34,10 @@ pub struct Bgra {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Icon,
+    /// A shared folder icon. Its bitmap must be independent of the filesystem.
+    FolderIcon,
+    /// A shared file icon. The request path carries only the normalized extension.
+    ExtensionIcon,
     /// Real thumbnail if there is one; otherwise falls back to the icon.
     Thumbnail,
 }
@@ -51,9 +55,9 @@ pub fn has_unique_icon(ext: &str) -> bool {
     matches!(ext, "alias" | "dmg" | "pkg" | "mpkg" | "xip" | "icns")
 }
 
-fn rgba_to_bgra(img: &image::RgbaImage) -> Bgra {
+fn rgba_to_bgra(img: image::RgbaImage) -> Bgra {
     let (w, h) = img.dimensions();
-    let mut data = img.as_raw().clone();
+    let mut data = img.into_raw();
     for px in data.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
@@ -128,6 +132,13 @@ pub(crate) fn is_dataless(path: &Path) -> bool {
 /// [`get_image`] that gives up when `cancel` says the folder changed: a worker stops waiting for
 /// Quick Look instead of holding the queue (and a decode) for a picture nobody will see.
 fn get_image_while(path: &Path, size: u32, kind: Kind, cancel: &dyn Fn() -> bool) -> anyhow::Result<Bgra> {
+    if kind == Kind::FolderIcon {
+        return workspace_icon(None, "public.folder", size);
+    }
+    if kind == Kind::ExtensionIcon {
+        return crate::file_icons::icon_for_extension(path.to_str().unwrap_or_default(), size)
+            .ok_or_else(|| anyhow::anyhow!("failed to render generic file icon"));
+    }
     if crate::shell::is_alias_file(path) {
         if cancel() {
             anyhow::bail!("cancelled");
@@ -147,10 +158,10 @@ fn get_image_while(path: &Path, size: u32, kind: Kind, cancel: &dyn Fn() -> bool
         {
             return Ok(bgra);
         }
-        return icon_for(path, size);
+        return workspace_icon(Some(path), "", size);
     }
     // Regular files use bundled Fluent UI file-type icons instead of NSWorkspace.
-    if kind == Kind::Icon || is_dataless(path) {
+    if kind == Kind::Icon || is_dataless(path) || !path.is_file() {
         if cancel() {
             anyhow::bail!("cancelled");
         }
@@ -168,14 +179,20 @@ fn get_image_while(path: &Path, size: u32, kind: Kind, cancel: &dyn Fn() -> bool
     if cancel() {
         anyhow::bail!("iptal edildi");
     }
-    match image::open(path) {
-        Ok(img) => {
+    // Cap full-image fallback to <= 32 MiB files and <= 40 MP to prevent 200+ MB per-worker spikes.
+    const FALLBACK_MAX_BYTES: u64 = 32 * 1024 * 1024;
+    const FALLBACK_MAX_PIXELS: u64 = 40_000_000;
+    let file_ok = std::fs::metadata(path).is_ok_and(|m| m.len() <= FALLBACK_MAX_BYTES);
+    let dim_ok = file_ok
+        && image::image_dimensions(path)
+            .is_ok_and(|(w, h)| u64::from(w) * u64::from(h) <= FALLBACK_MAX_PIXELS);
+    if dim_ok {
+        if let Ok(img) = image::open(path) {
             let thumb = img.thumbnail(size.max(1), size.max(1)).to_rgba8();
-            Ok(rgba_to_bgra(&thumb))
+            return Ok(rgba_to_bgra(thumb));
         }
-        // Not a picture this crate knows: fall back to the Fluent UI file-type icon.
-        Err(_) => crate::file_icons::icon_for_path(path, size),
     }
+    crate::file_icons::icon_for_path(path, size)
 }
 
 /// The largest size a picture of `iw × ih` takes inside `max_side × max_side` without being
@@ -354,10 +371,16 @@ fn quick_look(path: &Path, size: u32, cancel: &dyn Fn() -> bool) -> anyhow::Resu
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if cancel() {
                     cancelled.store(true, Ordering::Relaxed);
+                    objc2::rc::autoreleasepool(|_| unsafe {
+                        QLThumbnailGenerator::sharedGenerator().cancelRequest(&request);
+                    });
                     anyhow::bail!("iptal edildi")
                 }
                 if Instant::now() >= deadline {
                     cancelled.store(true, Ordering::Relaxed);
+                    objc2::rc::autoreleasepool(|_| unsafe {
+                        QLThumbnailGenerator::sharedGenerator().cancelRequest(&request);
+                    });
                     log::debug!("quicklook: no answer for {} within 15 s", path.display());
                     anyhow::bail!("Quick Look yanıt vermedi")
                 }
@@ -395,7 +418,7 @@ fn clear_outer_border(bgra: &mut Bgra, border: u32) {
 /// The icon the Finder draws for `path`, through `NSWorkspace`. This runs on the calling worker:
 /// `NSWorkspace` is documented as safe from any thread, and the `NSImage` it returns is created
 /// and consumed on this one (no main-queue round trip, no TIFF encoding on the UI thread).
-fn icon_for(path: &Path, size: u32) -> anyhow::Result<Bgra> {
+pub(crate) fn workspace_icon(path: Option<&Path>, content_type: &str, size: u32) -> anyhow::Result<Bgra> {
     use objc2::rc::Retained;
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSString, NSPoint, NSRect, NSSize};
@@ -404,7 +427,12 @@ fn icon_for(path: &Path, size: u32) -> anyhow::Result<Bgra> {
     // (an autorelease pool for this worker thread: the AppKit objects here have no main run loop)
     objc2::rc::autoreleasepool(|_| {
         let ws = NSWorkspace::sharedWorkspace();
-        let img = ws.iconForFile(&NSString::from_str(&path.to_string_lossy()));
+        let img = match path {
+            Some(path) => ws.iconForFile(&NSString::from_str(&path.to_string_lossy())),
+            // Shared icons use a type identifier independent of filesystem paths.
+            #[allow(deprecated)]
+            None => ws.iconForFileType(&NSString::from_str(content_type)),
+        };
         // The Finder hands 32×32; ask for the size the list needs before drawing it.
         let s = size.max(16) as f64;
         img.setSize(NSSize::new(s, s));
@@ -420,7 +448,7 @@ fn icon_for(path: &Path, size: u32) -> anyhow::Result<Bgra> {
         let data = img.TIFFRepresentation().ok_or_else(|| anyhow::anyhow!("ikon alınamadı"))?;
         let img = image::load_from_memory(&data.to_vec())?;
         let thumb = img.thumbnail(size.max(1), size.max(1)).to_rgba8();
-        let mut b = rgba_to_bgra(&thumb);
+        let mut b = rgba_to_bgra(thumb);
         clear_outer_border(&mut b, pad);
         Ok(b)
     })
@@ -502,7 +530,18 @@ pub struct ThumbPool {
 
 impl ThumbPool {
     pub fn new(workers: usize, on_done: impl Fn(Response) + Send + Sync + 'static) -> Self {
+        Self::with_decoder(workers, on_done, |req, cancel| {
+            get_image_while(&req.path, req.size, req.kind, cancel).ok()
+        })
+    }
+
+    fn with_decoder(
+        workers: usize,
+        on_done: impl Fn(Response) + Send + Sync + 'static,
+        decode: impl Fn(&Request, &dyn Fn() -> bool) -> Option<Bgra> + Send + Sync + 'static,
+    ) -> Self {
         keep_gdiplus_alive();
+        let decode = Arc::new(decode);
         let (urgent_tx, urgent_rx) = crossbeam_channel::unbounded();
         let (normal_tx, normal_rx) = crossbeam_channel::unbounded();
         let on_done: Arc<dyn Fn(Response) + Send + Sync> = Arc::new(on_done);
@@ -517,8 +556,9 @@ impl ThumbPool {
             let pending = pending.clone();
             let generation = generation.clone();
             let inflight = inflight.clone();
+            let decode = decode.clone();
             let _ = std::thread::Builder::new().name("rf-thumb".into()).spawn(move || {
-                worker(urgent, normal, on_done, pending, generation, inflight)
+                worker(urgent, normal, on_done, pending, generation, inflight, &*decode)
             });
         }
         Self {
@@ -637,6 +677,7 @@ fn worker(
     pending: Arc<AtomicUsize>,
     generation: Arc<AtomicU64>,
     inflight: Arc<Mutex<InFlight>>,
+    decode: &impl Fn(&Request, &dyn Fn() -> bool) -> Option<Bgra>,
 ) {
     while let Some(req) = next_request(&urgent, &normal) {
         let started = Instant::now();
@@ -650,7 +691,7 @@ fn worker(
         let image = if cancelled() {
             None
         } else {
-            get_image_while(&req.path, req.size, req.kind, &cancelled).ok().map(Arc::new)
+            decode(&req, &cancelled).map(Arc::new)
         };
         let dropped = cancelled();
         finish(&inflight, &pending, &*on_done, &req, if dropped { None } else { image }, dropped, started - req.queued, started.elapsed());
@@ -729,8 +770,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    /// A FIFO whose read side blocks the worker in `image::open` until the test writes to it: a
-    /// deterministic "a picture is being made" state without depending on how fast a decode is.
+    /// A special file that must never be sent through the picture decoder.
     fn blocked_picture(name: &str) -> PathBuf {
         use std::os::unix::ffi::OsStrExt;
         let p = std::env::temp_dir().join(format!("rf-thumb-test-{}-{name}", std::process::id()));
@@ -740,11 +780,25 @@ mod tests {
         p
     }
 
-    fn release(p: &std::path::Path) {
-        // (the worker already has the read side open and is waiting for a writer)
-        let mut w = std::fs::OpenOptions::new().write(true).open(p).expect("open the writer side");
-        use std::io::Write;
-        let _ = w.write_all(&[]);
+    fn pool_with_blocked_request(key: u64) -> (
+        ThumbPool,
+        std::sync::mpsc::Receiver<super::Response>,
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+    ) {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let pool = ThumbPool::with_decoder(1, move |response| {
+            let _ = done_tx.send(response);
+        }, move |req, _| {
+            if req.key == key {
+                started_tx.send(()).expect("test is waiting for the decoder");
+                release_rx.recv_timeout(Duration::from_secs(5)).expect("test releases the decoder");
+            }
+            None
+        });
+        (pool, done_rx, started_rx, release_tx)
     }
 
     fn missing(name: &str) -> PathBuf {
@@ -755,21 +809,17 @@ mod tests {
     /// keeps one job per (key, generation) and counts its waiters.
     #[test]
     fn a_duplicate_request_is_made_once_and_each_caller_is_answered() {
-        let path = blocked_picture("dedupe");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let pool = ThumbPool::new(1, move |r| {
-            let _ = tx.send(r);
-        });
+        let path = missing("dedupe");
+        let (pool, rx, started, release) = pool_with_blocked_request(7);
         let t1 = pool.request(Request::new(7, path.clone(), 64, Kind::Thumbnail));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
         let t2 = pool.request(Request::new(7, path.clone(), 64, Kind::Icon));
         assert_eq!(t1, t2, "both asks belong to the same generation");
-        std::thread::sleep(Duration::from_millis(50));
-        release(&path);
+        release.send(()).unwrap();
         let r1 = rx.recv_timeout(Duration::from_secs(5)).expect("the first caller's answer");
         let r2 = rx.recv_timeout(Duration::from_secs(5)).expect("the duplicate caller's answer");
         assert_eq!((r1.key, r2.key, r1.token, r2.token), (7, 7, t1, t2));
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "one job answers twice, not three times");
-        let _ = std::fs::remove_file(&path);
     }
 
     /// A navigation bumps the generation and answers everything that was queued right away (the
@@ -799,50 +849,41 @@ mod tests {
     /// taken first when it comes free.
     #[test]
     fn the_urgent_ask_is_taken_before_the_queued_tiles() {
-        let blocker = blocked_picture("urgent");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let pool = ThumbPool::new(1, move |r| {
-            let _ = tx.send(r);
-        });
+        let blocker = missing("urgent");
+        let (pool, rx, started, release) = pool_with_blocked_request(1);
         pool.request(Request::new(1, blocker.clone(), 32, Kind::Icon));
-        std::thread::sleep(Duration::from_millis(50));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
         pool.request(Request::new(2, missing("normal-1"), 32, Kind::Icon));
         pool.request(Request::new(3, missing("normal-2"), 32, Kind::Icon));
         let mut urgent = Request::new(99, missing("urgent"), 384, Kind::Icon);
         urgent.urgent = true;
         pool.request(urgent);
-        release(&blocker);
+        release.send(()).unwrap();
         let first = rx.recv_timeout(Duration::from_secs(5)).expect("the blocker's answer");
         assert_eq!(first.key, 1);
         let next = rx.recv_timeout(Duration::from_secs(5)).expect("the urgent answer");
         assert_eq!((next.key, next.urgent), (99, true), "the pane's picture is not queued behind the list");
-        let _ = std::fs::remove_file(&blocker);
     }
 
     /// A picture whose cache slot was evicted is answered as dropped, so the slot that comes back
     /// asks again instead of showing a stale failure.
     #[test]
     fn an_evicted_request_is_answered_as_dropped() {
-        let path = blocked_picture("evict");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let pool = ThumbPool::new(1, move |r| {
-            let _ = tx.send(r);
-        });
+        let path = missing("evict");
+        let (pool, rx, started, release) = pool_with_blocked_request(5);
         let token = pool.request(Request::new(5, path.clone(), 64, Kind::Icon));
-        std::thread::sleep(Duration::from_millis(50));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
         pool.cancel(5, token);
-        release(&path);
+        release.send(()).unwrap();
         let r = rx.recv_timeout(Duration::from_secs(5)).expect("an answer");
         assert_eq!(r.key, 5);
         assert!(r.dropped, "the cache was told this ask no longer matters");
-        let _ = std::fs::remove_file(&path);
     }
 
     /// A stale ask stops before the expensive fallback decode: the worker is free for the folder
     /// the user is in now (the picture would be thrown away anyway).
     #[test]
     fn a_cancelled_picture_is_not_decoded() {
-        // (the FIFO would block forever in `image::open` if the cancel check did not stop first)
         let path = blocked_picture("cancel");
         let started = std::time::Instant::now();
         assert!(get_image_while(&path, 32, Kind::Icon, &|| true).is_err());

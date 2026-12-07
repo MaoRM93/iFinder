@@ -413,15 +413,30 @@ pub(crate) fn extract_archive(
                     continue;
                 }
                 let size = unsafe { archive_entry_size(entry).max(0) as u64 };
-                if size <= parwrite::SMALL {
+                // Only use the in-memory small-file fast path when the header declares a positive
+                // size within `parwrite::SMALL`, and cap reading so lying/streaming headers cannot OOM
+                // or bypass `MAX_EXTRACT_BYTES`.
+                if size > 0 && size <= parwrite::SMALL {
                     let mut r = ArchiveEntryReader(guard.0);
-                    let mut data = Vec::with_capacity((size as usize).min(4 << 20));
-                    if let Err(err) = r.read_to_end(&mut data) {
+                    let mut data = Vec::with_capacity((size as usize).min(parwrite::SMALL as usize));
+                    let mut limited = (&mut r).take(parwrite::SMALL + 1);
+                    if let Err(err) = limited.read_to_end(&mut data) {
                         ex.read_failed = true;
                         return Err(anyhow::Error::new(err).context(format!("Arşiv girdisi okunamadı: {name}")));
                     }
-                    ex.emit(&name, false);
-                    pw.submit_mode(safe_destination(dest, &rel)?, data, mt, Some(mode))?;
+                    if data.len() as u64 <= parwrite::SMALL {
+                        let next_done = ex.done.checked_add(data.len() as u64);
+                        if next_done.is_none_or(|d| d > crate::MAX_EXTRACT_BYTES) {
+                            anyhow::bail!("Arşiv çıkarılan boyut sınırını aştı");
+                        }
+                        ex.done = next_done.unwrap();
+                        ex.emit(&name, false);
+                        pw.submit_mode(safe_destination(dest, &rel)?, data, mt, Some(mode))?;
+                    } else {
+                        // Entry exceeded its declared small size: stream already-read prefix + rest.
+                        let mut chained = std::io::Cursor::new(data).chain(r);
+                        ex.file_mode(&rel, &name, &mut chained, mt, Some(mode))?;
+                    }
                 } else {
                     let mut r = ArchiveEntryReader(guard.0);
                     ex.file_mode(&rel, &name, &mut r, mt, Some(mode))?;

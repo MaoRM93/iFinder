@@ -45,15 +45,17 @@ impl std::error::Error for PdfError {}
 
 impl Pdf {
     pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
-        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-        let doc = unsafe { PDFDocument::initWithURL(PDFDocument::alloc(), &url) }.ok_or_else(|| anyhow!(PdfError::Unreadable))?;
-        if unsafe { doc.isLocked() } {
-            let ok = password.is_some_and(|p| unsafe { doc.unlockWithPassword(&NSString::from_str(p)) });
-            if !ok {
-                return Err(anyhow!(PdfError::Password));
+        objc2::rc::autoreleasepool(|_| {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            let doc = unsafe { PDFDocument::initWithURL(PDFDocument::alloc(), &url) }.ok_or_else(|| anyhow!(PdfError::Unreadable))?;
+            if unsafe { doc.isLocked() } {
+                let ok = password.is_some_and(|p| unsafe { doc.unlockWithPassword(&NSString::from_str(p)) });
+                if !ok {
+                    return Err(anyhow!(PdfError::Password));
+                }
             }
-        }
-        Ok(Pdf { doc })
+            Ok(Pdf { doc })
+        })
     }
 
     pub fn page_count(&self) -> u32 {
@@ -61,36 +63,42 @@ impl Pdf {
     }
 
     pub fn page_size(&self, index: u32) -> anyhow::Result<(f32, f32)> {
-        let page = unsafe { self.doc.pageAtIndex(index as usize) }.ok_or_else(|| anyhow!(PdfError::Unreadable))?;
-        let r = unsafe { page.boundsForBox(PDFDisplayBox::MediaBox) };
-        Ok((r.size.width as f32, r.size.height as f32))
+        objc2::rc::autoreleasepool(|_| {
+            let page = unsafe { self.doc.pageAtIndex(index as usize) }.ok_or_else(|| anyhow!(PdfError::Unreadable))?;
+            let r = unsafe { page.boundsForBox(PDFDisplayBox::MediaBox) };
+            Ok((r.size.width as f32, r.size.height as f32))
+        })
     }
 
     pub fn render(&self, index: u32, width: u32) -> anyhow::Result<Bgra> {
         let (w, h) = self.page_size(index)?;
-        let width = width.clamp(32, MAX_WIDTH);
-        let height = ((width as f32) * (h / w.max(1.0))).round().max(1.0) as u32;
-        let page = unsafe { self.doc.pageAtIndex(index as usize) }.ok_or_else(|| anyhow!(PdfError::Unreadable))?;
+        let mut width = width.clamp(32, MAX_WIDTH);
+        let mut height = ((width as f32) * (h / w.max(1.0))).round().max(1.0) as u32;
+        // Cap height too so tall/narrow pages cannot allocate 500+ MB bitmaps.
+        if height > MAX_WIDTH {
+            width = ((MAX_WIDTH as f32) * (w / h.max(1.0))).round().max(1.0) as u32;
+            height = MAX_WIDTH;
+        }
 
-        // (PDFKit's thumbnail is made here, on the caller's worker: PDFKit reads can run off the
-        // main thread. The pixels are taken from the image's CGImage in a bitmap context, also
-        // here — the old main-queue TIFF encode could hold the UI for seconds on a big page.)
-        let img = objc2::rc::autoreleasepool(|_| unsafe {
-            page.thumbnailOfSize_forBox(
+        // Keep ALL PDFKit/AppKit/CGImage calls inside one autoreleasepool so worker threads
+        // never leak autoreleased NSImageReps/CGImages via objc_autoreleaseNoPool.
+        objc2::rc::autoreleasepool(|_| {
+            let page = unsafe { self.doc.pageAtIndex(index as usize) }.ok_or_else(|| anyhow!(PdfError::Unreadable))?;
+            let img = unsafe {
+                page.thumbnailOfSize_forBox(
+                    objc2_foundation::NSSize::new(f64::from(width), f64::from(height)),
+                    PDFDisplayBox::MediaBox,
+                )
+            };
+            let mut rect = objc2_foundation::NSRect::new(
+                objc2_foundation::NSPoint::new(0., 0.),
                 objc2_foundation::NSSize::new(f64::from(width), f64::from(height)),
-                PDFDisplayBox::MediaBox,
-            )
-        });
-        let mut rect = objc2_foundation::NSRect::new(
-            objc2_foundation::NSPoint::new(0., 0.),
-            objc2_foundation::NSSize::new(f64::from(width), f64::from(height)),
-        );
-        let cg = unsafe { img.CGImageForProposedRect_context_hints(&mut rect, None, None) }
-            .ok_or_else(|| anyhow!(PdfError::Unreadable))?;
-        // (the page's picture is exactly the box the layout reserved: draw into that size, as the
-        // old `resize_exact` did)
-        crate::thumbs::cg_image_to_bgra_exact(Retained::as_ptr(&cg) as *mut std::ffi::c_void, width, height)
-            .ok_or_else(|| anyhow!(PdfError::Unreadable))
+            );
+            let cg = unsafe { img.CGImageForProposedRect_context_hints(&mut rect, None, None) }
+                .ok_or_else(|| anyhow!(PdfError::Unreadable))?;
+            crate::thumbs::cg_image_to_bgra_exact(Retained::as_ptr(&cg) as *mut std::ffi::c_void, width, height)
+                .ok_or_else(|| anyhow!(PdfError::Unreadable))
+        })
     }
 }
 

@@ -12,7 +12,10 @@ use parking_lot::{Mutex, RwLock};
 /// Tanıma için okunan bayt sayısı.
 const SNIFF: usize = 64 * 1024;
 /// Dizinleme parçası.
-const CHUNK: usize = 4 << 20;
+const CHUNK: usize = 512 << 10;
+/// Maximum bytes held in the per-file decoded line cache (prevents minified/long-line files from caching hundreds of MB).
+const MAX_CACHE_BYTES: usize = 4 << 20;
+const MAX_CACHE_LINES: usize = 512;
 
 /// Eski kod sayfası tahmininde kullanılan ülke ipucu (ör. "tr"); uygulama açılışta ayarlar.
 static LOCALE_TLD: RwLock<Option<&'static [u8]>> = RwLock::new(Some(b"tr"));
@@ -68,7 +71,8 @@ pub struct TextFile {
     /// Read at positions (no shared cursor): the indexer's big reads never hold up a line.
     file: File,
     /// Lines read lately (a list asks for the same rows every frame while it scrolls).
-    cache: Mutex<std::collections::HashMap<usize, String>>,
+    /// Stores `(map, total_bytes)` capped at `MAX_CACHE_BYTES`.
+    cache: Mutex<(std::collections::HashMap<usize, String>, usize)>,
     enc: &'static Encoding,
     start: u64,
     len: u64,
@@ -88,7 +92,7 @@ impl TextFile {
         Ok(TextFile {
             path: path.to_path_buf(),
             file,
-            cache: Mutex::new(std::collections::HashMap::new()),
+            cache: Mutex::new((std::collections::HashMap::new(), 0)),
             enc,
             start: bom as u64,
             len,
@@ -176,7 +180,7 @@ impl TextFile {
 
     /// `i`. satır (satır sonu olmadan); dizinlenmemişse None.
     pub fn line(&self, i: usize) -> Option<String> {
-        if let Some(s) = self.cache.lock().get(&i) {
+        if let Some(s) = self.cache.lock().0.get(&i) {
             return Some(s.clone());
         }
         let (a, b) = {
@@ -193,11 +197,15 @@ impl TextFile {
         read_at(&self.file, &mut buf, a).ok()?;
         let (s, _) = self.enc.decode_without_bom_handling(&buf);
         let line = s.trim_end_matches(['\n', '\r']).to_string();
-        let mut c = self.cache.lock();
-        if c.len() >= 1024 {
-            c.clear();
+        if line.len() <= MAX_CACHE_BYTES / 2 {
+            let mut c = self.cache.lock();
+            if c.0.len() >= MAX_CACHE_LINES || c.1 + line.len() > MAX_CACHE_BYTES {
+                c.0.clear();
+                c.1 = 0;
+            }
+            c.1 += line.len();
+            c.0.insert(i, line.clone());
         }
-        c.insert(i, line.clone());
         Some(line)
     }
 }

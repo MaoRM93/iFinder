@@ -543,6 +543,15 @@ pub struct FolderView {
     _rename_sub: Option<Subscription>,
 }
 
+impl Drop for FolderView {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        for (b, _) in &self.size_batches {
+            b.cancel();
+        }
+    }
+}
+
 impl EventEmitter<FolderEvent> for FolderView {}
 
 impl Focusable for FolderView {
@@ -745,7 +754,7 @@ impl FolderView {
 
     pub fn tab_icon(&self) -> L {
         match self.location() {
-            Location::Home => L::LayoutDashboard,
+            Location::Home => L::House,
             Location::Settings => L::Settings,
             Location::RecycleBin => L::Trash,
             Location::Search { .. } => L::Search,
@@ -830,7 +839,7 @@ impl FolderView {
         if self.column_cache.contains_key(&dir) || !self.column_pending.insert(dir.clone()) {
             return;
         }
-        if self.column_cache.len() > 48 {
+        if self.column_cache.len() > 16 {
             self.column_cache.clear();
         }
         // the list's own visibility rules: hidden, system and dot files (issue 51: "Hidden files and dotfiles can't be hidden as
@@ -1145,6 +1154,20 @@ impl FolderView {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         self.initial_load_pending = false;
+        // Release heavy location-specific subviews when navigating away so DiskTree/RecycleView
+        // do not stay pinned in RAM for the rest of the tab's lifetime.
+        if !matches!(self.location(), Location::DiskUsage(_)) {
+            self.disk_usage = None;
+        }
+        if !matches!(self.location(), Location::RecycleBin) {
+            self.recycle = None;
+        }
+        if self.col_scrolls.len() > 64 {
+            self.col_scrolls.clear();
+        }
+        if self.col_scrolled.len() > 128 {
+            self.col_scrolled.clear();
+        }
         // (another listing: a click made before it is not the first click of a double click in it)
         self.load_serial += 1;
         self.title_cache = None;
@@ -3084,7 +3107,10 @@ impl FolderView {
             .collect()
     }
 
-    pub fn item_count(&self) -> usize {
+    pub fn item_count(&self, cx: &App) -> usize {
+        if self.location() == &Location::RecycleBin && let Some(view) = &self.recycle {
+            return view.read(cx).visible_count();
+        }
         self.visible.len()
     }
 
@@ -3849,9 +3875,16 @@ impl FolderView {
             let cat = icons::category(e);
             let dim = e.is_hidden() || e.is_cloud_placeholder();
             let name: SharedString = crate::rtl::display_text(&row_name(e, show_ext, renamed.as_ref())).into();
-            let shell_icon = self
-                .parent_of(ei)
-                .and_then(|dir| self.images.update(cx, |c, cx| c.icon(dir, e, cx)));
+            let shell_icon = self.parent_of(ei).and_then(|dir| {
+                // The macOS Music directory uses the same stable asset as the sidebar.
+                if e.is_dir() && !e.link && e.name.as_ref() == "Music"
+                    && win11_kind_for_path(&dir.join(e.name.as_ref())) == "music"
+                    && let Some(icon) = win11_icon("music")
+                {
+                    return Some(icon);
+                }
+                self.images.update(cx, |c, cx| c.icon(dir, e, cx))
+            });
             let git_state = self.git.as_ref().and_then(|g| rf_mac::git::state_for_child(g, self.parent_of(ei)?, &e.name));
             let git_cell = col_git.then(|| {
                 let (label, color) = match git_state {
@@ -4408,7 +4441,17 @@ impl FolderView {
             .into_any_element()
     }
 
-    fn render_home(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_home(&mut self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let native = crate::native_glass::attached(window);
+        let (reduce_transparency, increase_contrast) = if native {
+            crate::native_glass::accessibility()
+        } else {
+            (false, false)
+        };
+        let glass_tiles = native && crate::native_glass::active_appearance(window)
+            && !reduce_transparency && !increase_contrast
+            && cx.global::<crate::settings::Settings>().glass_workspace_appearance
+                == crate::settings::GlassWorkspaceAppearance::Clear;
         let places = self.places.read(cx);
         let prefs = cx.global::<crate::settings::Settings>();
         let known = rf_mac::known_folders();
@@ -4509,6 +4552,20 @@ impl FolderView {
             };
             pinned_grid = pinned_grid.child(
                 tile(("pin", i).into())
+                    .when(native, |d| {
+                        d.rounded(crate::native_glass::SIDEBAR_ITEM_RADIUS).text_color(p.text)
+                    })
+                    .when(native && !glass_tiles, |d| {
+                        let fill = Hsla { a: 1., ..p.card_bg };
+                        d.bg(fill).hover(|s| s.bg(fill))
+                    })
+                    .when(glass_tiles, |d| {
+                        let id = 0x8000_0000 | (crate::glass::key_of(&(cx.entity().entity_id().as_u64(), i)) as u32 & 0x7fff_ffff);
+                        d.relative()
+                            .bg(gpui_kit::transparent_black())
+                            .hover(|s| s.bg(p.hover))
+                            .child(crate::native_glass::surface(id, 12.))
+                    })
                     .group("pin-card")
                     .child(
                         h_flex()
@@ -5312,12 +5369,15 @@ impl Render for FolderView {
                 }
             });
         }
-        let p = Palette::for_window(window);
+        let mut p = Palette::for_window(window);
+        if crate::native_glass::attached(window) {
+            crate::native_glass::adjust_workspace_palette(&mut p, crate::native_glass::accessibility().1);
+        }
         if self.view_mode == ViewMode::Details {
             self.refresh_auto_cols(window, cx);
         }
         let content = match self.location() {
-            Location::Home => self.render_home(&p, cx),
+            Location::Home => self.render_home(&p, window, cx),
             Location::Settings => crate::settings_view::render(&p, window, cx, self.lens_owner),
             Location::DiskUsage(root) => {
                 let root = root.clone();
@@ -5348,6 +5408,7 @@ impl Render for FolderView {
                     None => {
                         let images = self.images.clone();
                         let rv = cx.new(|cx| crate::recycle_view::RecycleView::new(images, cx));
+                        cx.observe(&rv, |_, _, cx| cx.notify()).detach();
                         self.recycle = Some(rv.clone());
                         rv
                     }
@@ -5445,7 +5506,14 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &MoveHere, _, cx| this.move_here(cx)))
             .on_action(cx.listener(|this, _: &DuplicateItems, _, cx| this.duplicate_items(cx)))
             .on_action(cx.listener(|this, _: &RevealInFinder, _, _| {
-                for path in this.selection_paths() { std::thread::spawn(move || { let _ = rf_mac::shell::reveal(&path); }); }
+                let paths = this.selection_paths();
+                if !paths.is_empty() {
+                    std::thread::spawn(move || {
+                        for path in paths {
+                            let _ = rf_mac::shell::reveal(&path);
+                        }
+                    });
+                }
             }))
             .on_action(cx.listener(|this, _: &PasteShortcut, window, cx| this.paste_shortcuts(window, cx)))
             .on_action(cx.listener(|this, _: &DeleteItems, w, cx| {

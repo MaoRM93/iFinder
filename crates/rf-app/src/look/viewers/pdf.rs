@@ -18,8 +18,8 @@ use rf_mac::thumbs::Bgra;
 use crate::look::viewer::{Prepared, Probe, ThemeChoice, Viewer};
 use crate::t;
 
-/// Pages kept rendered around the one in view.
-const KEEP: usize = 6;
+/// Pages kept rendered around the one in view (2 on each side = 5 pages max).
+const KEEP: usize = 2;
 /// Page widths are rendered in steps of this many pixels (no re-render on every resize pixel).
 const WIDTH_STEP: f32 = 128.0;
 const GAP: f32 = 12.0;
@@ -27,6 +27,7 @@ const PAD: f32 = 16.0;
 
 enum Out {
     Page { page: u32, width: u32, img: Bgra },
+    Failed { page: u32, width: u32 },
     /// The real sizes of pages `from..` (until then they are assumed to be the first page's).
     Sizes { from: usize, sizes: Vec<(f32, f32)> },
 }
@@ -168,7 +169,10 @@ fn worker(path: PathBuf, opened: mpsc::Sender<Result<Vec<(f32, f32)>, String>>, 
                         return;
                     }
                 }
-                Err(e) => log::warn!("pdf page {page}: {e:#}"),
+                Err(e) => {
+                    log::warn!("pdf page {page}: {e:#}");
+                    let _ = out.unbounded_send(Out::Failed { page, width });
+                }
             }
         }
     }
@@ -194,11 +198,24 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) -> Self {
         let list = ListState::new(sizes.len(), ListAlignment::Top, px(800.));
+        // Release all rendered PDF page textures from GPUI's window sprite atlas on close/switch.
+        cx.on_release(|v: &mut Self, cx| {
+            for (_, (_, img)) in v.images.drain() {
+                cx.drop_image(img, None);
+            }
+        })
+        .detach();
         let task = cx.spawn(async move |this, cx| {
             use futures::StreamExt;
             while let Some(o) = out.next().await {
                 let (page, width, img) = match o {
                     Out::Page { page, width, img } => (page, width, img),
+                    Out::Failed { page, width } => {
+                        let _ = this.update(cx, |v, _| {
+                            v.pending.remove(&(page, width));
+                        });
+                        continue;
+                    }
                     Out::Sizes { from, sizes } => {
                         if this.update(cx, |v, cx| v.set_sizes(from, sizes, cx)).is_err() {
                             break;

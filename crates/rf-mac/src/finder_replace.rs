@@ -364,63 +364,65 @@ pub fn start(changed: impl Fn() + Send + 'static) {
                 let mut permission = false;
                 let mut registered_here = false;
                 while let Ok(command) = rx.recv() {
-                    if let Command::Suspend(done) = command {
-                        SUSPENDED.store(true, Ordering::Relaxed);
-                        if let Err(e) = unregister(&service) {
-                            log::warn!("Finder helper shutdown: {e:#}");
+                    objc2::rc::autoreleasepool(|_| {
+                        if let Command::Suspend(done) = command {
+                            SUSPENDED.store(true, Ordering::Relaxed);
+                            if let Err(e) = unregister(&service) {
+                                log::warn!("Finder helper shutdown: {e:#}");
+                            }
+                            let _ = done.send(());
+                            return;
                         }
-                        let _ = done.send(());
-                        continue;
-                    }
-                    if matches!(command, Command::Permission) {
-                        permission = true;
-                    }
-                    if SUSPENDED.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let state = (|| -> anyhow::Result<Status> {
-                        write_enabled(&paths.marker)?;
-                        if !ENABLED.load(Ordering::Relaxed) {
-                            permission = false;
-                            unregister(&service)?;
-                            return Ok(Status::Off);
+                        if matches!(command, Command::Permission) {
+                            permission = true;
                         }
-                        anyhow::ensure!(
-                            paths.helper.is_file(),
-                            "The Finder helper is missing from this app bundle"
-                        );
-                        let snapshot = paths.snapshot();
-                        if snapshot.is_some() {
-                            registered_here = false;
+                        if SUSPENDED.load(Ordering::Relaxed) {
+                            return;
                         }
-                        if service_status(&service) == 1 && snapshot.is_none() && !registered_here {
-                            unregister(&service)?;
+                        let state = (|| -> anyhow::Result<Status> {
+                            write_enabled(&paths.marker)?;
+                            if !ENABLED.load(Ordering::Relaxed) {
+                                permission = false;
+                                unregister(&service)?;
+                                return Ok(Status::Off);
+                            }
+                            anyhow::ensure!(
+                                paths.helper.is_file(),
+                                "The Finder helper is missing from this app bundle"
+                            );
+                            let snapshot = paths.snapshot();
+                            if snapshot.is_some() {
+                                registered_here = false;
+                            }
+                            if service_status(&service) == 1 && snapshot.is_none() && !registered_here {
+                                unregister(&service)?;
+                            }
+                            if service_status(&service) != 1 {
+                                registered_here = true;
+                                register(&service)?;
+                            }
+                            if service_status(&service) == 2 {
+                                return Ok(Status::NeedsBackgroundApproval);
+                            }
+                            if permission && snapshot.is_some() && paths.send(b'p') {
+                                permission = false;
+                            } else if snapshot.is_some() {
+                                paths.send(b'r');
+                            }
+                            Ok(paths.snapshot().map_or(Status::Starting, |s| s.status))
+                        })();
+                        match state {
+                            Ok(state) => publish(state),
+                            Err(e) => {
+                                log::warn!("Finder service: {e:#}");
+                                publish(if service_status(&service) == 2 {
+                                    Status::NeedsBackgroundApproval
+                                } else {
+                                    Status::TapUnavailable
+                                });
+                            }
                         }
-                        if service_status(&service) != 1 {
-                            registered_here = true;
-                            register(&service)?;
-                        }
-                        if service_status(&service) == 2 {
-                            return Ok(Status::NeedsBackgroundApproval);
-                        }
-                        if permission && snapshot.is_some() && paths.send(b'p') {
-                            permission = false;
-                        } else if snapshot.is_some() {
-                            paths.send(b'r');
-                        }
-                        Ok(paths.snapshot().map_or(Status::Starting, |s| s.status))
-                    })();
-                    match state {
-                        Ok(state) => publish(state),
-                        Err(e) => {
-                            log::warn!("Finder service: {e:#}");
-                            publish(if service_status(&service) == 2 {
-                                Status::NeedsBackgroundApproval
-                            } else {
-                                Status::TapUnavailable
-                            });
-                        }
-                    }
+                    });
                 }
             })
             .expect("Finder service worker");
@@ -584,7 +586,10 @@ fn open_ifinder(bundle: &Path, pending: std::sync::Arc<AtomicU64>, generation: u
             {
                 Ok(mut child) => {
                     std::thread::spawn(move || {
-                        let _ = child.wait();
+                        if !child.wait().is_ok_and(|s| s.success()) {
+                            let _ = std::process::Command::new("/usr/bin/open")
+                                .arg("/System/Library/CoreServices/Finder.app").status();
+                        }
                     });
                 }
                 Err(_) => {
@@ -602,7 +607,11 @@ fn open_ifinder(bundle: &Path, pending: std::sync::Arc<AtomicU64>, generation: u
     // Guard against NSWorkspace never invoking completionHandler in a headless agent.
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(2));
-        let _ = pending.compare_exchange(generation, 0, Ordering::Release, Ordering::Relaxed);
+        if pending.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            log::warn!("Finder redirect launch timed out; restoring Finder");
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg("/System/Library/CoreServices/Finder.app").status();
+        }
     });
 }
 

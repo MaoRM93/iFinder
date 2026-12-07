@@ -1,6 +1,7 @@
 #include "rf_everything_ffi.h"
 
 #include "ContentIndex.h"
+#include "HeapArena.h"
 #include "Logger.h"
 #include "PathUtils.h"
 #include "SearchEngine.h"
@@ -12,6 +13,16 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+// No-op HeapArena stubs: embedded iFinder deliberately does not link HeapArena.cpp
+// so it never hijacks global ::operator new / ::operator delete from Apple frameworks.
+namespace me {
+bool installHeapArena(size_t) { return false; }
+bool installHeapArenaIn(const std::string&, size_t) { return false; }
+void uninstallHeapArena() {}
+bool heapArenaActive() { return false; }
+HeapArenaStats heapArenaStats() { return {}; }
+}  // namespace me
 
 struct RfEverythingEngine {
     std::unique_ptr<ServiceEngine> service;
@@ -35,7 +46,9 @@ extern "C" {
 RfEverythingEngine* rf_me_create(
     const char* scan_root,
     const char* cache_dir,
-    const char* log_dir
+    const char* log_dir,
+    const char* const* excluded_paths,
+    size_t excluded_count
 ) {
     if (!cache_dir || !log_dir) {
         return nullptr;
@@ -54,10 +67,25 @@ RfEverythingEngine* rf_me_create(
     cfg.cachePath = cache;
     cfg.logPath = logs;
     cfg.httpPort = 0;  // Embedded mode: never bind HTTP port 19860
+    cfg.lowMemoryMode = true;
 
     auto wrapper = std::make_unique<RfEverythingEngine>();
     wrapper->scanRoot = root;
     wrapper->service = std::make_unique<ServiceEngine>(cfg);
+
+    // Apply excluded paths BEFORE starting incremental load / full scan
+    // so the initial scan never races with an empty exclusion list.
+    if (excluded_paths && excluded_count > 0) {
+        std::vector<std::string> vec;
+        vec.reserve(excluded_count);
+        for (size_t i = 0; i < excluded_count; ++i) {
+            if (excluded_paths[i] && excluded_paths[i][0]) {
+                vec.emplace_back(excluded_paths[i]);
+            }
+        }
+        wrapper->service->setExcludedPaths(vec);
+    }
+
     wrapper->service->startIncremental([](uint32_t, bool) {});
     return wrapper.release();
 }
@@ -139,7 +167,9 @@ int32_t rf_me_search(
     uint32_t clamped = std::clamp<uint32_t>(limit, 1, 10000);
     bool hasExcl = handle->service->hasExcludedPaths();
     QueryTimingInfo timing;
-    auto indices = engine->query(q, hasExcl ? 0 : clamped, use_trigram, timing);
+    // In low-memory mode trigram indices are omitted; NEON SIMD linear scan runs in <5ms.
+    bool trigram = use_trigram && !engine->isLowMemoryMode();
+    auto indices = engine->query(q, hasExcl ? 0 : clamped, trigram, timing);
 
     int32_t emitted = 0;
     engine->forEachRecordWithPath(

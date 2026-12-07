@@ -1,8 +1,9 @@
-//! Oynatıcı: saat iş parçacığı (ses besleme + konum) ve çözme iş parçacığı (önde 8 karelik kuyruk).
+//! Oynatıcı: saat iş parçacığı (ses besleme + konum) ve çözme iş parçacığı (önde 3 karelik kuyruk).
+//! Duraklatılmış veya bitmiş oynatıcıda Condvar üzerinde uyur (0% boşta CPU).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -10,8 +11,8 @@ use crate::audio_out::AudioSink;
 use crate::clock::Clock;
 use crate::source::{Frame, Media};
 
-/// Çözücünün önde tuttuğu kare sayısı.
-const AHEAD: usize = 8;
+/// Çözücünün önde tuttuğu kare sayısı (3 kare ≈ 4K'da ~37 MB yerine 8 karedeki ~112+ MB).
+const AHEAD: usize = 3;
 /// Bir seferde çözülen ses karesi.
 const AUDIO_CHUNK: usize = 1024;
 
@@ -40,6 +41,7 @@ struct Ctl {
 
 struct Shared {
     ctl: Mutex<Ctl>,
+    wake: Condvar,
     queue: Mutex<VecDeque<Arc<Frame>>>,
     current: Mutex<Option<Arc<Frame>>>,
     stop: AtomicBool,
@@ -62,6 +64,7 @@ impl Player {
         let fps = info.video.as_ref().map(|v| v.frame_rate.as_f64()).filter(|f| *f > 0.0).unwrap_or(25.0);
         let shared = Arc::new(Shared {
             ctl: Mutex::new(Ctl { volume: 1.0, ..Default::default() }),
+            wake: Condvar::new(),
             queue: Mutex::new(VecDeque::new()),
             current: Mutex::new(None),
             stop: AtomicBool::new(false),
@@ -87,10 +90,13 @@ impl Player {
             c.ended = false;
         }
         c.playing = true;
+        drop(c);
+        self.shared.wake.notify_all();
     }
 
     pub fn pause(&mut self) {
         lock(&self.shared.ctl).playing = false;
+        self.shared.wake.notify_all();
     }
 
     pub fn seek(&mut self, t: f64) {
@@ -100,18 +106,23 @@ impl Player {
         c.position = t;
         c.generation += 1;
         c.ended = false;
+        drop(c);
+        self.shared.wake.notify_all();
     }
 
     pub fn set_loop(&mut self, on: bool) {
         lock(&self.shared.ctl).looping = on;
+        self.shared.wake.notify_all();
     }
 
     pub fn set_volume(&mut self, v: f32) {
         lock(&self.shared.ctl).volume = v.clamp(0.0, 1.0);
+        self.shared.wake.notify_all();
     }
 
     pub fn set_mute(&mut self, on: bool) {
         lock(&self.shared.ctl).muted = on;
+        self.shared.wake.notify_all();
     }
 
     pub fn state(&self) -> PlayerState {
@@ -124,12 +135,18 @@ impl Player {
         let pos = lock(&self.shared.ctl).position;
         let eps = self.shared.frame_dur * 0.5;
         let mut q = lock(&self.shared.queue);
+        let mut popped = false;
         while q.len() >= 2 && q[1].pts <= pos + eps {
             q.pop_front();
+            popped = true;
         }
         let mut cur = lock(&self.shared.current);
         if let Some(f) = q.front().filter(|f| f.pts <= pos + eps) {
             *cur = Some(f.clone());
+        }
+        drop(q);
+        if popped {
+            self.shared.wake.notify_all();
         }
         cur.clone()
     }
@@ -137,9 +154,15 @@ impl Player {
 
 impl Drop for Player {
     /// İş parçacıkları beklenmez (biri büyük bir dosyada uzun bir atlamanın içinde olabilir;
-    /// pencere kapanırken arayüz donmasın): durma işareti verilir, kendi paylaşımlarıyla biterler.
+    /// pencere kapanırken arayüz donmasın): durma işareti verilir ve Condvar uyandırılır.
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::Release);
+        {
+            let _c = lock(&self.shared.ctl);
+            self.shared.wake.notify_all();
+        }
+        lock(&self.shared.queue).clear();
+        *lock(&self.shared.current) = None;
         self.threads.clear();
     }
 }
@@ -148,13 +171,15 @@ fn video_loop(s: &Shared, media: &Media) {
     let fd = s.frame_dur;
     let mut seen_gen = u64::MAX;
     let mut next = 0.0f64;
-    while !s.stop.load(Ordering::Relaxed) {
+    let mut consecutive_errs: u32 = 0;
+    while !s.stop.load(Ordering::Acquire) {
         let (g, pos, playing) = {
             let c = lock(&s.ctl);
             (c.generation, c.position, c.playing)
         };
         if g != seen_gen {
             seen_gen = g;
+            consecutive_errs = 0;
             lock(&s.queue).clear();
             next = pos;
         }
@@ -162,17 +187,33 @@ fn video_loop(s: &Shared, media: &Media) {
         if next + fd < pos {
             next = pos;
         }
-        let full = lock(&s.queue).len() >= AHEAD;
-        if full || next >= s.duration {
-            // nothing to decode: while paused the queue only moves on a seek, look less often
-            std::thread::sleep(Duration::from_millis(if playing { 3 } else { 15 }));
+        let qlen = lock(&s.queue).len();
+        // While paused, decode just 1 frame for the current position so scrubbing shows a frame,
+        // then park on the Condvar with 0% CPU.
+        let target_ahead = if playing { AHEAD } else { 1 };
+        let full = qlen >= target_ahead;
+        if full || next >= s.duration || consecutive_errs >= 16 {
+            let c = lock(&s.ctl);
+            if s.stop.load(Ordering::Acquire) {
+                break;
+            }
+            if c.generation != seen_gen {
+                continue;
+            }
+            if c.playing && next < s.duration && consecutive_errs < 16 {
+                drop(s.wake.wait_timeout(c, Duration::from_millis(8)));
+            } else {
+                drop(s.wake.wait(c));
+            }
             continue;
         }
         let idx = (next / fd + 1e-6).floor();
         let Ok(mut f) = media.frame_at((idx + 0.5) * fd) else {
+            consecutive_errs += 1;
             next = (idx + 1.0) * fd;
             continue;
         };
+        consecutive_errs = 0;
         if !f.pts.is_finite() || f.pts < 0.0 {
             f.pts = idx * fd;
         }
@@ -222,7 +263,7 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
     let mut playing = false;
     let mut applied_volume = -1.0f32;
     sink.pause(true);
-    while !s.stop.load(Ordering::Relaxed) {
+    while !s.stop.load(Ordering::Acquire) {
         let (want_play, seek, looping, vol) = {
             let mut c = lock(&s.ctl);
             (c.playing, c.seek.take(), c.looping, if c.muted { 0.0 } else { c.volume })
@@ -291,19 +332,29 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
                     c.seek = Some(0.0);
                     c.generation += 1;
                     pos = 0.0;
+                    s.wake.notify_all();
                 } else {
                     pos = s.duration;
                     c.playing = false;
                     c.ended = true;
+                    playing = false;
+                    sink.pause(true);
+                    s.wake.notify_all();
                 }
             }
             if playing || seek.is_some() {
                 c.position = pos;
             }
         }
-        drop(c);
-        // paused: the clock does not move, only a play or a seek wakes it (each read on the next
-        // look); playing keeps the audio fed
-        std::thread::sleep(Duration::from_millis(if playing || seek.is_some() { 4 } else { 20 }));
+        if s.stop.load(Ordering::Acquire) {
+            break;
+        }
+        if !playing && c.seek.is_none() && !c.playing {
+            // Paused or ended: park completely on the Condvar (0 wakeups/sec).
+            drop(s.wake.wait(c));
+        } else {
+            drop(c);
+            std::thread::sleep(Duration::from_millis(6));
+        }
     }
 }

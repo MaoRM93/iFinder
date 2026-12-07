@@ -32,25 +32,27 @@ pub fn read(path: &Path) -> Vec<(String, u8)> {
             return Vec::new();
         }
         buf.truncate(n as usize);
-        let data = NSData::with_bytes(&buf);
-        let Ok(plist) = NSPropertyListSerialization::propertyListWithData_options_format_error(&data, objc2_foundation::NSPropertyListMutabilityOptions(1), std::ptr::null_mut()) else {
-            return Vec::new();
-        };
-        let Ok(arr) = plist.downcast::<NSArray>() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for i in 0..arr.count() {
-            let Ok(s) = arr.objectAtIndex(i).downcast::<NSString>() else {
-                continue;
+        objc2::rc::autoreleasepool(|_| {
+            let data = NSData::with_bytes(&buf);
+            let Ok(plist) = NSPropertyListSerialization::propertyListWithData_options_format_error(&data, objc2_foundation::NSPropertyListMutabilityOptions(1), std::ptr::null_mut()) else {
+                return Vec::new();
             };
-            let text = s.to_string();
-            match text.rsplit_once('\n') {
-                Some((name, idx)) => out.push((name.to_string(), idx.trim().parse().unwrap_or(0))),
-                None => out.push((text, 0)),
+            let Ok(arr) = plist.downcast::<NSArray>() else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for i in 0..arr.count() {
+                let Ok(s) = arr.objectAtIndex(i).downcast::<NSString>() else {
+                    continue;
+                };
+                let text = s.to_string();
+                match text.rsplit_once('\n') {
+                    Some((name, idx)) => out.push((name.to_string(), idx.trim().parse().unwrap_or(0))),
+                    None => out.push((text, 0)),
+                }
             }
-        }
-        out
+            out
+        })
     }
 }
 
@@ -68,14 +70,16 @@ pub fn write(path: &Path, tags: &[(String, u8)]) -> std::io::Result<()> {
             return Err(std::io::Error::last_os_error());
         }
     }
-    let strings: Vec<Retained<NSString>> = tags.iter().map(|(n, c)| NSString::from_str(&format!("{n}\n{c}"))).collect();
-    let array = NSArray::from_retained_slice(&strings);
-    let any: &AnyObject = unsafe { &*(&*array as *const NSArray<NSString> as *const AnyObject) };
-    let data = unsafe {
-        NSPropertyListSerialization::dataWithPropertyList_format_options_error(any, NSPropertyListFormat::BinaryFormat_v1_0, 0)
-    }
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "property list"))?;
-    let bytes = data.to_vec();
+    let bytes = objc2::rc::autoreleasepool(|_| -> std::io::Result<Vec<u8>> {
+        let strings: Vec<Retained<NSString>> = tags.iter().map(|(n, c)| NSString::from_str(&format!("{n}\n{c}"))).collect();
+        let array = NSArray::from_retained_slice(&strings);
+        let any: &AnyObject = unsafe { &*(&*array as *const NSArray<NSString> as *const AnyObject) };
+        let data = unsafe {
+            NSPropertyListSerialization::dataWithPropertyList_format_options_error(any, NSPropertyListFormat::BinaryFormat_v1_0, 0)
+        }
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "property list"))?;
+        Ok(data.to_vec())
+    })?;
     unsafe {
         let r = libc::setxattr(p.as_ptr(), name.as_ptr(), bytes.as_ptr() as *const _, bytes.len(), 0, 0);
         if r == 0 {

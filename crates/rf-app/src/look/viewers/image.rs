@@ -164,9 +164,24 @@ struct Ready {
 }
 
 fn ready(d: rf_mac::look::decode::Decoded) -> Ready {
+    // Cap total uncompressed pixel memory of animated images (~48 MiB) so a huge multi-frame
+    // WebP/APNG/GIF cannot allocate 1+ GB of RAM + GPU sprite atlas textures.
+    const MAX_ANIM_BYTES: usize = 48 * 1024 * 1024;
     let has_alpha = d.frames.first().is_some_and(|(b, _)| b.data.chunks_exact(4).any(|p| p[3] < 255));
-    let delays = d.frames.iter().map(|(_, ms)| *ms).collect();
-    let frames = d.frames.into_iter().filter_map(|(b, _)| render_image_owned(b)).collect();
+    let mut delays = Vec::with_capacity(d.frames.len());
+    let mut frames = Vec::with_capacity(d.frames.len());
+    let mut used = 0usize;
+    for (b, ms) in d.frames {
+        let sz = b.data.len();
+        if !frames.is_empty() && used.saturating_add(sz) > MAX_ANIM_BYTES {
+            break;
+        }
+        if let Some(ri) = render_image_owned(b) {
+            used += sz;
+            delays.push(ms);
+            frames.push(ri);
+        }
+    }
     Ready { width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames }
 }
 
@@ -192,7 +207,8 @@ fn decode_requested(path: PathBuf) -> futures::channel::mpsc::UnboundedReceiver<
                 if !reply.is_closed() {
                     let side = 2048;
                     let result = rf_mac::look::decode::decode_full(&path, side).map(ready);
-                    let needs_original = result.as_ref().is_ok_and(|d| d.width > side || d.height > side);
+                    // Only decode a second MAX_SIDE full-resolution pass for single-frame still images.
+                    let needs_original = result.as_ref().is_ok_and(|d| d.frames.len() == 1 && (d.width > side || d.height > side));
                     if reply.unbounded_send(result).is_ok() && needs_original {
                         let _ = original_tx.send((path, reply));
                     }
@@ -225,7 +241,7 @@ fn checker(dark: bool) -> Arc<RenderImage> {
         let mut c = c.borrow_mut();
         let slot = &mut c[dark as usize];
         slot.get_or_insert_with(|| {
-            let (n, cell) = (1024u32, 8u32);
+            let (n, cell) = (128u32, 8u32);
             let (a, b) = if dark { (0x2a, 0x36) } else { (0xff, 0xe6) };
             let mut data = Vec::with_capacity((n * n * 4) as usize);
             for y in 0..n {
@@ -327,6 +343,10 @@ impl ImageView {
     }
 
     fn animate(&mut self, cx: &mut Context<Self>) {
+        // Guard against starting a second concurrent animation timer on multi-stage loads.
+        if self._tasks.len() >= 3 {
+            return;
+        }
         let delays: Vec<u32> = self.delays.clone();
         self._tasks.push(cx.spawn(async move |this, cx| {
             let mut i = 0usize;
@@ -411,8 +431,9 @@ impl ImageView {
             cx.background_executor().timer(Duration::from_millis(950)).await;
             let _ = this.update(cx, |_, cx| cx.notify());
         }));
+        // Preserve indices 0..3 (full decode, thumb decode, animation timer).
         if self._tasks.len() > 16 {
-            self._tasks.drain(2..self._tasks.len() - 4);
+            self._tasks.drain(3..self._tasks.len() - 4);
         }
     }
 

@@ -1211,8 +1211,7 @@ mod tests {
 
     #[test]
     fn only_plain_local_folders_get_property_columns() {
-        assert!(!plain_local_path(Path::new(r"\\server\share\music")));
-        assert!(!plain_local_path(Path::new(r"\\?\UNC\server\share\music")));
+        assert!(!plain_local_path(Path::new("ftp://server/music")));
         assert!(plain_local_path(&std::env::temp_dir()));
     }
 

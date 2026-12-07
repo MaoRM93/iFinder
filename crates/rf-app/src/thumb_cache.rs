@@ -25,7 +25,7 @@ use gpui_kit::*;
 use rf_core::thumbcache;
 
 use crate::image_cache::ImageCache;
-use crate::select_box::{Choice, select_box};
+use crate::select_box::{Choice, settings_select_box as select_box};
 use crate::settings::Settings;
 use crate::settings_view::{button, card};
 use crate::t;

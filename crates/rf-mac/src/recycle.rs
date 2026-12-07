@@ -9,6 +9,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+fn trash_directories() -> impl Iterator<Item = PathBuf> {
+    let uid = unsafe { libc::geteuid() }.to_string();
+    trash_dir().into_iter().chain(
+        crate::drives::list_drives().into_iter()
+            .filter(move |drive| drive.root != Path::new("/"))
+            .map(move |drive| drive.root.join(".Trashes").join(&uid)),
+    )
+}
+
 /// One item in the Trash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecycleItem {
@@ -158,18 +167,23 @@ fn move_path(from: &Path, to: &Path) -> anyhow::Result<()> {
 pub fn trash(path: &Path) -> anyhow::Result<PathBuf> {
     use objc2_foundation::{NSString, NSURL};
 
-    // NSFileManager is Foundation and thread-safe: no AppKit/main-queue hop is needed.
-    let fm = objc2_foundation::NSFileManager::defaultManager();
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-    let mut resulting: Option<objc2::rc::Retained<NSURL>> = None;
-    match fm.trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting)) {
-        Ok(()) => {
-            if let Some(dest) = resulting.and_then(|u| u.path()).map(|s| PathBuf::from(s.to_string())) {
-                record_original(path, &dest);
-                return Ok(dest);
+    // NSFileManager is Foundation and thread-safe: wrap in autoreleasepool so worker threads
+    // never leak Foundation URL/Error objects via objc_autoreleaseNoPool.
+    let trashed = objc2::rc::autoreleasepool(|_| {
+        let fm = objc2_foundation::NSFileManager::defaultManager();
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        let mut resulting: Option<objc2::rc::Retained<NSURL>> = None;
+        match fm.trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting)) {
+            Ok(()) => resulting.and_then(|u| u.path()).map(|s| PathBuf::from(s.to_string())),
+            Err(e) => {
+                log::warn!("trash: {e}");
+                None
             }
         }
-        Err(e) => log::warn!("trash: {e}"),
+    });
+    if let Some(dest) = trashed {
+        record_original(path, &dest);
+        return Ok(dest);
     }
 
     // Fallback: the home volume's Trash, with a name that is free.
@@ -195,7 +209,7 @@ fn deleted_ms(md: &std::fs::Metadata) -> i64 {
 
 /// Everything in the Trash.
 pub fn list() -> anyhow::Result<Vec<RecycleItem>> {
-    let Some(dir) = trash_dir() else { return Ok(Vec::new()) };
+
     let journal = load_journal();
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -221,9 +235,11 @@ pub fn list() -> anyhow::Result<Vec<RecycleItem>> {
     // The Finder's own Trash cannot be listed without Full Disk Access; our journal can.
     // Enumerating is tried first (a user who granted access sees everything), then every known
     // trashed path is added (and stat works even when listing does not).
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            add(e.path());
+    for dir in trash_directories() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                add(e.path());
+            }
         }
     }
     for path in journal.keys() {
@@ -332,31 +348,29 @@ impl rf_core::recycle_bin::BinBackend for ShellBin {
 
 /// Empties the Trash. `confirm` is kept for the signature: the caller asks first.
 pub fn empty(_confirm: bool) -> anyhow::Result<()> {
-    let Some(dir) = trash_dir() else { return Ok(()) };
-    let mut removed: HashSet<String> = HashSet::new();
-    // The home Trash: everything in it goes, as Finder's Empty Trash does. Without Full Disk
-    // Access it cannot be listed; the journal's paths are still removable one by one.
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if remove_for_good(&p).is_ok() {
-                removed.insert(p.to_string_lossy().into_owned());
-            }
+    let mut paths: HashSet<String> = load_journal().into_keys().collect();
+    let mut first_error = None;
+    for dir in trash_directories() {
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => for entry in entries {
+                match entry {
+                    Ok(entry) => { paths.insert(entry.path().to_string_lossy().into_owned()); }
+                    Err(error) => { first_error.get_or_insert(error); }
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => { first_error.get_or_insert(error); }
         }
     }
-    // Other volumes' Trash and the items the listing above could not reach: our journal knows
-    // them by path, and removing a known path is allowed.
-    for key in load_journal().keys() {
-        if removed.contains(key) {
-            continue;
-        }
-        if remove_for_good(&PathBuf::from(key)).is_ok() {
-            removed.insert(key.clone());
+    let mut removed = HashSet::new();
+    for path in paths {
+        match remove_for_good(Path::new(&path)) {
+            Ok(()) => { removed.insert(path); }
+            Err(error) => { first_error.get_or_insert(error); }
         }
     }
-    // Keep what stayed (a permission failure, another user's file): the bin still lists it.
-    with_journal(|map| map.retain(|k, _| !removed.contains(k)));
-    Ok(())
+    with_journal(|map| map.retain(|key, _| !removed.contains(key)));
+    first_error.map_or(Ok(()), |error| Err(error.into()))
 }
 
 pub fn info() -> anyhow::Result<(u64, u64)> {

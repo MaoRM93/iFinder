@@ -77,6 +77,10 @@ fn arrange(items: &[RecycleItem], query: &str, col: Col, desc: bool) -> Vec<usiz
 }
 
 impl RecycleView {
+    pub(crate) fn visible_count(&self) -> usize {
+        self.order.len()
+    }
+
     pub fn new(images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         // (an icon arrives later than the row: the page draws again when the cache has news)
         let _images_sub = cx.observe(&images, |_, _, cx| cx.notify());
@@ -330,7 +334,7 @@ fn bin_icon(images: &Entity<ImageCache>, it: &RecycleItem, cx: &mut Context<Recy
 impl Render for RecycleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        let total: u64 = self.items.iter().map(|i| i.size).sum();
+
         let has_sel = !self.selected.is_empty();
         let search = match &self.search {
             Some(s) => s.clone(),
@@ -346,7 +350,7 @@ impl Render for RecycleView {
                 s
             }
         };
-        let filtered = self.order.len() != self.items.len();
+
         let (sort_col, sort_desc) = self.sort;
         let col_head = |id: &'static str, label: &'static str, col: Col| {
             h_flex()
@@ -388,11 +392,6 @@ impl Render for RecycleView {
                 v_flex()
                     .flex_1()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Çöp Sepeti")))
-                    .child(div().text_xs().text_color(p.text_secondary).child(if filtered {
-                        format!("{} / {} · {}", self.order.len(), crate::i18n::items(self.items.len()), format::size(total))
-                    } else {
-                        format!("{} · {}", crate::i18n::items(self.items.len()), format::size(total))
-                    }))
                     .children(self.status.as_ref().map(|(s, problem)| {
                         div().text_xs().text_color(if *problem { p.danger } else { p.text_secondary }).child(s.clone())
                     })),

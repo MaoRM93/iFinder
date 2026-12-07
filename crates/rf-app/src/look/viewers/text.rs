@@ -122,7 +122,17 @@ fn syntax_highlight(path: &Path, text: &str, dark: bool) -> Option<Spans> {
     let theme = &ts.themes[if dark { "base16-ocean.dark" } else { "InspiredGitHub" }];
     let mut h = HighlightLines::new(syntax, theme);
     let mut out = Vec::new();
-    for line in syntect::util::LinesWithEndings::from(text) {
+    // Bail out on huge or minified single-line files so syntect never pegs CPU or allocates tens of MB.
+    const MAX_LINES: usize = 15_000;
+    const MAX_LINE_BYTES: usize = 4_096;
+    for (idx, line) in syntect::util::LinesWithEndings::from(text).enumerate() {
+        if idx >= MAX_LINES {
+            break;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            out.push(Vec::new());
+            continue;
+        }
         let regions = h.highlight_line(line, ss).ok()?;
         let mut pos = 0;
         let mut spans = Vec::new();

@@ -44,6 +44,11 @@ impl Drive {
             .unwrap_or_else(|| "Disk".into())
     }
 
+    pub fn is_portable(&self) -> bool {
+        self.root != Path::new("/")
+            && matches!(self.kind, DriveKind::Removable | DriveKind::Optical | DriveKind::Network)
+    }
+
     pub fn used_fraction(&self) -> f32 {
         if self.total == 0 { 0.0 } else { 1.0 - self.free as f32 / self.total as f32 }
     }
@@ -127,6 +132,37 @@ fn kind_of(fs: &str, flags: u32) -> DriveKind {
     }
 }
 
+/// Filesystem type alone cannot distinguish an internal APFS volume from a USB SSD or DMG.
+fn mounted_kind(root: &Path, kind: DriveKind) -> DriveKind {
+    use objc2_foundation::{
+        NSNumber, NSURL, NSURLResourceKey, NSURLVolumeIsEjectableKey, NSURLVolumeIsInternalKey,
+        NSURLVolumeIsRemovableKey,
+    };
+
+    if root == Path::new("/") || matches!(kind, DriveKind::Network | DriveKind::Optical | DriveKind::RamDisk) {
+        return kind;
+    }
+    let Ok(path) = std::ffi::CString::new(root.as_os_str().as_bytes()) else { return kind };
+    objc2::rc::autoreleasepool(|_| {
+        // The URL receives the original filesystem bytes, including non-UTF-8 mount names.
+        let url = unsafe {
+            NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(std::ptr::NonNull::from(&path.to_bytes_with_nul()[0]).cast(), true, None)
+        };
+        let flag = |key: &NSURLResourceKey| {
+            let mut value = None;
+            unsafe { url.getResourceValue_forKey_error(&mut value, key) }.ok()?;
+            value?.downcast::<NSNumber>().ok().map(|value| value.boolValue())
+        };
+        // An external fixed-media SSD need not report the removable-media flag.
+        let external = unsafe {
+            flag(NSURLVolumeIsEjectableKey) == Some(true)
+                || flag(NSURLVolumeIsRemovableKey) == Some(true)
+                || flag(NSURLVolumeIsInternalKey) == Some(false)
+        };
+        if external { DriveKind::Removable } else { kind }
+    })
+}
+
 fn labels() -> &'static std::collections::HashMap<PathBuf, String> {
     use std::sync::OnceLock;
     static LABELS: OnceLock<std::collections::HashMap<PathBuf, String>> = OnceLock::new();
@@ -181,6 +217,9 @@ fn drives_from_mounts(mounts: &[libc::statfs]) -> Vec<Drive> {
 /// The startup volume, then physical volumes, then network mounts, each group sorted by name.
 pub fn list_drives() -> Vec<Drive> {
     let mut out = drives_from_mounts(&mount_snapshot());
+    for drive in &mut out {
+        drive.kind = mounted_kind(&drive.root, drive.kind);
+    }
     if let Some(name) = labels().get(Path::new("/")) {
         if let Some(root) = out.iter_mut().find(|d| d.root == Path::new("/")) {
             root.label = name.clone();
@@ -210,21 +249,60 @@ fn volume_of(root: &Path, letter: char, fallback_label: Option<String>) -> Optio
     }
     let label = fallback_label.or_else(|| Some(unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) }.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    Some(Drive { root: root.to_path_buf(), letter, label, kind: kind_of(&fs, st.f_flags), total, free, fs })
+    Some(Drive { root: root.to_path_buf(), letter, label, kind: mounted_kind(root, kind_of(&fs, st.f_flags)), total, free, fs })
 }
 
 pub fn visible_drives() -> Vec<Drive> {
     list_drives()
 }
 
+/// Owns the workspace observers for a window's volume list.
+pub struct VolumeObserver {
+    center: objc2::rc::Retained<objc2_foundation::NSNotificationCenter>,
+    tokens: Vec<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>,
+}
+
+impl VolumeObserver {
+    pub fn new(on_change: impl Fn() + Send + Sync + 'static) -> Self {
+        use objc2_app_kit::{
+            NSWorkspace, NSWorkspaceDidMountNotification, NSWorkspaceDidRenameVolumeNotification,
+            NSWorkspaceDidUnmountNotification,
+        };
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let callback = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| on_change());
+        let tokens = unsafe {
+            [
+                NSWorkspaceDidMountNotification,
+                NSWorkspaceDidUnmountNotification,
+                NSWorkspaceDidRenameVolumeNotification,
+            ]
+            .into_iter()
+            .map(|name| center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &callback))
+            .collect()
+        };
+        Self { center, tokens }
+    }
+}
+
+impl Drop for VolumeObserver {
+    fn drop(&mut self) {
+        for token in &self.tokens {
+            unsafe { self.center.removeObserver((&**token).as_ref()) };
+        }
+    }
+}
+
 /// Unmount/eject the volume containing `path`. Never offer the startup volume.
 pub fn eject(path: &Path) -> anyhow::Result<()> {
     use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::{NSString, NSURL};
-    let drive = mount_of(path).ok_or_else(|| anyhow::anyhow!("Disk bulunamadı"))?;
-    anyhow::ensure!(drive.root.parent() == Some(Path::new("/Volumes")), "Başlangıç diski çıkarılamaz");
+    use objc2_foundation::NSURL;
+    let drive = mount_of(path).ok_or_else(|| anyhow::anyhow!("Volume is no longer mounted"))?;
+    anyhow::ensure!(drive.is_portable(), "This volume cannot be ejected");
+    let mount_path = std::ffi::CString::new(drive.root.as_os_str().as_bytes())?;
     objc2::rc::autoreleasepool(|_| {
-        let url = NSURL::fileURLWithPath(&NSString::from_str(&drive.root.to_string_lossy()));
+        let url = unsafe {
+            NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(std::ptr::NonNull::from(&mount_path.to_bytes_with_nul()[0]).cast(), true, None)
+        };
         NSWorkspace::sharedWorkspace().unmountAndEjectDeviceAtURL_error(&url).map_err(|e| anyhow::anyhow!("{e}"))
     })
 }

@@ -21,21 +21,10 @@ if [ "$PROFILE_DIR" != debug ]; then
     APP="target/$PROFILE_DIR/iFinder.app"
 fi
 APP="${IFINDER_APP_OUTPUT:-$APP}"
-BIN="target/$PROFILE_DIR"
-UNIVERSAL="${UNIVERSAL:-0}"
+BIN="target/aarch64-apple-darwin/$PROFILE_DIR"
 ./scripts/prepare-sparkle.sh
 
-if [ "$UNIVERSAL" = "1" ]; then
-    for target in aarch64-apple-darwin x86_64-apple-darwin; do
-        cargo build --profile "$CARGO_PROFILE" --target "$target" -p rf-app -p rf-mac --bin ifinder --bin directlook --bin ifinder-finder-agent
-    done
-    mkdir -p "$BIN"
-    lipo -create -output "$BIN/ifinder" "target/aarch64-apple-darwin/$PROFILE_DIR/ifinder" "target/x86_64-apple-darwin/$PROFILE_DIR/ifinder"
-    lipo -create -output "$BIN/directlook" "target/aarch64-apple-darwin/$PROFILE_DIR/directlook" "target/x86_64-apple-darwin/$PROFILE_DIR/directlook"
-    lipo -create -output "$BIN/ifinder-finder-agent" "target/aarch64-apple-darwin/$PROFILE_DIR/ifinder-finder-agent" "target/x86_64-apple-darwin/$PROFILE_DIR/ifinder-finder-agent"
-else
-    cargo build --profile "$CARGO_PROFILE" -p rf-app -p rf-mac --bin ifinder --bin directlook --bin ifinder-finder-agent
-fi
+cargo build --profile "$CARGO_PROFILE" --target aarch64-apple-darwin -p rf-app -p rf-mac --bin ifinder --bin directlook --bin ifinder-finder-agent
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

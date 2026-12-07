@@ -14,14 +14,40 @@ pub fn load() -> Tags {
 }
 
 pub fn update(cx: &mut App, f: impl FnOnce(&mut TagStore)) {
-    // The paths tagged before: an item whose last tag goes away leaves `items`, and its
-    // Finder attribute must go too (it would otherwise keep showing the old tag). Only the
-    // keys and paths are kept, not a second copy of the whole store.
-    let before: Vec<(String, PathBuf)> =
-        cx.global::<Tags>().0.items.iter().map(|(k, v)| (k.clone(), v.path.clone())).collect();
+    // Snapshot prior per-file resolved Finder tags so we only write xattrs for files whose
+    // tags actually changed instead of rewriting every tagged file on disk on every toggle.
+    let resolve = |store: &TagStore, ids: &[u32]| -> Vec<(String, u8)> {
+        ids.iter()
+            .filter_map(|id| store.def(*id).map(|d| (d.name.clone(), finder_index(d.color))))
+            .collect()
+    };
+    let before: std::collections::HashMap<String, (PathBuf, Vec<(String, u8)>)> = {
+        let store = &cx.global::<Tags>().0;
+        store
+            .items
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.path.clone(), resolve(store, &v.tags))))
+            .collect()
+    };
     cx.update_global::<Tags, _>(|t, _| f(&mut t.0));
-    let snapshot = std::sync::Arc::new(cx.global::<Tags>().0.clone());
-    write_finder(before, snapshot);
+    let mut writes: Vec<(PathBuf, Vec<(String, u8)>)> = Vec::new();
+    {
+        let store = &cx.global::<Tags>().0;
+        for (key, item) in &store.items {
+            let now = resolve(store, &item.tags);
+            if before.get(key).is_none_or(|(_, prev)| *prev != now) {
+                writes.push((item.path.clone(), now));
+            }
+        }
+        for (key, (path, _)) in before {
+            if !store.items.contains_key(&key) {
+                writes.push((path, Vec::new()));
+            }
+        }
+    }
+    if !writes.is_empty() {
+        write_finder(writes);
+    }
     cx.refresh_windows();
 }
 
@@ -51,26 +77,12 @@ fn finder_color(index: u8) -> u32 {
     FINDER_COLORS.iter().find(|(i, _)| *i == index).map(|(_, c)| *c).unwrap_or(0xC7C7CC)
 }
 
-/// Writes every tagged item's tags to the Finder's `_kMDItemUserTags` attribute, and clears the
-/// attribute of items that had tags before and have none now (a removed last tag, a deleted tag).
-fn write_finder(before: Vec<(String, PathBuf)>, store: std::sync::Arc<TagStore>) {
+/// Writes changed items' tags to macOS Finder's `_kMDItemUserTags` attribute (empty clears it).
+fn write_finder(writes: Vec<(PathBuf, Vec<(String, u8)>)>) {
     std::thread::spawn(move || {
-        for item in store.items.values() {
-            let tags: Vec<(String, u8)> = item
-                .tags
-                .iter()
-                .filter_map(|id| store.def(*id).map(|d| (d.name.clone(), finder_index(d.color))))
-                .collect();
-            if let Err(e) = rf_mac::tags::write(&item.path, &tags) {
-                log::debug!("finder tags: {}: {e}", item.path.display());
-            }
-        }
-        // (the store's keys are folded: a case-only rename is the same file on APFS)
-        for (key, path) in before {
-            if !store.items.contains_key(&key) {
-                if let Err(e) = rf_mac::tags::write(&path, &[]) {
-                    log::debug!("finder tags (clear): {}: {e}", path.display());
-                }
+        for (path, tags) in writes {
+            if let Err(e) = rf_mac::tags::write(&path, &tags) {
+                log::debug!("finder tags: {}: {e}", path.display());
             }
         }
     });

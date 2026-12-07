@@ -366,10 +366,9 @@ pub fn group_keys(cells: &[PropCell], kind: PropKind, month_name: &dyn Fn(u32) -
 
 // ------------------------------------------------------------------ cache
 
-/// Most files the cache keeps; past it an eighth of them is dropped to make room (a folder of 100 000
-/// files read for a sort fits, and a long session does not grow without end). About 300 bytes a file and 100 more for each
-/// property read, so at most some 60 MB.
-pub const CACHE_CAP: usize = 150_000;
+/// Most files the cache keeps; past it an eighth of them is dropped to make room.
+/// Kept compact (~6 MB max) to stay well within strict memory budgets.
+pub const CACHE_CAP: usize = 16_000;
 
 #[derive(Debug)]
 struct Record {
@@ -430,6 +429,7 @@ impl PropCache {
                     true
                 }
             });
+            self.files.shrink_to_fit();
         }
         let r = self.files.entry(path).or_insert_with(|| Record { size, modified_ms, cells: Vec::new() });
         if r.size != size || r.modified_ms != modified_ms {

@@ -112,10 +112,12 @@ pub fn start(
                     std::thread::park();
                 } else if !trusted() {
                     publish(Status::NeedsAccessibility, &changed);
-                    std::thread::park();
+                    // Permission grants do not reliably send a notification to this agent.
+                    std::thread::park_timeout(Duration::from_secs(2));
                 } else if !run_tap(&executable, &*open, &changed) {
                     publish(Status::TapUnavailable, &changed);
-                    std::thread::park();
+                    // Recover after login/wake or a transient WindowServer failure.
+                    std::thread::park_timeout(Duration::from_secs(2));
                 }
             }
         })
@@ -338,6 +340,7 @@ unsafe extern "C" fn on_mouse(
     // The tap invokes this only on its owning run loop; context outlives the invalidated tap.
     let context = unsafe { &mut *(context as *mut TapContext<'_>) };
     if kind == 0xffff_fffe || kind == 0xffff_ffff {
+        context.swallowing = false;
         if !trusted() {
             CFRunLoop::get_current().stop();
             return event;
@@ -361,15 +364,10 @@ unsafe extern "C" fn on_mouse(
         };
         if unsafe { CGEventGetIntegerValueField(event, 1) } == 2 {
             if let Some(path) = desktop_item_at(&context.system, element.clone(), deadline) {
-                if let Some(target) = crate::sta::call(Duration::from_millis(40), move || {
-                    crate::shell::external_folder_target(&path.to_string_lossy())
-                })
+                if let Some(target) = resolve_desktop_target(path)
                 .flatten()
                 {
-                    if let Ok(mut child) = std::process::Command::new(&context.executable).arg(target).spawn() {
-                        std::thread::spawn(move || {
-                            let _ = child.wait();
-                        });
+                    if launch_folder(&context.executable, target) {
                         context.swallowing = true;
                         return ptr::null_mut();
                     }
@@ -386,17 +384,14 @@ unsafe extern "C" fn on_mouse(
                 return event;
             }
             Some(DockTarget::StackFolder { path, dock_item }) => {
-                if let Ok(mut child) = std::process::Command::new(&context.executable).arg(&path).spawn() {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
+                if launch_folder(&context.executable, path) {
                     // Dismiss the open Dock stack since the button click itself is swallowed.
-                    unsafe {
+                    if time_left(&dock_item, deadline) { unsafe {
                         AXUIElementPerformAction(
                             dock_item.as_CFTypeRef(),
                             CFString::new("AXPress").as_concrete_TypeRef(),
                         );
-                    }
+                    } }
                     context.swallowing = true;
                     return ptr::null_mut();
                 }
@@ -421,7 +416,7 @@ fn time_left(system: &CFType, deadline: Instant) -> bool {
 }
 
 fn attribute(system: &CFType, element: &CFType, name: &str, deadline: Instant) -> Option<CFType> {
-    if !time_left(system, deadline) {
+    if !time_left(system, deadline) || !time_left(element, deadline) {
         return None;
     }
     let mut value = ptr::null();
@@ -572,25 +567,27 @@ fn load_dock_patterns_for_lproj(dock: &objc2_foundation::NSBundle, lang: &str, o
 fn dock_finder_button_patterns() -> &'static [FinderButtonPattern] {
     static PATTERNS: OnceLock<Vec<FinderButtonPattern>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
-        use objc2_foundation::{NSBundle, NSString};
-        let mut out = Vec::new();
-        if let Some(dock) = NSBundle::bundleWithPath(&NSString::from_str("/System/Library/CoreServices/Dock.app")) {
-            let available = dock.localizations();
-            let preferred = NSBundle::preferredLocalizationsFromArray_forPreferences(&available, None);
-            for i in 0..preferred.count() {
-                let lang = preferred.objectAtIndex(i).to_string();
-                load_dock_patterns_for_lproj(&dock, &lang, &mut out);
+        objc2::rc::autoreleasepool(|_| {
+            use objc2_foundation::{NSBundle, NSString};
+            let mut out = Vec::new();
+            if let Some(dock) = NSBundle::bundleWithPath(&NSString::from_str("/System/Library/CoreServices/Dock.app")) {
+                let available = dock.localizations();
+                let preferred = NSBundle::preferredLocalizationsFromArray_forPreferences(&available, None);
+                for i in 0..preferred.count() {
+                    let lang = preferred.objectAtIndex(i).to_string();
+                    load_dock_patterns_for_lproj(&dock, &lang, &mut out);
+                }
+                load_dock_patterns_for_lproj(&dock, "en", &mut out);
             }
-            load_dock_patterns_for_lproj(&dock, "en", &mut out);
-        }
-        if out.is_empty() {
-            out.push(FinderButtonPattern::Exact("Open in Finder".into()));
-            out.push(FinderButtonPattern::Template {
-                prefix: "".into(),
-                suffix: " More in Finder".into(),
-            });
-        }
-        out
+            if out.is_empty() {
+                out.push(FinderButtonPattern::Exact("Open in Finder".into()));
+                out.push(FinderButtonPattern::Template {
+                    prefix: "".into(),
+                    suffix: " More in Finder".into(),
+                });
+            }
+            out
+        })
     })
 }
 
@@ -847,7 +844,68 @@ mod tests {
     }
 }
 
-/// Only Finder-owned desktop items; ordinary app windows and document icons pass through.
+fn launch_folder(executable: &std::path::Path, target: PathBuf) -> bool {
+    let executable = executable.to_path_buf();
+    std::thread::Builder::new().name("finder-launch".into()).spawn(move || {
+        let result = std::process::Command::new(executable).arg(&target).status();
+        if !result.is_ok_and(|s| s.success()) {
+            let _ = std::process::Command::new("/usr/bin/open").arg("-a")
+                .arg(FINDER).arg(&target).status();
+        }
+    }).is_ok()
+}
+
+// One outstanding filesystem lookup, including timed-out lookups on slow volumes.
+static RESOLVING: AtomicBool = AtomicBool::new(false);
+fn resolve_desktop_target(path: PathBuf) -> Option<Option<PathBuf>> {
+    if RESOLVING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new().name("finder-resolve".into()).spawn(move || {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { RESOLVING.store(false, Ordering::Release); }
+        }
+        let _reset = Reset;
+        let result = crate::shell::external_folder_target(&path.to_string_lossy());
+        let _ = tx.send(result);
+    }).is_err() {
+        RESOLVING.store(false, Ordering::Release);
+        return None;
+    }
+    rx.recv_timeout(Duration::from_millis(40)).ok()
+}
+
+fn ax_file_path(value: CFType) -> Option<PathBuf> {
+    if let Some(url) = value.downcast::<CFURL>() {
+        return url.to_path();
+    }
+    let text = value.downcast::<CFString>()?.to_string();
+    let url = objc2_foundation::NSURL::URLWithString(
+        &objc2_foundation::NSString::from_str(&text),
+    )?;
+    if !url.isFileURL() { return None; }
+    url.path().map(|p| PathBuf::from(p.to_string()))
+}
+
+fn desktop_icon_path(path: &std::path::Path, desktop: &std::path::Path) -> bool {
+    path.parent() == Some(desktop)
+        || path.parent() == Some(std::path::Path::new("/Volumes"))
+}
+
+#[test]
+fn desktop_and_volume_icons_are_candidates() {
+    let desktop = std::path::Path::new("/Users/test/Desktop");
+    for path in ["/Users/test/Desktop/folder", "/Users/test/Desktop/alias", "/Volumes/USB"] {
+        assert!(desktop_icon_path(std::path::Path::new(path), desktop));
+    }
+    for path in ["/Users/test/Documents/folder", "/Volumes/USB/subfolder", "/Volumes"] {
+        assert!(!desktop_icon_path(std::path::Path::new(path), desktop));
+    }
+}
+
+/// Finder-owned desktop items and volume roots; document targets still pass through.
 fn desktop_item_at(system: &CFType, mut element: CFType, deadline: Instant) -> Option<PathBuf> {
     if !element_process_is(
         &element,
@@ -856,10 +914,11 @@ fn desktop_item_at(system: &CFType, mut element: CFType, deadline: Instant) -> O
         return None;
     }
     let desktop = dirs::desktop_dir()?;
-    for _ in 0..4 {
+    for _ in 0..8 {
         if let Some(path) = attribute(system, &element, "AXURL", deadline)
-            .and_then(|v| v.downcast_into::<CFURL>()).and_then(|url| url.to_path()) {
-            return (path.parent() == Some(desktop.as_path())).then_some(path);
+            .and_then(ax_file_path) {
+            // The first URL identifies the hit item. Never substitute a parent URL.
+            return desktop_icon_path(&path, &desktop).then_some(path);
         }
         element = attribute(system, &element, "AXParent", deadline)?;
         if element.type_of() != unsafe { AXUIElementGetTypeID() } { return None; }

@@ -1,13 +1,23 @@
 //! Embedded MacEverything C++ search & indexing engine for iFinder.
 //!
 //! Runs inside iFinder with an isolated cache directory (`~/Library/Application Support/iFinder/search-index`),
-//! isolated log directory (`~/Library/Logs/iFinder/search`), and `httpPort = 0`, so it never conflicts with
-//! any standalone installation of MacEverything.app.
+//! isolated log directory (`~/Library/Logs/iFinder/search`), `httpPort = 0`, and `lowMemoryMode = true`.
+//!
+//! Memory discipline:
+//! - Started **lazily** on first search/rebuild (0 MB RAM & 0% CPU during normal browsing).
+//! - Exclusions are passed directly into `rf_me_create` before scanning begins.
+//! - Automatically persists and unloads after [`IDLE_UNLOAD_SECS`] of search inactivity,
+//!   releasing freed pages back to macOS via `malloc_zone_pressure_relief`.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const IDLE_UNLOAD_SECS: u64 = 180;
+const IDLE_CHECK_SECS: u64 = 30;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -37,6 +47,8 @@ unsafe extern "C" {
         scan_root: *const c_char,
         cache_dir: *const c_char,
         log_dir: *const c_char,
+        excluded_paths: *const *const c_char,
+        excluded_count: usize,
     ) -> *mut RfEverythingEngine;
     fn rf_me_destroy(handle: *mut RfEverythingEngine);
     fn rf_me_set_excluded_paths(
@@ -107,30 +119,57 @@ impl Drop for EngineBox {
 }
 
 static ENGINE: OnceLock<Mutex<Option<Arc<EngineBox>>>> = OnceLock::new();
+static EXCLUDED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static LOADED: AtomicBool = AtomicBool::new(false);
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static ACTIVE: RwLock<()> = RwLock::new(());
+static LAST_USED_SEC: AtomicU64 = AtomicU64::new(0);
+static REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn engine_slot() -> &'static Mutex<Option<Arc<EngineBox>>> {
     ENGINE.get_or_init(|| Mutex::new(None))
 }
 
-fn default_cache_dir() -> PathBuf {
+fn excluded_slot() -> &'static Mutex<Vec<String>> {
+    EXCLUDED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn touch_activity() {
+    LAST_USED_SEC.store(now_secs(), Ordering::Relaxed);
+}
+
+fn product_dir() -> &'static str {
+    if cfg!(debug_assertions) { "iFinder Debug" } else { "iFinder" }
+}
+
+/// Directory used for the current process’s persisted search index.
+pub fn cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir).join("search-index");
+    }
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("iFinder")
+        .join(product_dir())
         .join("search-index")
 }
 
 fn default_log_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir).join("search-logs");
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("Library")
         .join("Logs")
-        .join("iFinder")
+        .join(product_dir())
         .join("search")
 }
-
-/// Starts the embedded MacEverything engine if not already running.
-static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static ACTIVE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 struct EngineUse {
     engine: Arc<EngineBox>,
@@ -139,43 +178,158 @@ struct EngineUse {
 
 impl std::ops::Deref for EngineUse {
     type Target = EngineBox;
-    fn deref(&self) -> &EngineBox { &self.engine }
+    fn deref(&self) -> &EngineBox {
+        &self.engine
+    }
+}
+
+fn ensure_reaper() {
+    if REAPER_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let worker = std::thread::Builder::new()
+        .name("rf-me-idle".into())
+        .spawn(|| {
+            while !STOPPING.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_secs(IDLE_CHECK_SECS));
+                if STOPPING.load(Ordering::Acquire) {
+                    break;
+                }
+                if now_secs().saturating_sub(LAST_USED_SEC.load(Ordering::Relaxed))
+                    < IDLE_UNLOAD_SECS
+                {
+                    continue;
+                }
+                let Ok(_idle) = ACTIVE.try_write() else { continue };
+                if now_secs().saturating_sub(LAST_USED_SEC.load(Ordering::Relaxed))
+                    < IDLE_UNLOAD_SECS
+                {
+                    continue;
+                }
+                let Ok(mut slot) = engine_slot().lock() else { break };
+                let Some(engine) = slot.as_ref() else { continue };
+                let mut status = RfMeStatus::default();
+                unsafe { rf_me_status(engine.0, &mut status) };
+                if status.is_scanning || status.is_syncing {
+                    continue;
+                }
+                let engine = slot.take();
+                LOADED.store(false, Ordering::Release);
+                drop(slot);
+                drop(engine);
+            }
+            REAPER_RUNNING.store(false, Ordering::Release);
+        });
+    if worker.is_err() {
+        REAPER_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+fn get_if_started() -> Option<EngineUse> {
+    if STOPPING.load(Ordering::Acquire) {
+        return None;
+    }
+    let active = ACTIVE.read().ok()?;
+    if STOPPING.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = engine_slot().lock().ok()?;
+    let eng = guard.as_ref()?;
+    Some(EngineUse {
+        engine: Arc::clone(eng),
+        _active: active,
+    })
 }
 
 fn ensure_started() -> Option<EngineUse> {
-    use std::sync::atomic::Ordering;
-    if STOPPING.load(Ordering::Acquire) { return None; }
-    let active = ACTIVE.read().unwrap();
-    if STOPPING.load(Ordering::Acquire) { return None; }
-    let mut guard = engine_slot().lock().unwrap();
+    if STOPPING.load(Ordering::Acquire) {
+        return None;
+    }
+    let active = ACTIVE.read().ok()?;
+    if STOPPING.load(Ordering::Acquire) {
+        return None;
+    }
+    touch_activity();
+    let mut guard = engine_slot().lock().ok()?;
     if let Some(eng) = guard.as_ref() {
-        return Some(EngineUse { engine: Arc::clone(eng), _active: active });
+        return Some(EngineUse {
+            engine: Arc::clone(eng),
+            _active: active,
+        });
     }
     let root = CString::new("/").unwrap();
-    let cache = CString::new(default_cache_dir().to_string_lossy().as_bytes())
+    let cache = CString::new(cache_dir().as_os_str().as_encoded_bytes())
         .unwrap_or_else(|_| CString::new("/tmp/ifinder-search-index").unwrap());
     let logs = CString::new(default_log_dir().to_string_lossy().as_bytes())
         .unwrap_or_else(|_| CString::new("/tmp/ifinder-search-logs").unwrap());
-    let ptr = unsafe { rf_me_create(root.as_ptr(), cache.as_ptr(), logs.as_ptr()) };
+    let excl_owned: Vec<String> = excluded_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let c_excl: Vec<CString> = excl_owned
+        .iter()
+        .filter_map(|p| CString::new(p.as_str()).ok())
+        .collect();
+    let ptrs: Vec<*const c_char> = c_excl.iter().map(|s| s.as_ptr()).collect();
+    let ptr = unsafe {
+        rf_me_create(
+            root.as_ptr(),
+            cache.as_ptr(),
+            logs.as_ptr(),
+            ptrs.as_ptr(),
+            ptrs.len(),
+        )
+    };
     if !ptr.is_null() {
         let arc = Arc::new(EngineBox(ptr));
         *guard = Some(Arc::clone(&arc));
-        Some(EngineUse { engine: arc, _active: active })
+        LOADED.store(true, Ordering::Release);
+        drop(guard);
+        touch_activity();
+        ensure_reaper();
+        Some(EngineUse {
+            engine: arc,
+            _active: active,
+        })
     } else {
         None
     }
 }
 
-/// Gracefully shuts down the embedded engine and persists the index to disk.
-pub fn shutdown() {
-    STOPPING.store(true, std::sync::atomic::Ordering::Release);
-    let _idle = ACTIVE.write().unwrap();
-    let engine = engine_slot().lock().unwrap().take();
+/// Unloads the embedded engine to reclaim RAM while allowing future searches to restart it lazily.
+pub fn unload() {
+    let Ok(_idle) = ACTIVE.write() else { return };
+    let engine = engine_slot().lock().ok().and_then(|mut g| g.take());
+    LOADED.store(false, Ordering::Release);
     drop(engine);
 }
 
+/// Gracefully shuts down the embedded engine on process exit and persists the index to disk.
+pub fn shutdown() {
+    STOPPING.store(true, Ordering::Release);
+    unload();
+}
+
+/// Returns whether the embedded engine is currently loaded in memory.
+pub fn is_running() -> bool {
+    ENGINE
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .is_some_and(|g| g.is_some())
+}
+
+/// Nonblocking snapshot for UI rendering. Initialization may still be in progress.
+pub fn is_loaded() -> bool {
+    LOADED.load(Ordering::Acquire)
+}
+
+/// Stores excluded paths and forwards them to the engine ONLY if it is already running.
+/// Does NOT cold-start the engine.
 pub fn set_excluded_paths(paths: &[String]) {
-    let Some(eng) = ensure_started() else { return };
+    if let Ok(mut g) = excluded_slot().lock() {
+        *g = paths.to_vec();
+    }
+    let Some(eng) = get_if_started() else { return };
     let cstrings: Vec<CString> = paths
         .iter()
         .filter_map(|p| CString::new(p.as_str()).ok())
@@ -186,6 +340,7 @@ pub fn set_excluded_paths(paths: &[String]) {
 
 pub fn rebuild_index() -> bool {
     let Some(eng) = ensure_started() else { return false };
+    touch_activity();
     let root = CString::new("/").unwrap();
     unsafe { rf_me_rescan(eng.0, root.as_ptr()) };
     true
@@ -193,31 +348,34 @@ pub fn rebuild_index() -> bool {
 
 pub fn rebuild_content_index() -> bool {
     let Some(eng) = ensure_started() else { return false };
+    touch_activity();
     unsafe { rf_me_rebuild_content(eng.0) };
     true
 }
 
 pub fn compact_index() {
-    if let Some(slot) = ENGINE.get() {
-        if let Some(eng) = slot.lock().ok().and_then(|g| g.as_ref().map(Arc::clone)) {
-            unsafe { rf_me_compact(eng.0) };
-        }
+    if let Some(eng) = get_if_started() {
+        unsafe { rf_me_compact(eng.0) };
     }
 }
 
-pub fn status() -> EngineStatus {
+/// Returns engine status ONLY if already running (never cold-starts the engine).
+pub fn status_if_running() -> Option<EngineStatus> {
+    let eng = get_if_started()?;
     let mut raw = RfMeStatus::default();
-    if let Some(eng) = ensure_started() {
-        unsafe { rf_me_status(eng.0, &mut raw) };
-    }
-    EngineStatus {
+    unsafe { rf_me_status(eng.0, &mut raw) };
+    Some(EngineStatus {
         total_records: raw.total_records,
         live_records: raw.live_records,
         content_indexed: raw.content_indexed,
         is_scanning: raw.is_scanning,
         is_monitoring: raw.is_monitoring,
         is_syncing: raw.is_syncing,
-    }
+    })
+}
+
+pub fn status() -> EngineStatus {
+    status_if_running().unwrap_or_default()
 }
 
 unsafe extern "C" fn collect_hit(
@@ -244,7 +402,7 @@ unsafe extern "C" fn collect_hit(
     out.push(SearchHit {
         name: name_str,
         path: PathBuf::from(path_str),
-        is_dir: kind == 1,
+        is_dir: kind == 2, // MacEverything FileRecord: 1 = file, 2 = directory.
         size,
         modified_ms: mod_time_sec.saturating_mul(1000),
         snippet: snippet_str,
@@ -253,6 +411,7 @@ unsafe extern "C" fn collect_hit(
 
 pub fn search(query: &str, limit: u32, use_trigram: bool) -> Option<Vec<SearchHit>> {
     let eng = ensure_started()?;
+    touch_activity();
     let c_query = CString::new(query).ok()?;
     let mut hits = Vec::with_capacity(limit.min(512) as usize);
     let rc = unsafe {
@@ -270,6 +429,7 @@ pub fn search(query: &str, limit: u32, use_trigram: bool) -> Option<Vec<SearchHi
 
 pub fn search_content(query: &str, limit: u32) -> Option<Vec<SearchHit>> {
     let eng = ensure_started()?;
+    touch_activity();
     let c_query = CString::new(query).ok()?;
     let mut hits = Vec::with_capacity(limit.min(256) as usize);
     let rc = unsafe {
@@ -286,6 +446,7 @@ pub fn search_content(query: &str, limit: u32) -> Option<Vec<SearchHit>> {
 
 pub fn recent(limit: u32) -> Option<Vec<SearchHit>> {
     let eng = ensure_started()?;
+    touch_activity();
     let mut hits = Vec::with_capacity(limit.min(256) as usize);
     let rc = unsafe {
         rf_me_recent(
@@ -296,4 +457,23 @@ pub fn recent(limit: u32) -> Option<Vec<SearchHit>> {
         )
     };
     if rc < 0 { None } else { Some(hits) }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_and_directory_hits_keep_their_engine_type() {
+        let mut hits = Vec::<SearchHit>::new();
+        let ctx = (&mut hits as *mut Vec<SearchHit>).cast();
+        unsafe {
+            collect_hit(ctx, c"report.txt".as_ptr(), c"/docs/report.txt".as_ptr(), 1, 4, 0, std::ptr::null());
+            collect_hit(ctx, c"docs".as_ptr(), c"/docs".as_ptr(), 2, 0, 0, std::ptr::null());
+        }
+        assert_eq!(hits.len(), 2);
+        assert!(!hits[0].is_dir);
+        assert!(hits[1].is_dir);
+    }
 }

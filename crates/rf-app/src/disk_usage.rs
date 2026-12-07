@@ -418,6 +418,7 @@ impl Render for DiskUsageView {
         let folder_bg = if dark { hsla(0., 0., 1., 0.07) } else { hsla(0., 0., 0., 0.06) };
         let folder_head = if dark { hsla(0., 0., 1., 0.12) } else { hsla(0., 0., 0., 0.10) };
         let cells: Vec<(u32, Rect, bool, bool)> = self.layout(aw, ah).iter().map(|c| (c.id, c.rect, c.head, c.nested)).collect();
+        let has_head: std::collections::HashSet<u32> = cells.iter().filter(|&&(_, _, h, _)| h).map(|&(id, _, _, _)| id).collect();
         let t = self.tree.as_ref().expect("tree");
         let mut map = div().relative().size_full().overflow_hidden();
         for (i, &(id, r, head, nested)) in cells.iter().enumerate() {
@@ -464,7 +465,7 @@ impl Render for DiskUsageView {
                 cell = cell.p_1().text_xs().text_color(label_color).child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(t.name(id).to_string())).when(big, |d| {
                     d.child(div().overflow_hidden().whitespace_nowrap().opacity(0.8).child(format::size(t.weight(id, metric))))
                 });
-            } else if is_dir && !head && !cells.iter().any(|&(i2, _, h2, _)| h2 && i2 == id) && r.w > 44. && r.h > 20. {
+            } else if is_dir && !head && !has_head.contains(&id) && r.w > 44. && r.h > 20. {
                 // a folder without room for its children (or one inside another folder): just its name
                 cell = cell.p_1().text_xs().text_color(label_color).child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(t.name(id).to_string()));
             }

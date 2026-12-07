@@ -78,7 +78,53 @@ fn locales() {
     std::fs::write(dest, out).expect("write locales.rs");
 }
 
+fn quick_search_panel() {
+    use std::{env, path::PathBuf, process::Command};
+
+    let source = "native/QuickSearch.swift";
+    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86_64") => "x86_64",
+        _ => panic!("Unsupported macOS architecture"),
+    };
+    let sdk = Command::new("xcrun")
+        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .output()
+        .expect("locate macOS SDK");
+    assert!(sdk.status.success(), "xcrun could not find the macOS SDK");
+    let sdk = String::from_utf8(sdk.stdout).expect("SDK path");
+    let sdk = sdk.trim();
+    let object = out.join("QuickSearch.o");
+    let result = Command::new("xcrun")
+        .args(["--sdk", "macosx", "swiftc", "-sdk", sdk, "-target"])
+        .arg(format!("{arch}-apple-macosx13.0"))
+        .args(["-parse-as-library", "-emit-object", "-O", "-module-cache-path"])
+        .arg(out.join("swift-module-cache"))
+        .args([source, "-o"])
+        .arg(&object)
+        .status()
+        .expect("run Swift compiler for the search panel");
+    assert!(result.success(), "Could not compile the Swift search panel");
+    let result = Command::new("ar")
+        .arg("crs")
+        .arg(out.join("libifinder_search_panel.a"))
+        .arg(object)
+        .status()
+        .expect("archive Swift search panel");
+    assert!(result.success(), "Could not archive the Swift search panel");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-search=native={sdk}/usr/lib/swift");
+    println!("cargo:rustc-link-lib=static=ifinder_search_panel");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+}
+
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        quick_search_panel();
+    }
     build_info();
     locales();
 }

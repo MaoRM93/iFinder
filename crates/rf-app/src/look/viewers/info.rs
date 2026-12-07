@@ -115,6 +115,12 @@ fn is_drive_root(p: &Path) -> bool {
 impl InfoView {
     fn new(path: PathBuf, exists: bool, is_dir: bool, images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        cx.on_release(|v: &mut Self, cx| {
+            if let Some(img) = v.app_icon.take() {
+                cx.drop_image(img, None);
+            }
+        })
+        .detach();
         let entry = std::fs::metadata(&path).ok().map(|m| {
             let name = super::file_name(&path);
             let kind = if m.is_dir() { EntryKind::Dir } else { EntryKind::File };
