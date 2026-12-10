@@ -294,10 +294,28 @@ impl Drop for VolumeObserver {
 
 /// Unmount/eject the volume containing `path`. Never offer the startup volume.
 pub fn eject(path: &Path) -> anyhow::Result<()> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    eject_cancellable(path, &cancel)
+}
+
+/// Unmount/eject the volume containing `path`, sweeping macOS junk files (`.DS_Store` and
+/// magic-verified AppleDouble `._*`) beforehand when the disk cleanup preference is enabled
+/// and the volume is neither internal nor a Time Machine backup disk.
+pub fn eject_cancellable(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> anyhow::Result<()> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::NSURL;
+    use std::sync::atomic::Ordering;
     let drive = mount_of(path).ok_or_else(|| anyhow::anyhow!("Volume is no longer mounted"))?;
     anyhow::ensure!(drive.is_portable(), "This volume cannot be ejected");
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if clean_disk_junk_enabled() && volume_clean_policy(&drive.root).cleans_junk_files() {
+        let _ = clean_macos_junk_tree(&drive.root, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+    }
     let mount_path = std::ffi::CString::new(drive.root.as_os_str().as_bytes())?;
     objc2::rc::autoreleasepool(|_| {
         let url = unsafe {
@@ -305,6 +323,287 @@ pub fn eject(path: &Path) -> anyhow::Result<()> {
         };
         NSWorkspace::sharedWorkspace().unmountAndEjectDeviceAtURL_error(&url).map_err(|e| anyhow::anyhow!("{e}"))
     })
+}
+
+// ---------------------------------------------------------------- macOS disk junk & volume policy
+
+static CLEAN_DISK_JUNK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_clean_disk_junk(enabled: bool) {
+    CLEAN_DISK_JUNK.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn clean_disk_junk_enabled() -> bool {
+    CLEAN_DISK_JUNK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// RFC 1740 AppleDouble header magic (`0x00051607`).
+pub const APPLE_DOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+
+/// True when `path` is a regular `.DS_Store` file (never a folder or symlink).
+pub fn is_ds_store_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    if !name.eq_ignore_ascii_case(".ds_store") {
+        return false;
+    }
+    std::fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_file())
+}
+
+/// True when `path` is a regular `._*` file starting with the 4-byte RFC 1740 AppleDouble
+/// magic `0x00051607`. User files whose names merely start with `._` are never matched.
+pub fn is_apple_double_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Some(name) = path.file_name() else { return false };
+    let bytes = name.as_bytes();
+    if bytes.len() <= 2 || &bytes[..2] != b"._" {
+        return false;
+    }
+    let Ok(md) = std::fs::symlink_metadata(path) else { return false };
+    if !md.file_type().is_file() || md.len() < 4 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == APPLE_DOUBLE_MAGIC
+}
+
+/// True when `path` on disk is a Finder `.DS_Store` or a magic-verified AppleDouble `._*` file.
+pub fn is_macos_disk_junk(path: &Path) -> bool {
+    is_ds_store_file(path) || is_apple_double_file(path)
+}
+
+const TIME_MACHINE_MARKERS: &[&str] = &[
+    "backup_manifest.plist",
+    "Backups.backupdb",
+    "com.apple.TimeMachine.MachineID.plist",
+    ".com.apple.timemachine.donotpresent",
+    ".com.apple.TimeMachine.supported",
+    "tmbootpicker.efi",
+];
+
+fn is_time_machine_markers(root: &Path, mntfrom: &str) -> bool {
+    if root == Path::new("/") {
+        return false;
+    }
+    let root_s = root.to_string_lossy();
+    if root_s.contains("/.timemachine/")
+        || mntfrom.starts_with("com.apple.TimeMachine.")
+        || mntfrom.contains("TimeMachine")
+    {
+        return true;
+    }
+    TIME_MACHINE_MARKERS
+        .iter()
+        .any(|marker| std::fs::symlink_metadata(root.join(marker)).is_ok())
+}
+
+/// Whether `path` resides on a Time Machine backup volume (APFS, HFS+, or mounted sparsebundle).
+pub fn is_time_machine(path: &Path) -> bool {
+    let Some((root, mntfrom, _, _)) = statfs_existing(path) else { return false };
+    is_time_machine_markers(&root, &mntfrom)
+}
+
+fn statfs_existing(path: &Path) -> Option<(PathBuf, String, String, u32)> {
+    let existing = path
+        .ancestors()
+        .find(|p| !p.as_os_str().is_empty() && std::fs::symlink_metadata(p).is_ok())
+        .unwrap_or(Path::new("/"));
+    let c = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let root = PathBuf::from(std::ffi::OsStr::from_bytes(
+        unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) }.to_bytes(),
+    ));
+    let mntfrom = unsafe { CStr::from_ptr(st.f_mntfromname.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let fs = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    Some((root, mntfrom, fs, st.f_flags))
+}
+
+fn supports_native_xattr_at_root(root: &Path, fs: &str) -> bool {
+    const ATTR_VOL_INFO: u32 = 0x8000_0000;
+    const ATTR_VOL_CAPABILITIES: u32 = 0x0002_0000;
+    const VOL_CAPABILITIES_INTERFACES: usize = 1;
+    const VOL_CAP_INT_EXTENDED_ATTR: u32 = 0x0000_4000;
+
+    #[repr(C)]
+    struct VolCapsBuf {
+        length: u32,
+        capabilities: [u32; 4],
+        valid: [u32; 4],
+    }
+
+    if let Ok(c_root) = std::ffi::CString::new(root.as_os_str().as_bytes()) {
+        let mut al: libc::attrlist = unsafe { std::mem::zeroed() };
+        al.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+        al.volattr = ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES;
+        let mut buf: VolCapsBuf = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::getattrlist(
+                c_root.as_ptr(),
+                (&mut al as *mut libc::attrlist).cast(),
+                (&mut buf as *mut VolCapsBuf).cast(),
+                std::mem::size_of::<VolCapsBuf>(),
+                0,
+            )
+        };
+        if rc == 0 && (buf.valid[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_EXTENDED_ATTR) != 0 {
+            return (buf.capabilities[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_EXTENDED_ATTR) != 0;
+        }
+    }
+    matches!(fs, "apfs" | "hfs")
+}
+
+/// Whether the volume containing `path` stores extended attributes natively (without `._*` sidecars).
+pub fn supports_native_xattr(path: &Path) -> bool {
+    match statfs_existing(path) {
+        Some((root, _, fs, _)) => supports_native_xattr_at_root(&root, &fs),
+        None => true,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeCleanPolicy {
+    /// Internal volumes, read-only mounts, optical/RAM disks, and Time Machine volumes:
+    /// keep every file, extended attribute, and Trash behavior untouched.
+    PreserveAll,
+    /// External/portable APFS or HFS+ volumes (non-Time-Machine):
+    /// preserve all native extended attributes (`COPYFILE_METADATA`) and Trash, while cleaning
+    /// `.DS_Store` and stray AppleDouble `._*` files when disk cleanup is enabled.
+    AppleNativeExternal,
+    /// External/portable or network non-Apple volumes (exFAT, FAT32/msdos, NTFS, SMB…):
+    /// omit xattrs on copy when `!native_xattr` (`COPYFILE_STAT`), clean `.DS_Store` and
+    /// AppleDouble `._*`, and bypass `.Trashes` when deleting on removable drives.
+    CrossPlatformExternal { native_xattr: bool, removable: bool },
+}
+
+impl VolumeCleanPolicy {
+    pub fn cleans_junk_files(self) -> bool {
+        !matches!(self, Self::PreserveAll)
+    }
+
+    pub fn strips_xattrs_on_copy(self) -> bool {
+        matches!(self, Self::CrossPlatformExternal { native_xattr: false, .. })
+    }
+
+    pub fn bypasses_trash_on_delete(self) -> bool {
+        matches!(self, Self::CrossPlatformExternal { removable: true, .. })
+    }
+}
+
+fn classify_volume_policy(
+    root: &Path,
+    mntfrom: &str,
+    fs: &str,
+    flags: u32,
+    kind: DriveKind,
+    native_xattr: bool,
+) -> VolumeCleanPolicy {
+    if flags & (libc::MNT_RDONLY as u32) != 0 {
+        return VolumeCleanPolicy::PreserveAll;
+    }
+    if root == Path::new("/") || root.starts_with("/System/Volumes/") {
+        return VolumeCleanPolicy::PreserveAll;
+    }
+    if !matches!(kind, DriveKind::Removable | DriveKind::Network) {
+        return VolumeCleanPolicy::PreserveAll;
+    }
+    if is_time_machine_markers(root, mntfrom) {
+        return VolumeCleanPolicy::PreserveAll;
+    }
+    if matches!(fs, "apfs" | "hfs") {
+        return VolumeCleanPolicy::AppleNativeExternal;
+    }
+    VolumeCleanPolicy::CrossPlatformExternal {
+        native_xattr,
+        removable: kind == DriveKind::Removable,
+    }
+}
+
+/// Evaluates how macOS metadata and junk files should be handled on the volume containing `path`.
+pub fn volume_clean_policy(path: &Path) -> VolumeCleanPolicy {
+    let Some((root, mntfrom, fs, flags)) = statfs_existing(path) else {
+        return VolumeCleanPolicy::PreserveAll;
+    };
+    let kind = mounted_kind(&root, kind_of(&fs, flags));
+    let native_xattr = supports_native_xattr_at_root(&root, &fs);
+    classify_volume_policy(&root, &mntfrom, &fs, flags, kind, native_xattr)
+}
+
+/// Whether deleting `path` should bypass `/Volumes/<USB>/.Trashes` and perform a confirmed
+/// permanent delete to immediately release space on cross-platform removable USB media.
+pub fn bypass_trash_on_delete(path: &Path) -> bool {
+    clean_disk_junk_enabled() && volume_clean_policy(path).bypasses_trash_on_delete()
+}
+
+/// Removes `.DS_Store` and magic-verified AppleDouble `._*` files directly inside `dir` (non-recursive).
+pub fn clean_macos_junk_in_dir_shallow(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if is_macos_disk_junk(&p) && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Recursively removes `.DS_Store` and magic-verified AppleDouble `._*` files under `root`,
+/// skipping system-protected indexing/journal directories and never following symlinks.
+pub fn clean_macos_junk_tree(root: &Path, cancel: &std::sync::atomic::AtomicBool) -> usize {
+    use std::sync::atomic::Ordering;
+    const SKIP_ROOT_DIRS: &[&str] = &[
+        ".Spotlight-V100",
+        ".fseventsd",
+        ".DocumentRevisions-V100",
+        ".TemporaryItems",
+        "System Volume Information",
+    ];
+
+    let mut removed = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    let mut trash_dirs = Vec::new();
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            let p = entry.path();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let name = entry.file_name();
+                let name_s = name.to_string_lossy();
+                if dir == root && SKIP_ROOT_DIRS.iter().any(|s| name_s.eq_ignore_ascii_case(s)) {
+                    continue;
+                }
+                if name_s == ".Trashes" || dir.ends_with(".Trashes") {
+                    trash_dirs.push(p.clone());
+                }
+                stack.push(p);
+            } else if ft.is_file() && is_macos_disk_junk(&p) && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    // Prune `.Trashes/<uid>` and `.Trashes` only if they hold zero user files (completely empty).
+    trash_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for td in trash_dirs {
+        let _ = std::fs::remove_dir(&td);
+    }
+    removed
 }
 
 /// Whether `path` is on removable media (an external disk or a mounted image).
@@ -406,5 +705,107 @@ mod tests {
     fn cached_kernel_snapshot_includes_the_startup_volume() {
         let drives = drives_from_mounts(&mount_snapshot());
         assert_eq!(drives.first().map(|d| d.root.as_path()), Some(Path::new("/")));
+    }
+
+    #[test]
+    fn apple_double_magic_and_ds_store_detection_spare_real_user_files() {
+        let dir = std::env::temp_dir().join(format!("rf-mac-junk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".Trashes/501")).unwrap();
+        std::fs::create_dir_all(dir.join(".Spotlight-V100")).unwrap();
+
+        let ds = dir.join(".DS_Store");
+        let ad = dir.join("sub/._photo.jpg");
+        let trash_ds = dir.join(".Trashes/501/.DS_Store");
+        let spotlight_ad = dir.join(".Spotlight-V100/._index");
+        let real_dot_under = dir.join("sub/._config.json");
+        let gitignore = dir.join(".gitignore");
+
+        std::fs::write(&ds, b"\x00\x00\x00\x01Bud1test").unwrap();
+        std::fs::write(&ad, [0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00]).unwrap();
+        std::fs::write(&trash_ds, b"").unwrap();
+        std::fs::write(&spotlight_ad, [0x00, 0x05, 0x16, 0x07, 1, 2, 3, 4]).unwrap();
+        std::fs::write(&real_dot_under, b"{\"keep\":true}").unwrap();
+        std::fs::write(&gitignore, b"target/\n").unwrap();
+
+        assert!(is_macos_disk_junk(&ds));
+        assert!(is_macos_disk_junk(&ad));
+        assert!(!is_macos_disk_junk(&real_dot_under), "non-AppleDouble ._ file must be spared");
+        assert!(!is_macos_disk_junk(&gitignore));
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let removed = clean_macos_junk_tree(&dir, &cancel);
+        assert_eq!(removed, 3);
+        assert!(!ds.exists());
+        assert!(!ad.exists());
+        assert!(!dir.join(".Trashes").exists(), "empty .Trashes pruned after junk removal");
+        assert!(spotlight_ad.exists(), "protected Spotlight root directory skipped");
+        assert!(real_dot_under.exists(), "user ._config.json preserved");
+        assert!(gitignore.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volume_policy_preserves_apfs_attributes_and_time_machine_volumes() {
+        let tm_apfs = std::env::temp_dir().join(format!("rf-mac-tm-apfs-{}", std::process::id()));
+        let tm_hfs = std::env::temp_dir().join(format!("rf-mac-tm-hfs-{}", std::process::id()));
+        let plain_ext = std::env::temp_dir().join(format!("rf-mac-ext-{}", std::process::id()));
+        for d in [&tm_apfs, &tm_hfs, &plain_ext] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(tm_apfs.join("backup_manifest.plist"), b"plist").unwrap();
+        std::fs::create_dir(tm_hfs.join("Backups.backupdb")).unwrap();
+
+        // Internal root -> PreserveAll
+        assert_eq!(
+            classify_volume_policy(Path::new("/"), "/dev/disk3s1", "apfs", 0, DriveKind::Fixed, true),
+            VolumeCleanPolicy::PreserveAll
+        );
+        // Time Machine APFS / HFS+ / snapshot -> PreserveAll
+        assert_eq!(
+            classify_volume_policy(&tm_apfs, "/dev/disk4s2", "apfs", 0, DriveKind::Removable, true),
+            VolumeCleanPolicy::PreserveAll
+        );
+        assert_eq!(
+            classify_volume_policy(&tm_hfs, "/dev/disk5s2", "hfs", 0, DriveKind::Removable, true),
+            VolumeCleanPolicy::PreserveAll
+        );
+        assert_eq!(
+            classify_volume_policy(
+                Path::new("/Volumes/.timemachine/UUID/2026-12-07.backup"),
+                "com.apple.TimeMachine.2026-12-07@/dev/disk4s2",
+                "apfs",
+                0,
+                DriveKind::Removable,
+                true,
+            ),
+            VolumeCleanPolicy::PreserveAll
+        );
+        // Read-only external -> PreserveAll
+        assert_eq!(
+            classify_volume_policy(&plain_ext, "/dev/disk6s1", "exfat", libc::MNT_RDONLY as u32, DriveKind::Removable, false),
+            VolumeCleanPolicy::PreserveAll
+        );
+        // External APFS SSD (non-TM) -> keeps xattrs & Trash, cleans junk
+        let apfs_ext = classify_volume_policy(&plain_ext, "/dev/disk7s1", "apfs", 0, DriveKind::Removable, true);
+        assert_eq!(apfs_ext, VolumeCleanPolicy::AppleNativeExternal);
+        assert!(apfs_ext.cleans_junk_files());
+        assert!(!apfs_ext.strips_xattrs_on_copy(), "APFS attributes must be preserved");
+        assert!(!apfs_ext.bypasses_trash_on_delete(), "APFS external keeps native Trash");
+
+        // Removable exFAT / FAT32 USB -> strips xattrs, cleans junk, bypasses .Trashes
+        let usb_exfat = classify_volume_policy(&plain_ext, "/dev/disk8s1", "exfat", 0, DriveKind::Removable, false);
+        assert_eq!(usb_exfat, VolumeCleanPolicy::CrossPlatformExternal { native_xattr: false, removable: true });
+        assert!(usb_exfat.cleans_junk_files());
+        assert!(usb_exfat.strips_xattrs_on_copy());
+        assert!(usb_exfat.bypasses_trash_on_delete());
+
+        assert!(supports_native_xattr(Path::new("/")));
+        for d in [&tm_apfs, &tm_hfs, &plain_ext] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

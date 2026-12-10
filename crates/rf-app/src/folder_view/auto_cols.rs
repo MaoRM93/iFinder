@@ -28,10 +28,14 @@ use super::FolderView;
 use crate::icons;
 use crate::t;
 
-/// The width of a column until somebody drags it: modified, created, type, size, tags, git, sync, in the order of
-/// `FolderView::col_widths`. They are `ColumnPrefs::default()`'s (a test holds the two together).
-pub(super) const STOCK_W: [f32; 7] = [150., 150., 150., 100., 130., 120., 150.];
-/// The columns measured here. The sync column (an icon and a state that few folders have) keeps its stored width.
+/// The default relative ratio (share of table width) of a column until somebody drags it:
+/// modified, created, type, size, tags, git, sync, in the order of `FolderView::col_widths`.
+/// They match `ColumnPrefs::default()` (enforced by a unit test).
+pub(super) const STOCK_RATIOS: [f64; 7] = [0.21, 0.21, 0.13, 0.11, 0.15, 0.14, 0.14];
+pub(super) const MIN_RATIO: f64 = 0.04;
+pub(super) const MAX_RATIO: f64 = 0.70;
+pub(super) const MIN_COL_PX: f32 = 70.;
+/// The columns measured here. The sync column (an icon and a state that few folders have) keeps its stored ratio.
 const MEASURED: [bool; 7] = [true, true, true, true, true, true, false];
 
 /// A cell's and a heading's own padding (`px_2` on both sides).
@@ -54,35 +58,57 @@ pub(super) fn fit(content: f32, heading: f32, air: f32) -> f32 {
     ((content + air).max(heading + ARROW) + PAD).ceil().clamp(NARROWEST, WIDEST)
 }
 
-/// Whether the column at `ix` (of `FolderView::col_widths`) is automatic, from its stored width. Pure.
-pub(super) fn automatic(ix: usize, stored: f32) -> bool {
-    ix < STOCK_W.len() && MEASURED[ix] && stored == STOCK_W[ix]
+/// Clamps a ratio into the valid range and rounds to 4 decimal places. Pure.
+pub(super) fn round_ratio(ratio: f64) -> f64 {
+    ((ratio.clamp(MIN_RATIO, MAX_RATIO) * 10_000.0).round()) / 10_000.0
 }
 
-/// The width to store for a column the user dragged to `width`: never the stock width itself, which means "automatic". Pure.
-pub(super) fn kept(ix: usize, width: f32) -> u16 {
-    let w = width.round();
-    (if automatic(ix, w) { w + 1. } else { w }) as u16
+/// Whether the column at `ix` (of `FolderView::col_widths`) is automatic, from its stored ratio. Pure.
+pub(super) fn automatic(ix: usize, stored_ratio: f64) -> bool {
+    ix < STOCK_RATIOS.len() && MEASURED[ix] && (stored_ratio - STOCK_RATIOS[ix]).abs() < 1e-6
+}
+
+/// The relative ratio to store for a column the user dragged to `width_px` inside `table_width`:
+/// never the stock ratio itself, which means "automatic". Pure.
+pub(super) fn kept_ratio(ix: usize, width_px: f32, table_width: f32) -> f64 {
+    let r = round_ratio(f64::from(width_px) / f64::from(table_width.max(320.)));
+    if automatic(ix, r) {
+        if r + 0.0001 <= MAX_RATIO {
+            round_ratio(r + 0.0001)
+        } else {
+            round_ratio(r - 0.0001)
+        }
+    } else {
+        r
+    }
 }
 
 /// What this listing's automatic columns measure.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct AutoCols {
-    /// The measured width per column (`None`: not measured, the stored width holds).
+    /// The measured minimum readable width per column (`None`: not measured).
     pub w: [Option<f32>; 7],
     /// Some item of this folder has a tag: the tag column has something to show.
     pub tags_any: bool,
 }
 
 impl AutoCols {
-    /// The stored widths with every automatic column at its measured width. Pure.
-    pub(super) fn apply(&self, mut stored: [f32; 11]) -> [f32; 11] {
-        for ix in 0..STOCK_W.len() {
-            if let (true, Some(w)) = (automatic(ix, stored[ix]), self.w[ix]) {
-                stored[ix] = w;
+    /// Resolves stored relative ratios into pixel widths for a table of `table_width` pixels.
+    /// Every column scales proportionally with `table_width`; untouched automatic columns also
+    /// keep a readability floor from their measured content on narrow windows. Pure.
+    pub(super) fn resolve(&self, ratios: [f64; 11], table_width: f32) -> [f32; 11] {
+        let tw = table_width.max(320.);
+        let mut out = [0.0f32; 11];
+        for ix in 0..11 {
+            let proportional = (ratios[ix].clamp(MIN_RATIO, MAX_RATIO) as f32 * tw).round();
+            if automatic(ix, ratios[ix]) {
+                let floor = self.w[ix].unwrap_or(MIN_COL_PX).max(MIN_COL_PX);
+                out[ix] = proportional.max(floor);
+            } else {
+                out[ix] = proportional.max(MIN_COL_PX);
             }
         }
-        stored
+        out
     }
 }
 
@@ -227,13 +253,13 @@ impl FolderView {
 mod tests {
     use std::sync::Arc;
 
-    use super::{AIR, ARROW, AutoCols, KINDS, Kinds, NARROWEST, PAD, STOCK_W, WIDEST, automatic, fit, kept, kinds};
+    use super::{AIR, ARROW, AutoCols, KINDS, Kinds, MIN_COL_PX, NARROWEST, PAD, STOCK_RATIOS, WIDEST, automatic, fit, kept_ratio, kinds};
 
     #[test]
-    fn the_stock_widths_are_the_settings_defaults() {
+    fn the_stock_ratios_are_the_settings_defaults() {
         let d = crate::settings::ColumnPrefs::default();
-        let stored: Vec<f32> = d.widths.iter().chain(d.extra_widths.iter()).map(|w| f32::from(*w)).collect();
-        assert_eq!(stored, STOCK_W, "a column is automatic while its stored width is the default one: the two lists must agree");
+        let stored: Vec<f64> = d.width_ratios.iter().chain(d.extra_ratios.iter()).copied().collect();
+        assert_eq!(stored, STOCK_RATIOS, "a column is automatic while its stored ratio is the default one: the two lists must agree");
     }
 
     #[test]
@@ -251,25 +277,34 @@ mod tests {
     }
 
     #[test]
-    fn a_dragged_column_keeps_its_width_and_only_the_stock_width_is_automatic() {
-        let auto = AutoCols { w: [Some(135.), Some(135.), Some(112.), Some(98.), Some(90.), Some(110.), Some(77.)], tags_any: true };
-        let mut stored = [150., 150., 150., 100., 130., 120., 150., 240., 130., 140., 90.];
-        assert_eq!(auto.apply(stored), [135., 135., 112., 98., 90., 110., 150., 240., 130., 140., 90.], "all automatic but sync and the commit columns");
-        stored[2] = 220.; // the user widened the type column
-        assert_eq!(auto.apply(stored)[2], 220.);
-        assert_eq!(auto.apply(stored)[0], 135., "the others stay automatic");
-        // nothing measured (no listing yet): the stored widths
-        assert_eq!(AutoCols::default().apply(stored), stored);
+    fn columns_scale_proportionally_on_large_screens_and_respect_dragged_ratios() {
+        let auto = AutoCols { w: [Some(155.), Some(155.), Some(90.), Some(84.), Some(90.), Some(110.), Some(77.)], tags_any: true };
+        let mut ratios = [0.21, 0.21, 0.13, 0.11, 0.15, 0.14, 0.14, 0.26, 0.15, 0.16, 0.10];
+        // Narrow window: untouched columns never clip below their measured readability floor
+        let narrow = auto.resolve(ratios, 600.);
+        assert_eq!(narrow[0], 155.);
+        assert_eq!(narrow[2], 90.);
+        assert_eq!(narrow[3], 84.);
+        // Wide / 4K window: columns expand proportionally instead of crowding the right edge
+        let wide = auto.resolve(ratios, 2200.);
+        assert_eq!(wide[0], (0.21 * 2200.0f32).round());
+        assert_eq!(wide[2], (0.13 * 2200.0f32).round());
+        assert_eq!(wide[3], (0.11 * 2200.0f32).round());
+        // Dragged column keeps its relative ratio across window resizes (even narrower than auto floor)
+        ratios[0] = 0.12;
+        assert_eq!(auto.resolve(ratios, 1000.)[0], 120.);
+        assert_eq!(auto.resolve(ratios, 2200.)[0], 264.);
+        assert_eq!(auto.resolve(ratios, 400.)[0], MIN_COL_PX);
     }
 
     #[test]
-    fn a_drag_that_ends_on_the_stock_width_is_still_a_width_of_the_users() {
-        assert_eq!(kept(0, 150.), 151);
-        assert_eq!(kept(3, 99.6), 101, "rounded first: 100 is the size column's stock width");
-        assert_eq!(kept(0, 180.4), 180);
-        assert_eq!(kept(6, 150.), 150, "the sync column is never automatic");
-        assert_eq!(kept(7, 240.), 240, "nor are the commit columns");
-        assert!(automatic(2, 150.) && !automatic(2, 151.) && !automatic(6, 150.) && !automatic(9, 140.));
+    fn a_drag_that_ends_on_the_stock_ratio_is_still_a_ratio_of_the_users() {
+        assert_eq!(kept_ratio(0, 210., 1000.), 0.2101);
+        assert_eq!(kept_ratio(3, 110., 1000.), 0.1101, "0.11 is the size column's stock ratio");
+        assert_eq!(kept_ratio(0, 250., 1000.), 0.25);
+        assert_eq!(kept_ratio(6, 140., 1000.), 0.14, "the sync column is never automatic");
+        assert_eq!(kept_ratio(7, 260., 1000.), 0.26, "nor are the commit columns");
+        assert!(automatic(2, 0.13) && !automatic(2, 0.1301) && !automatic(6, 0.14) && !automatic(9, 0.16));
     }
 
     #[test]

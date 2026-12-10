@@ -61,8 +61,16 @@ fn unsupported(what: &str) -> String {
 
 /// The member's name: for ZIP names without the UTF-8 flag, decoded with the user's legacy
 /// OEM code page (what Explorer does) instead of rarchive's code page 437.
-pub(crate) fn display_name(e: &rarchive::Entry) -> String {
-    names::entry_name(&e.raw_name, Cow::Borrowed(&e.name)).into_owned()
+pub(crate) fn zip_encoding(entries: &[rarchive::Entry]) -> Option<&'static encoding_rs::Encoding> {
+    let mut sample = names::ZipNameSample::default();
+    for e in entries.iter().take(256) {
+        sample.add(&e.raw_name, &e.name);
+    }
+    sample.encoding()
+}
+
+pub(crate) fn display_name(e: &rarchive::Entry, encoding: Option<&'static encoding_rs::Encoding>) -> String {
+    names::entry_name_with(&e.raw_name, Cow::Borrowed(&e.name), encoding).into_owned()
 }
 
 /// Modification time: the absolute one when stored, else the DOS local time.
@@ -80,9 +88,11 @@ struct Shared<'a> {
     dest: &'a Path,
     only: &'a crate::Only,
     done: AtomicU64,
+    encoding: Option<&'static encoding_rs::Encoding>,
     cancel: AtomicBool,
     stats: Mutex<ExtractStats>,
-    current: Mutex<String>,
+    current: Mutex<(String, u64, u64, u64)>,
+    next_entry: AtomicU64,
     /// The first error a writer hit (its own: disk full, cancelled, …).
     error: Mutex<Option<anyhow::Error>>,
 }
@@ -98,6 +108,7 @@ struct OpenFile {
     target: PathBuf,
     mtime: Option<std::time::SystemTime>,
     written: u64,
+    entry_id: u64,
 }
 
 impl DiskSink<'_> {
@@ -125,7 +136,7 @@ impl rarchive::Sink for DiskSink<'_> {
     fn begin(&mut self, e: &rarchive::Entry) -> io::Result<bool> {
         self.check_cancel()?;
         let _io = IoPriority::raise();
-        let name = display_name(e);
+        let name = display_name(e, self.sh.encoding);
         let rel = match sanitize(&name) {
             Ok(Some(r)) => r,
             Ok(None) => return Ok(false),
@@ -175,8 +186,9 @@ impl rarchive::Sink for DiskSink<'_> {
         if target != wanted {
             self.sh.stats.lock().unwrap().renamed += 1;
         }
-        *self.sh.current.lock().unwrap() = name;
-        self.open = Some(OpenFile { w: BufWriter::with_capacity(1 << 20, file), target, mtime: mtime(e), written: 0 });
+        let entry_id = self.sh.next_entry.fetch_add(1, Ordering::Relaxed);
+        *self.sh.current.lock().unwrap() = (name, entry_id, 0, e.size);
+        self.open = Some(OpenFile { w: BufWriter::with_capacity(1 << 20, file), target, mtime: mtime(e), written: 0, entry_id });
         Ok(true)
     }
 
@@ -192,6 +204,10 @@ impl rarchive::Sink for DiskSink<'_> {
             return Err(self.fail(anyhow::Error::new(x).context(format!("Yazılamadı: {target}"))));
         }
         o.written += b.len() as u64;
+        let mut current = self.sh.current.lock().unwrap();
+        if current.1 == o.entry_id {
+            current.2 = o.written;
+        }
         Ok(())
     }
 
@@ -248,9 +264,10 @@ pub(crate) fn extract(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
     // Validate every name before writing anything.
+    let encoding = zip_encoding(a.entries());
     let mut total = 0u64;
     for e in a.entries() {
-        let rel = sanitize(&display_name(e))?;
+        let rel = sanitize(&display_name(e, encoding))?;
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
             total = total.saturating_add(e.size);
         }
@@ -260,15 +277,18 @@ pub(crate) fn extract(
         dest,
         only,
         done: AtomicU64::new(0),
+        encoding,
         // a cancel that is already pending stops the first member
         cancel: AtomicBool::new(cancelled()),
         stats: Mutex::new(ExtractStats::default()),
-        current: Mutex::new(String::new()),
+        current: Mutex::new((String::new(), 0, 0, 0)),
+        next_entry: AtomicU64::new(1),
         error: Mutex::new(None),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
-        let current = sh.current.lock().unwrap().clone();
-        progress(Progress { done_bytes: sh.done.load(Ordering::Relaxed), total_bytes: total, current });
+        let (current, entry, done, size) = sh.current.lock().unwrap().clone();
+        progress(Progress { done_bytes: sh.done.load(Ordering::Relaxed), total_bytes: total, current,
+            entry_bytes: (entry != 0).then_some((done, size)) });
     };
     let result = std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -296,7 +316,7 @@ pub(crate) fn extract(
         }
         return Err(map_err(e));
     }
-    *sh.current.lock().unwrap() = String::new();
+    *sh.current.lock().unwrap() = (String::new(), 0, 0, 0);
     report(progress, &sh);
     Ok(sh.stats.into_inner().unwrap())
 }

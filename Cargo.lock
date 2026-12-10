@@ -6137,15 +6137,19 @@ name = "rf-archive"
 version = "101.0.0"
 dependencies = [
  "anyhow",
+ "chardetng",
  "crc32fast",
+ "encoding_rs",
  "flate2",
  "hadris-fs",
  "hadris-io",
  "hadris-iso",
  "hadris-storage",
  "hadris-udf",
+ "icu_normalizer",
  "libc",
  "rarchive",
+ "tempfile",
  "zip",
  "zstd",
 ]
@@ -6207,6 +6211,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "zip",
 ]

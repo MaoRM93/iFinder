@@ -2905,7 +2905,7 @@ impl Workspace {
             .flex_1()
             .min_w(px(if native { 88. } else { 140. }))
             .h(px(36.))
-            .ml_1()
+            .when(!native, |d| d.ml_1())
             .pl_2()
             .pr_1()
             .gap_1()

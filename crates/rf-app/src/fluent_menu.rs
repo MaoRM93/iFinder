@@ -925,7 +925,16 @@ impl MenuView {
                             m.hover_row(level, ix, false, cx)
                         }
                     }))
-                    .when(enabled, |d| d.on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx))))
+                    .when(enabled && self.popup.is_some() && level > 0, |d| {
+                        // A submenu panel can receive the press before it becomes key.
+                        // Dispatch the command before the focus transition can close the panel.
+                        d.on_mouse_down(MouseButton::Left, cx.listener(move |m, _, window, cx| {
+                            m.activate(level, ix, window, cx);
+                        }))
+                    })
+                    .when(enabled && (self.popup.is_none() || level == 0), |d| {
+                        d.on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx)))
+                    })
                     .child(content)
                     .into_any_element()
             }

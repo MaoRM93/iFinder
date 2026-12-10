@@ -11,6 +11,10 @@ flate2.workspace = true
 zstd.workspace = true
 crc32fast.workspace = true
 zip.workspace = true
+chardetng = "0.1"
+encoding_rs = "0.8"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+tempfile = "3.27"
 # our archive engine (crates.io/crates/rarchive, github.com/gelenmedya/rarchive)
 rarchive = "0.1"
 hadris-iso.workspace = true

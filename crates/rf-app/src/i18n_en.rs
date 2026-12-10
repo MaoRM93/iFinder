@@ -369,7 +369,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Diğer seçenekleri göster", "Show more options"),
     ("Gruplandır", "Group by"),
     ("Kes  (Ctrl+X)", "Cut  (Ctrl+X)"),
-    ("Kısayol oluştur", "Create shortcut"),
+    ("Kısayol oluştur", "Send Shortcut to Desktop"),
     ("Kısayol yapıştır", "Paste shortcut"),
     ("Kopyala  (Ctrl+C)", "Copy  (Ctrl+C)"),
     ("Öğe yolunu kopyala", "Copy item path"),

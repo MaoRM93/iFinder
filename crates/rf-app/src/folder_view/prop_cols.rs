@@ -176,9 +176,9 @@ pub(super) struct PropState {
     plan_key: Option<(usize, usize, u64, u64, u64)>,
     plan_names: Vec<Arc<str>>,
     catalog_asked: HashSet<String>,
-    /// Column resize in progress: (column, mouse x at start, width at start), and the live widths.
-    drag: Option<(usize, f32, u16)>,
-    live: Option<Vec<u16>>,
+    /// Column resize in progress: (column, mouse x at start, width px at start), and the live relative ratios.
+    drag: Option<(usize, f32, f32)>,
+    live: Option<Vec<f64>>,
     save_gen: u64,
     sort: Option<PropSort>,
     group: Option<PropGroup>,
@@ -234,7 +234,7 @@ impl FolderView {
         }
     }
 
-    /// The chosen columns (with the widths of a drag in progress); empty, without any allocation, when
+    /// The chosen columns (with the relative ratios of a drag in progress); empty, without any allocation, when
     /// none is chosen.
     fn props_chosen(&self, cx: &App) -> ChosenColumns {
         let s = &cx.global::<crate::settings::Settings>().columns.properties;
@@ -243,22 +243,24 @@ impl FolderView {
         }
         let mut c = ChosenColumns::from_setting(s);
         if let Some(live) = &self.props.live {
-            for (i, w) in live.iter().enumerate() {
-                c.set_width(i, *w);
+            for (i, r) in live.iter().enumerate() {
+                c.set_ratio(i, *r);
             }
         }
         c
     }
 
-    /// The chosen columns that fit the pane (the name keeps 180 px), with their place in the list.
-    fn props_visible(&self, cx: &App) -> Vec<(usize, ChosenColumn)> {
+    /// The chosen columns that fit the pane (the name keeps 180 px), with their place in the list and pixel width.
+    fn props_visible(&self, cx: &App) -> Vec<(usize, ChosenColumn, f32)> {
         let chosen = self.props_chosen(cx);
         if chosen.is_empty() {
             return Vec::new();
         }
-        let room = f32::from(self.content_width) - 180. - 24. - self.gutter();
-        let n = pc::fit_count(chosen.iter().map(|c| c.width), room);
-        chosen.iter().take(n).cloned().enumerate().collect()
+        let table_w = self.table_width();
+        let room = self.table_width() - 180. - 4.;
+        let widths: Vec<f32> = chosen.iter().map(|c| c.pixel_width(table_w)).collect();
+        let n = pc::fit_count(widths.iter().copied(), room);
+        chosen.iter().take(n).cloned().zip(widths).enumerate().map(|(ix, (c, w))| (ix, c, w)).collect()
     }
 
     /// Pixels the visible property columns take; the fixed columns share what is left.
@@ -266,7 +268,7 @@ impl FolderView {
         if cx.global::<crate::settings::Settings>().columns.properties.is_empty() {
             return 0.;
         }
-        self.props_visible(cx).iter().map(|(_, c)| f32::from(c.width)).sum()
+        self.props_visible(cx).iter().map(|(_, _, w)| *w).sum()
     }
 
     /// The header cells of the property columns: a label, an arrow when the list is sorted by it, a
@@ -274,7 +276,7 @@ impl FolderView {
     pub(super) fn props_header_cells(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let vis = self.props_visible(cx);
         let mut out = Vec::with_capacity(vis.len());
-        for (ix, col) in vis {
+        for (ix, col, width_px) in vis {
             let name: Arc<str> = Arc::from(col.name.as_str());
             let right = kind_of(&col.name) == PropKind::Number;
             let sorted = self.props.sort.as_ref().filter(|s| *s.name == *name).map(|s| s.dir);
@@ -288,7 +290,7 @@ impl FolderView {
                     .px_2()
                     .gap_1()
                     .items_center()
-                    .w(px(f32::from(col.width)))
+                    .w(px(width_px))
                     .flex_shrink_0()
                     .rounded(theme::RADIUS_SM)
                     .cursor_pointer()
@@ -313,7 +315,11 @@ impl FolderView {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    let cur = this.props_chosen(cx).get(ix).map_or(pc::DEFAULT_WIDTH, |c| c.width);
+                                    let table_w = this.table_width();
+                                    let cur = this.props_chosen(cx).get(ix).map_or_else(
+                                        || (pc::DEFAULT_RATIO as f32 * table_w).round().max(f32::from(pc::MIN_WIDTH)),
+                                        |c| c.pixel_width(table_w),
+                                    );
                                     this.props.drag = Some((ix, f32::from(ev.position.x), cur));
                                 }),
                             )
@@ -328,15 +334,21 @@ impl FolderView {
     /// The mouse moves while a property column's edge is dragged.
     pub(super) fn props_drag_move(&mut self, e: &DragMoveEvent<PropResize>, cx: &mut Context<Self>) {
         let Some((ix, sx, sw)) = self.props.drag else { return };
-        let mut widths: Vec<u16> = self.props_chosen(cx).iter().map(|c| c.width).collect();
-        let Some(cur) = widths.get(ix).copied() else { return };
+        let table_w = self.table_width();
+        let chosen = self.props_chosen(cx);
+        let mut ratios: Vec<f64> = chosen.iter().map(|c| c.ratio).collect();
+        let Some(col) = chosen.get(ix) else { return };
+        let cur_px = col.pixel_width(table_w);
         // no wider than the room left: a column that no longer fits is hidden
-        let most = (f32::from(cur) + self.spare_width(cx)).clamp(f32::from(cur).min(600.), 600.);
-        widths[ix] = (f32::from(sw) - (f32::from(e.event.position.x) - sx)).clamp(70., most.max(70.)).round() as u16;
-        if self.props.live.as_ref().is_some_and(|cur| cur.get(ix) == Some(&widths[ix])) {
+        let cap = (table_w * pc::MAX_RATIO as f32).round();
+        let most = (cur_px + self.spare_width(cx)).min(cap).max(f32::from(pc::MIN_WIDTH));
+        let new_px = (sw - (f32::from(e.event.position.x) - sx)).clamp(f32::from(pc::MIN_WIDTH), most).round();
+        let new_ratio = pc::round_ratio(f64::from(new_px) / f64::from(table_w));
+        if (ratios[ix] - new_ratio).abs() < 1e-6 {
             return;
         }
-        self.props.live = Some(widths);
+        ratios[ix] = new_ratio;
+        self.props.live = Some(ratios);
         self.props.save_gen += 1;
         let generation = self.props.save_gen;
         cx.spawn(async move |this, cx| {
@@ -346,11 +358,11 @@ impl FolderView {
                     return;
                 }
                 v.props.drag = None;
-                if let Some(widths) = v.props.live.take() {
+                if let Some(ratios) = v.props.live.take() {
                     crate::settings::update(cx, move |s| {
                         let mut c = ChosenColumns::from_setting(&s.columns.properties);
-                        for (i, w) in widths.iter().enumerate() {
-                            c.set_width(i, *w);
+                        for (i, r) in ratios.iter().enumerate() {
+                            c.set_ratio(i, *r);
                         }
                         s.columns.properties = c.to_setting();
                     });
@@ -369,7 +381,7 @@ impl FolderView {
         if vis.is_empty() {
             return None;
         }
-        Some(PropRowCtx { cols: vis.into_iter().map(|(_, c)| (Arc::from(c.name.as_str()), c.width)).collect() })
+        Some(PropRowCtx { cols: vis.into_iter().map(|(_, c, w)| (Arc::from(c.name.as_str()), w)).collect() })
     }
 
     /// The cells of one row: the text of each value that has arrived, nothing for the others.
@@ -386,7 +398,7 @@ impl FolderView {
                 };
                 let right = kind_of(name) == PropKind::Number;
                 div()
-                    .w(px(f32::from(*width)))
+                    .w(px(*width))
                     .flex_shrink_0()
                     .px_2()
                     .flex()
@@ -867,7 +879,7 @@ impl FolderView {
                         let name = name.clone();
                         crate::settings::update(cx, move |s| {
                             let mut c = ChosenColumns::from_setting(&s.columns.properties);
-                            c.toggle(&name, pc::DEFAULT_WIDTH);
+                            c.toggle(&name, pc::DEFAULT_RATIO);
                             s.columns.properties = c.to_setting();
                         })
                     })
@@ -900,9 +912,9 @@ impl FolderView {
     }
 }
 
-/// What the rows need to draw the property cells: the shown columns (name, width).
+/// What the rows need to draw the property cells: the shown columns (name, width in px).
 pub(super) struct PropRowCtx {
-    cols: Vec<(Arc<str>, u16)>,
+    cols: Vec<(Arc<str>, f32)>,
 }
 
 // ------------------------------------------------------------------ the background job

@@ -10,7 +10,7 @@
 //! |---|---|---|---|---|
 //! | zip | yes | yes (deflate / store) | yes (raw copy of untouched entries) | read ZipCrypto + AES; write AES-256 |
 //! | 7z | yes | yes (LZMA2 / copy) | yes (full re-encode) | read + write AES-256 (+ header encryption) |
-//! | tar, tar.gz / tgz, tar.zst / tzst, tar.xz / txz, tar.bz2 / tbz2 | yes | tar.zst only | yes (same codec) | no |
+//! | tar, tar.gz / tgz, tar.zst / tzst, tar.xz / txz, tar.bz2 / tbz2 | yes | yes | yes (same codec) | no |
 //! | gz, xz, zst, bz2 (single file) | yes | no | no | no |
 //! | rar 1.5 - 5 (incl. `.partN.rar`, `.r00` sets) | yes | no | no | read (RAR 3 - 5) |
 //! | iso (ISO 9660 + Rock Ridge + Joliet, UDF 1.02 - 2.01) | yes | no | no | no |
@@ -21,8 +21,7 @@
 //! followed by rarchive from any part's path.
 //!
 //! Known gaps:
-//! * Creating RAR / ISO, creating tar.xz / tar.bz2 (zip, 7z, tar, tar.gz and tar.zst are written,
-//!   optionally cut into `.001` parts).
+//! * Creating RAR / ISO.
 //! * RAR 1.3 / 1.4, the RAR 1.5 / 2.0 encryption, a set with a part missing and RAR 7
 //!   dictionaries over 4 GB are refused with a message saying why (nothing is written); RAR split
 //!   as `x.rar.001` is not supported.
@@ -159,6 +158,9 @@ pub struct CompressOptions {
     /// Splits the finished archive into parts of this many bytes (`name.zip.001`, `.002`, ...,
     /// as 7-Zip does); an archive that fits in one part stays one file.
     pub volume_size: Option<u64>,
+    pub threads: Option<u32>,
+    pub windows_names: bool,
+    pub skip_macos_metadata: bool,
 }
 
 /// One archive member as shown in the preview list.
@@ -186,6 +188,7 @@ pub struct Progress {
     pub total_bytes: u64,
     /// Entry currently being processed (archive-relative name).
     pub current: String,
+    pub entry_bytes: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -207,6 +210,8 @@ pub enum Format {
     /// Plain tar: nothing is compressed.
     Tar,
     TarGz,
+    TarXz,
+    TarBz2,
 }
 
 impl Format {
@@ -218,6 +223,8 @@ impl Format {
             Format::TarZst => "tar.zst",
             Format::Tar => "tar",
             Format::TarGz => "tar.gz",
+            Format::TarXz => "tar.xz",
+            Format::TarBz2 => "tar.bz2",
         }
     }
 
@@ -297,7 +304,7 @@ pub fn capabilities(path: &Path) -> Option<FormatCapabilities> {
             supports_password: true,
             supports_volumes: true,
         },
-        Kind::Zipx | Kind::Cab | Kind::Wim | Kind::Dmg | Kind::Arj | Kind::Lzh => FormatCapabilities {
+        Kind::Zipx | Kind::Cab | Kind::Wim | Kind::Dmg | Kind::Arj | Kind::Lzh | Kind::External => FormatCapabilities {
             engine: Engine::SevenZip,
             can_list: true,
             can_extract: true,
@@ -363,7 +370,7 @@ pub fn capabilities_for_format(format: Format) -> FormatCapabilities {
             supports_password: true,
             supports_volumes: true,
         },
-        Format::Tar | Format::TarGz | Format::TarZst => FormatCapabilities {
+        Format::Tar | Format::TarGz | Format::TarZst | Format::TarXz | Format::TarBz2 => FormatCapabilities {
             engine: Engine::Libarchive,
             can_list: true,
             can_extract: true,
@@ -401,6 +408,7 @@ enum Kind {
     Xar,
     Arj,
     Lzh,
+    External,
 }
 
 /// (suffix, kind) — longest suffixes first.
@@ -427,6 +435,34 @@ const SUFFIXES: &[(&str, Kind)] = &[
     (".xar", Kind::Xar),
     (".arj", Kind::Arj),
     (".lzh", Kind::Lzh),
+    (".lha", Kind::Lzh),
+    (".pkg", Kind::Xar),
+    (".xip", Kind::Xar),
+    (".msi", Kind::External),
+    (".msp", Kind::External),
+    (".chm", Kind::External),
+    (".esd", Kind::External),
+    (".swm", Kind::External),
+    (".squashfs", Kind::External),
+    (".vhd", Kind::External),
+    (".vhdx", Kind::External),
+    (".vmdk", Kind::External),
+    (".vdi", Kind::External),
+    (".qcow", Kind::External),
+    (".qcow2", Kind::External),
+    (".ext2", Kind::External),
+    (".ext3", Kind::External),
+    (".ext4", Kind::External),
+    (".ntfs", Kind::External),
+    (".apfs", Kind::External),
+    (".hfs", Kind::External),
+    (".hfsx", Kind::External),
+    (".z", Kind::External),
+    (".taz", Kind::External),
+    (".lzma", Kind::External),
+    (".lzma86", Kind::External),
+    (".z01", Kind::External),
+    (".udf", Kind::External),
     (".7z", Kind::SevenZ),
     (".tar", Kind::Tar),
     (".gz", Kind::Gz),
@@ -446,6 +482,8 @@ pub fn formats() -> &'static [&'static str] {
         "zip", "zipx", "7z", "rar", "iso", "tar", "tar.gz", "tgz", "tar.zst", "tzst",
         "tar.xz", "txz", "tar.bz2", "tbz2", "tbz", "gz", "xz", "zst", "bz2",
         "cab", "wim", "dmg", "cpio", "deb", "rpm", "xar", "arj", "lzh",
+        "lha", "pkg", "xip",
+        "msi", "msp", "chm", "esd", "swm", "squashfs", "vhd", "vhdx", "vmdk", "vdi", "qcow", "qcow2", "ext2", "ext3", "ext4", "ntfs", "apfs", "hfs", "hfsx", "z", "taz", "lzma", "lzma86", "z01", "udf",
         "001", "cbz", "cbr", "cb7", "cbt",
     ]
 }
@@ -453,6 +491,23 @@ pub fn formats() -> &'static [&'static str] {
 /// Whether `path` has an extension we can read.
 pub fn is_supported(path: &Path) -> bool {
     kind_of(path).is_some()
+}
+
+/// Whether removing just this pathname can preserve the integrity of volume sets.
+pub fn is_single_volume(path: &Path) -> bool {
+    let name = file_name_lower(path);
+    if volume::split_number(&name).is_some() || name.ends_with(".z01") || name.ends_with(".swm") {
+        return false;
+    }
+    if kind_of(path) == Some(Kind::Rar) {
+        return name.ends_with(".rar") && !name.rsplit_once(".part").is_some_and(|(_, suffix)| {
+            suffix.strip_suffix(".rar").is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+        }) && volume_set(path).len() == 1;
+    }
+    if name.ends_with(".zip") && (path.with_extension("z01").exists() || path.with_extension("Z01").exists()) {
+        return false;
+    }
+    true
 }
 
 fn file_name_lower(path: &Path) -> String {
@@ -709,7 +764,7 @@ fn is_libarchive_container(kind: Kind) -> bool {
 }
 
 fn is_sevenzip_only(kind: Kind) -> bool {
-    matches!(kind, Kind::SevenZ | Kind::Rar | Kind::Zipx | Kind::Cab | Kind::Wim | Kind::Dmg | Kind::Arj | Kind::Lzh)
+    matches!(kind, Kind::SevenZ | Kind::Rar | Kind::Zipx | Kind::Cab | Kind::Wim | Kind::Dmg | Kind::Arj | Kind::Lzh | Kind::External)
 }
 
 fn mtime_ms(t: SystemTime) -> i64 {
@@ -738,28 +793,29 @@ pub fn list(path: &Path) -> Result<Vec<ArchiveEntry>> {
 pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
     let kind = kind_of(path).with_context(|| format!("Desteklenmeyen arşiv türü: {}", path.display()))?;
     match kind {
-        Kind::Zip if rarchive::Archive::open(path).is_ok() => {
+        Kind::Zip => {
+            if let Ok(a) = rarchive::Archive::open(path) {
             // our own reader lists anything with a readable directory (split sets too)
-            let a = rarchive::Archive::open(path).map_err(own::map_err)?;
-            Ok(a.entries()
+            let encoding = own::zip_encoding(a.entries());
+            return Ok(a.entries()
                 .iter()
                 .map(|e| ArchiveEntry {
-                    path: own::display_name(e),
+                    path: own::display_name(e, encoding),
                     size: e.size,
                     packed: e.packed_size,
                     is_dir: e.is_dir,
                     modified_ms: own::mtime(e).map_or(0, mtime_ms),
                     encrypted: e.encrypted,
                 })
-                .collect())
-        }
-        Kind::Zip => {
+                .collect());
+            }
             if let Ok(mut za) = zip::ZipArchive::new(BufReader::new(open_source(path)?)) {
+                let encoding = names::zip_encoding(&mut za);
                 let mut out = Vec::with_capacity(za.len());
                 for i in 0..za.len() {
                     let f = za.by_index_raw(i).context("Zip girdisi okunamadı")?;
                     out.push(ArchiveEntry {
-                        path: f.name().map(|n| names::entry_name(f.name_raw(), n).into_owned()).unwrap_or_default(),
+                        path: f.name().map(|n| names::entry_name_with(f.name_raw(), n, encoding).into_owned()).unwrap_or_default(),
                         size: f.size(),
                         packed: f.compressed_size(),
                         is_dir: f.is_dir(),
@@ -960,6 +1016,7 @@ struct Extractor<'a> {
     last_emit: u64,
     /// Set when reading from the archive (not writing to disk) failed.
     read_failed: bool,
+    entry_bytes: Option<(u64, u64)>,
     only: Only,
 }
 
@@ -982,6 +1039,7 @@ impl<'a> Extractor<'a> {
             buf: vec![0u8; CHUNK],
             last_emit: 0,
             read_failed: false,
+            entry_bytes: None,
             only: Only::default(),
         }
     }
@@ -995,7 +1053,7 @@ impl<'a> Extractor<'a> {
         let done = self.packed.as_ref().map_or(self.done, |c| c.get());
         if force || done.saturating_sub(self.last_emit) >= 128 * 1024 || done >= self.total {
             self.last_emit = done;
-            (self.progress)(Progress { done_bytes: done, total_bytes: self.total, current: current.to_string() });
+            (self.progress)(Progress { done_bytes: done, total_bytes: self.total, current: current.to_string(), entry_bytes: self.entry_bytes });
         }
     }
 
@@ -1019,10 +1077,10 @@ impl<'a> Extractor<'a> {
     }
 
     fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>) -> Result<()> {
-        self.file_mode(rel, display, r, mtime, None)
+        self.file_mode(rel, display, r, mtime, None, None)
     }
 
-    fn file_mode(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>, mode: Option<u32>) -> Result<()> {
+    fn file_mode(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>, mode: Option<u32>, size: Option<u64>) -> Result<()> {
         self.check_cancel()?;
         if !self.only.wants(rel) {
             // read past it: some readers (solid 7z) expect each member to be consumed
@@ -1051,6 +1109,7 @@ impl<'a> Extractor<'a> {
         if target != wanted {
             self.stats.renamed += 1;
         }
+        self.entry_bytes = size.map(|size| (0, size));
         self.emit(display, true);
         let res = (|| -> Result<u64> {
             let mut w = BufWriter::with_capacity(CHUNK, &mut file);
@@ -1074,6 +1133,7 @@ impl<'a> Extractor<'a> {
                 w.write_all(&self.buf[..k]).with_context(|| format!("Yazılamadı: {}", target.display()))?;
                 n += k as u64;
                 self.done = next_done.unwrap();
+                self.entry_bytes = size.map(|size| (n, size));
                 self.emit(display, false);
             }
             w.flush()?;
@@ -1091,6 +1151,7 @@ impl<'a> Extractor<'a> {
             Ok(n)
         })();
         drop(file);
+        self.entry_bytes = None;
         match res {
             Ok(n) => {
                 self.stats.files += 1;
@@ -1130,6 +1191,7 @@ pub fn extract_with(
 ) -> Result<ExtractStats> {
     let kind = kind_of(archive).with_context(|| format!("Desteklenmeyen arşiv türü: {}", archive.display()))?;
     fs::create_dir_all(dest_dir).with_context(|| format!("Klasör oluşturulamadı: {}", dest_dir.display()))?;
+    anyhow::ensure!(fs::symlink_metadata(dest_dir)?.is_dir(), "解压目标必须是目录，不能是符号链接");
     match kind {
         Kind::Zip => extract_zip(archive, dest_dir, opts, progress, cancelled),
         k if is_sevenzip_only(k) => sevenzip::extract(archive, dest_dir, opts, progress, cancelled),
@@ -1164,12 +1226,13 @@ fn extract_zip(
         Ok(za) => za,
         Err(_) => return sevenzip::extract(archive, dest, opts, progress, cancelled),
     };
+    let encoding = names::zip_encoding(&mut za);
     // Validate every name first so a hostile archive writes nothing at all.
     let mut total = 0u64;
     let mut first_encrypted = None;
     for i in 0..za.len() {
         let f = za.by_index_raw(i).context("Zip girdisi okunamadı")?;
-        sanitize(&names::entry_name(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?))?;
+        sanitize(&names::entry_name_with(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?, encoding))?;
         if f.encrypted() && !f.is_dir() && first_encrypted.is_none() {
             first_encrypted = Some(i);
         }
@@ -1185,7 +1248,7 @@ fn extract_zip(
     let mut links = Vec::new();
     for i in 0..za.len() {
         let mut f = zip_open(&mut za, i, pw)?;
-        let name = names::entry_name(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?).into_owned();
+        let name = names::entry_name_with(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?, encoding).into_owned();
         let Some(rel) = sanitize(&name)? else { continue };
         let encrypted = f.encrypted();
         let r = if f.is_symlink() {
@@ -1204,7 +1267,8 @@ fn extract_zip(
         } else {
             let mt = zip_mtime(f.last_modified());
             let mode = f.unix_mode();
-            ex.file_mode(&rel, &name, &mut f, mt, mode)
+            let size = f.size();
+            ex.file_mode(&rel, &name, &mut f, mt, mode, Some(size))
         };
         if let Err(e) = r {
             // ZipCrypto's check byte lets 1 in 256 wrong passwords through: the CRC then fails.
@@ -1221,7 +1285,7 @@ fn own_entries(a: &rarchive::Archive) -> Vec<ArchiveEntry> {
     a.entries()
         .iter()
         .map(|e| ArchiveEntry {
-            path: own::display_name(e),
+            path: own::display_name(e, None),
             size: e.size,
             packed: e.packed_size,
             is_dir: e.is_dir,
@@ -1389,7 +1453,7 @@ impl CompressCtx<'_> {
     fn emit(&mut self, force: bool) {
         if force || self.done.saturating_sub(self.last_emit) >= 128 * 1024 || self.done >= self.total {
             self.last_emit = self.done;
-            (self.progress)(Progress { done_bytes: self.done, total_bytes: self.total, current: self.current.clone() });
+            (self.progress)(Progress { done_bytes: self.done, total_bytes: self.total, current: self.current.clone(), entry_bytes: None });
         }
     }
 }
@@ -1417,11 +1481,34 @@ fn zstd_level(level: u32) -> i32 {
     [1, 3, 5, 7, 9, 11, 13, 15, 17, 19][level.min(9) as usize]
 }
 
+fn macos_metadata(item: &Item) -> bool {
+    let Some(name) = item.path.file_name().and_then(|name| name.to_str()) else { return false };
+    if item.is_dir || item.link().is_some() {
+        return false;
+    }
+    let mut magic = [0; 4];
+    name == ".DS_Store" || (name.starts_with("._") && File::open(&item.path)
+        .and_then(|mut file| file.read_exact(&mut magic)).is_ok() && magic == [0, 5, 22, 7])
+}
+
+fn check_windows_names(items: &[Item]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for item in items {
+        let valid = item.name.split('/').all(|part| {
+            !part.ends_with(['.', ' ']) && !part.chars().any(|c| c < ' ' || "\\:*?\"<>|".contains(c))
+                && windows_safe(part) == part
+        });
+        anyhow::ensure!(valid && seen.insert(item.name.to_lowercase()),
+            "Windows 文件名不兼容或存在同名条目：{}", item.name);
+    }
+    Ok(())
+}
+
 /// Creates `dest_archive` from files / folders. `level` is 0 (store / fastest) to 9 (smallest);
 /// 5 is a good default. Folders are added recursively under their own name; Unix symlinks
 /// are stored as links and Windows junctions are skipped. If `dest_archive` already exists a free name (`x (2).zip`) is used —
-/// see [`CompressStats::path`]. The archive is written to `<name>.part` and renamed on success,
-/// so cancellation or failure never leaves a truncated archive behind.
+/// see [`CompressStats::path`]. The archive is written in a private directory, then published
+/// on success without replacing an existing file.
 pub fn compress(
     sources: &[PathBuf],
     dest_archive: &Path,
@@ -1458,26 +1545,57 @@ pub fn compress_with(
         Some(_) => unique_split_path(dest_archive),
         None => unique_path(dest_archive, true),
     };
-    let part = {
-        let mut s = final_path.clone().into_os_string();
-        s.push(".part");
-        PathBuf::from(s)
-    };
-    if let Some(parent) = final_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+    let parent = final_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut items = collect(sources, std::slice::from_ref(&final_path))?;
+    let mut excluded = Vec::new();
+    if opts.skip_macos_metadata {
+        items.retain(|item| {
+            if macos_metadata(item) {
+                excluded.push(item.name.clone());
+                false
+            } else {
+                true
+            }
+        });
     }
-    let items = collect(sources, &[final_path.clone(), part.clone()])?;
+    if opts.windows_names {
+        if format != Format::SevenZ {
+            let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+            for item in &mut items {
+                if let std::borrow::Cow::Owned(name) = nfc.normalize(&item.name) {
+                    item.name = name;
+                }
+            }
+        }
+        check_windows_names(&items)?;
+    }
+    anyhow::ensure!(!items.is_empty(), "没有可压缩的文件");
     let total: u64 = items.iter().map(|i| i.size).sum();
     let mut ctx = CompressCtx { progress, cancelled, done: 0, total, last_emit: 0, was_cancelled: false, current: String::new() };
 
+    let staging = tempfile::Builder::new().prefix(".rf-compress-").tempdir_in(parent)?;
+    let part = staging.path().join("archive.part");
+    if format == Format::SevenZ {
+        // 7zz walks the inputs again. Keep the private output directory out of that walk.
+        let staged = staging.path().canonicalize()?;
+        for source in sources {
+            if let (Ok(path), Some(name)) = (source.canonicalize(), source.file_name())
+                && let Ok(relative) = staged.strip_prefix(path)
+            {
+                excluded.push(Path::new(name).join(relative).to_string_lossy().into_owned());
+            }
+        }
+    }
     let res = match format {
-        Format::Zip => write_zip(&items, &part, level, password, &mut ctx),
-        Format::SevenZ => sevenzip::compress_7z(sources, &part, level, password, opts.dict_size, &mut ctx),
-        Format::TarZst | Format::Tar | Format::TarGz => libarchive_ffi::write_tar(format, &items, &part, level, &mut ctx),
+        Format::Zip => write_zip(&items, &part, level, password, opts.threads, &mut ctx),
+        Format::SevenZ => sevenzip::compress_7z(sources, &part, level, password, opts, &excluded, &mut ctx),
+        Format::TarZst | Format::Tar | Format::TarGz | Format::TarXz | Format::TarBz2 => libarchive_ffi::write_tar(format, &items, &part, level, opts.threads, &mut ctx),
     };
     match res {
         Ok(()) => {
-            let archive_bytes = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            if (ctx.cancelled)() { return Err(Cancelled.into()); }
+            let archive_bytes = fs::metadata(&part)?.len();
             let path = match volume {
                 Some(v) if archive_bytes > v => match split_into_volumes(&part, &final_path, v, ctx.cancelled) {
                     Ok(first) => first,
@@ -1487,7 +1605,7 @@ pub fn compress_with(
                     }
                 },
                 _ => {
-                    fs::rename(&part, &final_path).with_context(|| format!("Arşiv kaydedilemedi: {}", final_path.display()))?;
+                    publish_archive(&part, &final_path).with_context(|| format!("Arşiv kaydedilemedi: {}", final_path.display()))?;
                     final_path.clone()
                 }
             };
@@ -1504,6 +1622,25 @@ pub fn compress_with(
             let _ = fs::remove_file(&part);
             if ctx.was_cancelled || (ctx.cancelled)() { Err(Cancelled.into()) } else { Err(e) }
         }
+    }
+}
+
+/// Publish on the destination volume without overwriting files created during compression.
+fn publish_archive(part: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let part = std::ffi::CString::new(part.as_os_str().as_bytes())?;
+        let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+        if unsafe { libc::renamex_np(part.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fs::hard_link(part, destination)
     }
 }
 
@@ -1543,7 +1680,7 @@ fn split_into_volumes(part: &Path, final_path: &Path, size: u64, cancelled: &dyn
         let mut n = 1u32;
         while done < total {
             let path = name(n);
-            let mut out = File::create(&path).with_context(|| format!("Arşiv kaydedilemedi: {}", path.display()))?;
+            let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&path).with_context(|| format!("Arşiv kaydedilemedi: {}", path.display()))?;
             written.push(path);
             let mut left = size.min(total - done);
             while left > 0 {
@@ -1635,10 +1772,10 @@ fn zip_put<W: Write + Seek>(
     Ok(())
 }
 
-fn write_zip(items: &[Item], part: &Path, level: u32, password: Option<&str>, ctx: &mut CompressCtx) -> Result<()> {
+fn write_zip(items: &[Item], part: &Path, level: u32, password: Option<&str>, threads: Option<u32>, ctx: &mut CompressCtx) -> Result<()> {
     // our parallel writer; a password needs WinZip AES from the zip crate
     if password.is_none() {
-        return zipwrite::write(items, part, level, ctx, false);
+        return zipwrite::write(items, part, level, ctx, false, threads);
     }
     let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, File::create(part)?));
     for item in items {
@@ -1822,6 +1959,54 @@ mod tests {
     fn tar_and_tar_gz_roundtrip() {
         roundtrip(Format::Tar, "proje.tar");
         roundtrip(Format::TarGz, "proje.tar.gz");
+    }
+
+    #[test]
+    fn tar_xz_and_bz2_roundtrip() {
+        roundtrip(Format::TarXz, "proje.tar.xz");
+        roundtrip(Format::TarBz2, "proje.tar.bz2");
+    }
+
+    #[test]
+    fn compatibility_mode_filters_metadata_and_keeps_regular_dot_underscore_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(".DS_Store"), b"Finder metadata").unwrap();
+        fs::write(root.join("._sidecar"), [0, 5, 22, 7]).unwrap();
+        fs::write(root.join("._ordinary"), b"keep").unwrap();
+        fs::write(root.join("cafe\u{301}.txt"), b"keep").unwrap();
+        let opts = CompressOptions { windows_names: true, skip_macos_metadata: true, ..Default::default() };
+        for format in [Format::Zip, Format::SevenZ, Format::TarXz] {
+            let path = root.join(format!("output.{}", format.extension()));
+            compress_with(&[root.clone()], &path, format, 5, &opts, &mut |_| {}, &|| false).unwrap();
+            let entries = list(&path).unwrap();
+            assert!(entries.iter().any(|entry| entry.path.ends_with("/._ordinary")), "{format:?}: {entries:?}");
+            assert!(!entries.iter().any(|entry| {
+                [".DS_Store", "._sidecar", ".rf-compress-", "archive.part"].iter().any(|s| entry.path.contains(s))
+            }));
+            if format == Format::Zip {
+                assert!(entries.iter().any(|entry| entry.path.ends_with("/café.txt")));
+            }
+            let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+            assert!(entries.iter().any(|entry| nfc.normalize(&entry.path).ends_with("/café.txt")));
+        }
+        fs::write(root.join("NUL.txt"), b"keep").unwrap();
+        let out = temp.path().join("invalid.zip");
+        assert!(compress_with(&[root], &out, Format::Zip, 5, &opts, &mut |_| {}, &|| false).is_err());
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn publishing_archive_never_overwrites_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("new");
+        let destination = dir.path().join("existing");
+        fs::write(&part, b"new").unwrap();
+        fs::write(&destination, b"existing").unwrap();
+        assert!(publish_archive(&part, &destination).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"existing");
+        assert_eq!(fs::read(&part).unwrap(), b"new");
     }
 
     /// An archive cut into parts reads back like the whole one; one that fits stays one file.

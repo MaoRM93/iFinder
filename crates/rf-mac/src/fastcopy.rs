@@ -272,9 +272,11 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     };
     tracker.set_verify(data.verify);
 
+    let policy = dest_policy_for(&data.dest);
+
     // Legacy v1 journal: fall back to transfer without deleting the journal until completion.
     if data.version < 2 || data.items.is_empty() {
-        let r = transfer_inner(data.kind, &data.sources, &data.dest, tracker, Some(journal.to_path_buf()))?;
+        let r = transfer_inner(data.kind, &data.sources, &data.dest, tracker, Some(journal.to_path_buf()), Some(policy))?;
         if r {
             let _ = std::fs::remove_file(journal);
         }
@@ -365,7 +367,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             let src_path = item.src.clone();
             let dst_path = item.dst.clone();
             let size = item.size;
-            let actual = copy_one(&src_path, &dst_path, size, &tracker, &mut reserved)?;
+            let actual = copy_one(&src_path, &dst_path, size, &tracker, &mut reserved, policy.strip_xattr)?;
             data.items[idx].dst = actual.clone();
             data.items[idx].state = ItemState::TargetCommitted;
             if kind == Transfer::Move {
@@ -384,11 +386,15 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         }
     }
 
+    if policy.clean_junk {
+        let _ = crate::drives::clean_macos_junk_in_dir_shallow(&data.dest);
+    }
+
     if kind == Transfer::Move {
         data.moved_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
         for d in &data.moved_dirs {
             if is_real_dir(d) {
-                remove_empty_tree(d);
+                remove_empty_tree(d, policy.clean_junk);
             }
         }
     }
@@ -434,6 +440,23 @@ fn package_at(p: &Path) -> bool {
     p.file_name().is_some_and(|n| rf_core::is_package_name(&n.to_string_lossy()))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DestPolicy {
+    pub clean_junk: bool,
+    pub strip_xattr: bool,
+}
+
+fn dest_policy_for(dest_dir: &Path) -> DestPolicy {
+    if !crate::drives::clean_disk_junk_enabled() {
+        return DestPolicy::default();
+    }
+    let vp = crate::drives::volume_clean_policy(dest_dir);
+    DestPolicy {
+        clean_junk: vp.cleans_junk_files(),
+        strip_xattr: vp.strips_xattrs_on_copy(),
+    }
+}
+
 /// Walks one source and gives every entry a destination that does not overwrite anything:
 /// folders with the same name merge, everything else keeps both.
 fn plan_walk(
@@ -443,12 +466,16 @@ fn plan_walk(
     files: &mut Vec<PlanFile>,
     reserved: &mut HashSet<PathBuf>,
     cancel: &AtomicBool,
+    clean_junk: bool,
 ) -> std::io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
     }
     let md = std::fs::symlink_metadata(src)?;
     if md.file_type().is_symlink() || md.is_file() {
+        if md.is_file() && !md.file_type().is_symlink() && clean_junk && crate::drives::is_macos_disk_junk(src) {
+            return Ok(());
+        }
         let dst = if exists(dst) || reserved.contains(dst) { keep_both(dst, false, reserved) } else { dst.to_path_buf() };
         reserved.insert(dst.clone());
         files.push(PlanFile { src: src.to_path_buf(), dst, size: md.len() });
@@ -469,7 +496,7 @@ fn plan_walk(
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
         }
         let e = e?;
-        plan_walk(&e.path(), &dst.join(e.file_name()), dirs, files, reserved, cancel)?;
+        plan_walk(&e.path(), &dst.join(e.file_name()), dirs, files, reserved, cancel, clean_junk)?;
     }
     Ok(())
 }
@@ -516,12 +543,23 @@ fn top_target(src: &Path, dest_dir: &Path, kind: Transfer, reserved: &HashSet<Pa
 }
 
 /// Removes the folders a move left behind, but only the empty ones: a file that appeared while
-/// the move was running is never thrown away with them.
-fn remove_empty_tree(dir: &Path) {
+/// the move was running is never thrown away with them. When `clean_skipped_junk` is set,
+/// directories containing only skipped `.DS_Store` / AppleDouble `._*` sidecars are cleared first.
+fn remove_empty_tree(dir: &Path, clean_skipped_junk: bool) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         if is_real_dir(&e.path()) {
-            remove_empty_tree(&e.path());
+            remove_empty_tree(&e.path(), clean_skipped_junk);
+        }
+    }
+    if clean_skipped_junk {
+        if let Ok(rd2) = std::fs::read_dir(dir) {
+            let remaining: Vec<PathBuf> = rd2.flatten().map(|e| e.path()).collect();
+            if !remaining.is_empty() && remaining.iter().all(|p| crate::drives::is_macos_disk_junk(p)) {
+                for p in remaining {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
         }
     }
     let _ = std::fs::remove_dir(dir);
@@ -585,6 +623,7 @@ fn copy_one(
     size: u64,
     tracker: &Tracker,
     reserved: &mut HashSet<PathBuf>,
+    strip_xattr: bool,
 ) -> anyhow::Result<PathBuf> {
     let parent = desired_dst.parent().ok_or_else(|| anyhow::anyhow!("ad yok: {}", desired_dst.display()))?;
     let stage = crate::fileops::unique_name(parent, ".ifinder-stage", "");
@@ -598,9 +637,10 @@ fn copy_one(
         }
 
         // A same-volume copy that needs no progress/limit: clonefile through copyfile (instant,
-        // and every attribute comes along).
+        // and every attribute comes along). Skipped when xattrs must be omitted on non-Apple FS
+        // (`COPYFILE_CLONE` falls back to `COPYFILE_XATTR` on volumes without clonefile).
         let same_volume = same_device(src, desired_dst);
-        if same_volume && tracker.limit.load(Ordering::Relaxed) == 0 {
+        if !strip_xattr && same_volume && tracker.limit.load(Ordering::Relaxed) == 0 {
             let (s, d) = (cpath(src)?, cpath(&stage)?);
             if unsafe { copyfile(s.as_ptr(), d.as_ptr(), std::ptr::null_mut(), COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_EXCL) } == 0 {
                 tracker.bytes.add(size);
@@ -671,9 +711,12 @@ fn copy_one(
         }
         output.flush()?;
         drop(output);
-        // Times, permissions, xattrs, ACLs, Finder tags: copied after the bytes.
+        // Times, permissions, and (on native-xattr volumes) xattrs, ACLs, Finder tags.
+        // On cross-platform non-native-xattr volumes (`strip_xattr`), `COPYFILE_STAT` preserves
+        // timestamps and mode bits without triggering kernel `._*` AppleDouble synthesis.
+        let meta_flags = if strip_xattr { COPYFILE_STAT } else { COPYFILE_METADATA };
         let (s, d) = (cpath(src)?, cpath(&stage)?);
-        if unsafe { copyfile(s.as_ptr(), d.as_ptr(), std::ptr::null_mut(), COPYFILE_METADATA) } != 0 {
+        if unsafe { copyfile(s.as_ptr(), d.as_ptr(), std::ptr::null_mut(), meta_flags) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         verify_one(src, &stage, tracker.verify_mode())?;
@@ -739,7 +782,7 @@ fn verify_one(src: &Path, dst: &Path, verify: Verify) -> anyhow::Result<()> {
 /// Copies or moves `sources` into `dest_dir`. Clashes keep both with Finder-style names; the
 /// operation never waits for a question and never overwrites.
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-    transfer_inner(kind, sources, dest_dir, tracker, None)
+    transfer_inner(kind, sources, dest_dir, tracker, None, None)
 }
 
 fn transfer_inner(
@@ -748,11 +791,13 @@ fn transfer_inner(
     dest_dir: &Path,
     tracker: Arc<Tracker>,
     existing_journal: Option<PathBuf>,
+    policy_override: Option<DestPolicy>,
 ) -> anyhow::Result<bool> {
     if sources.is_empty() {
         return Ok(true);
     }
     std::fs::create_dir_all(dest_dir)?;
+    let policy = policy_override.unwrap_or_else(|| dest_policy_for(dest_dir));
 
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -771,6 +816,9 @@ fn transfer_inner(
                     let is_dir = !package_at(src);
                     match move_no_replace(src, &dst, is_dir, &mut reserved) {
                         Ok(actual) => {
+                            if policy.clean_junk {
+                                let _ = crate::drives::clean_macos_junk_tree(&actual, &tracker.cancel);
+                            }
                             whole_dir_moves.push((src.clone(), actual));
                             continue;
                         }
@@ -784,7 +832,7 @@ fn transfer_inner(
                 if kind == Transfer::Move && is_real_dir(src) {
                     moved_dirs.push(src.clone());
                 }
-                if let Err(e) = plan_walk(src, &dst, &mut dirs, &mut files, &mut reserved, &tracker.cancel) {
+                if let Err(e) = plan_walk(src, &dst, &mut dirs, &mut files, &mut reserved, &tracker.cancel, policy.clean_junk) {
                     if e.kind() == std::io::ErrorKind::Interrupted && tracker.cancel.load(Ordering::Relaxed) {
                         return Ok(false);
                     }
@@ -860,7 +908,7 @@ fn transfer_inner(
             journal_items[idx].state = ItemState::Done;
             actual
         } else {
-            let actual = copy_one(&f.src, &f.dst, f.size, &tracker, &mut reserved)?;
+            let actual = copy_one(&f.src, &f.dst, f.size, &tracker, &mut reserved, policy.strip_xattr)?;
             journal_items[idx].dst = actual.clone();
             journal_items[idx].state = ItemState::TargetCommitted;
             // Across volumes (or a copy): the source goes only after data, metadata, verify and commit succeed.
@@ -885,11 +933,21 @@ fn transfer_inner(
         }
     }
 
+    // Sweep any concurrent/leftover `.DS_Store` and AppleDouble `._*` in touched target folders
+    // BEFORE stamping directory timestamps so copied directories retain their exact mtimes.
+    if policy.clean_junk {
+        let _ = crate::drives::clean_macos_junk_in_dir_shallow(dest_dir);
+        for (_, dst, _) in &dirs {
+            let _ = crate::drives::clean_macos_junk_in_dir_shallow(dst);
+        }
+    }
+
     // Apply directory metadata after writing children (which changes their timestamps).
+    let dir_meta_flags = if policy.strip_xattr { COPYFILE_STAT } else { COPYFILE_METADATA };
     for (src, dst, created) in dirs.iter().rev() {
         if *created {
             let (s, d) = (cpath(src)?, cpath(dst)?);
-            if unsafe { copyfile(s.as_ptr(), d.as_ptr(), std::ptr::null_mut(), COPYFILE_METADATA) } != 0 {
+            if unsafe { copyfile(s.as_ptr(), d.as_ptr(), std::ptr::null_mut(), dir_meta_flags) } != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
         }
@@ -900,7 +958,7 @@ fn transfer_inner(
         moved_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
         for d in moved_dirs {
             if is_real_dir(&d) {
-                remove_empty_tree(&d);
+                remove_empty_tree(&d, policy.clean_junk);
             }
         }
     }
@@ -1401,6 +1459,70 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(750), "expected throttled copy >= 750ms, got {elapsed:?}");
         assert_eq!(read(&dest.join("data.bin")).len(), 64 * 1024);
+    }
+
+    #[test]
+    fn usb_clean_policy_omits_xattrs_and_junk_while_apfs_policy_preserves_xattrs() {
+        let d = scratch("usb-clean-policy");
+        let src = d.join("Album");
+        std::fs::create_dir_all(&src).unwrap();
+        let track = src.join("song.mp3");
+        std::fs::write(&track, b"audio-bytes").unwrap();
+        std::fs::write(src.join(".DS_Store"), b"\x00\x00\x00\x01Bud1").unwrap();
+        std::fs::write(src.join("._song.mp3"), [0x00, 0x05, 0x16, 0x07, 0, 2, 0, 0]).unwrap();
+        std::fs::write(src.join("._notes.txt"), b"real user file").unwrap();
+
+        // Attach an extended attribute onto both `src` folder and `track` file.
+        let xname = c"com.ifinder.testattr";
+        for p in [&src, &track] {
+            let cp = cpath(p).unwrap();
+            assert_eq!(
+                unsafe { libc::setxattr(cp.as_ptr(), xname.as_ptr(), b"tag".as_ptr().cast(), 3, 0, 0) },
+                0
+            );
+        }
+        let has_xattr = |p: &Path| -> bool {
+            let cp = cpath(p).unwrap();
+            unsafe { libc::getxattr(cp.as_ptr(), xname.as_ptr(), std::ptr::null_mut(), 0, 0, 0) >= 0 }
+        };
+
+        // 1. Cross-platform USB policy: omits xattrs, skips .DS_Store & AppleDouble, sweeps pre-existing junk, keeps user `._notes.txt`.
+        let usb_dest = d.join("usb_exfat");
+        std::fs::create_dir_all(&usb_dest).unwrap();
+        std::fs::write(usb_dest.join(".DS_Store"), b"").unwrap();
+        let usb_policy = DestPolicy { clean_junk: true, strip_xattr: true };
+        assert!(transfer_inner(Transfer::Copy, std::slice::from_ref(&src), &usb_dest, tracker(), None, Some(usb_policy)).unwrap());
+        assert_eq!(read(&usb_dest.join("Album/song.mp3")), b"audio-bytes");
+        assert_eq!(read(&usb_dest.join("Album/._notes.txt")), b"real user file");
+        assert!(!usb_dest.join(".DS_Store").exists(), "pre-existing dest .DS_Store swept");
+        assert!(!usb_dest.join("Album/.DS_Store").exists());
+        assert!(!usb_dest.join("Album/._song.mp3").exists());
+        assert!(!has_xattr(&usb_dest.join("Album/song.mp3")), "xattrs stripped on cross-platform USB");
+        assert!(!has_xattr(&usb_dest.join("Album")), "dir xattrs stripped on cross-platform USB");
+
+        // 2. External APFS policy: cleans .DS_Store & stray AppleDouble, but PRESERVES native APFS xattrs!
+        let apfs_dest = d.join("ext_apfs");
+        std::fs::create_dir_all(&apfs_dest).unwrap();
+        let apfs_policy = DestPolicy { clean_junk: true, strip_xattr: false };
+        assert!(transfer_inner(Transfer::Copy, std::slice::from_ref(&src), &apfs_dest, tracker(), None, Some(apfs_policy)).unwrap());
+        assert!(!apfs_dest.join("Album/.DS_Store").exists());
+        assert!(!apfs_dest.join("Album/._song.mp3").exists());
+        assert!(has_xattr(&apfs_dest.join("Album/song.mp3")), "APFS file xattrs preserved");
+        assert!(has_xattr(&apfs_dest.join("Album")), "APFS dir xattrs preserved");
+
+        // 3. Move to USB: skipped .DS_Store inside `src` does not leave an unremoved ghost folder behind.
+        let usb_move = d.join("usb_move");
+        std::fs::create_dir_all(&usb_move).unwrap();
+        // Force cross-volume style copy+delete path via speed limit so same-volume atomic rename is bypassed.
+        let t_move = tracker();
+        t_move.limit.store(100 << 20, Ordering::Relaxed);
+        // Re-create a separate source dir so same-volume whole-dir rename doesn't trigger (merge case).
+        std::fs::create_dir_all(usb_move.join("Album")).unwrap();
+        assert!(transfer_inner(Transfer::Move, std::slice::from_ref(&src), &usb_move, t_move, None, Some(usb_policy)).unwrap());
+        assert!(!src.exists(), "emptied source directory with only skipped .DS_Store/._* removed cleanly");
+        assert_eq!(read(&usb_move.join("Album/song.mp3")), b"audio-bytes");
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

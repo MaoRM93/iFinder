@@ -22,9 +22,24 @@ use crate::sort::{SortDir, SortSpec, lower, natural_cmp};
 
 /// More columns than this would leave no room for the name in any window.
 pub const MAX_COLUMNS: usize = 8;
-pub const DEFAULT_WIDTH: u16 = 130;
+pub const DEFAULT_RATIO: f64 = 0.14;
+pub const MIN_RATIO: f64 = 0.04;
+pub const MAX_RATIO: f64 = 0.70;
 pub const MIN_WIDTH: u16 = 70;
 pub const MAX_WIDTH: u16 = 600;
+const LEGACY_REF_WIDTH: f64 = 900.0;
+
+pub fn round_ratio(ratio: f64) -> f64 {
+    if !ratio.is_finite() {
+        return DEFAULT_RATIO;
+    }
+    ((ratio.clamp(MIN_RATIO, MAX_RATIO) * 10_000.0).round()) / 10_000.0
+}
+
+fn format_ratio(ratio: f64) -> String {
+    let s = format!("{:.4}", round_ratio(ratio));
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
 
 /// A property's canonical name looks like `System.Media.Duration`. Anything else in the settings file
 /// is dropped instead of being handed to the property system.
@@ -37,42 +52,60 @@ pub fn is_canonical_name(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChosenColumn {
     /// Canonical property name.
     pub name: String,
-    pub width: u16,
+    /// Relative share of the table width (`MIN_RATIO..=MAX_RATIO`).
+    pub ratio: f64,
+}
+
+impl ChosenColumn {
+    pub fn pixel_width(&self, table_width: f32) -> f32 {
+        (self.ratio.clamp(MIN_RATIO, MAX_RATIO) as f32 * table_width.max(320.)).round().max(f32::from(MIN_WIDTH))
+    }
 }
 
 /// The properties the user turned into columns, in the order they show.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChosenColumns {
     cols: Vec<ChosenColumn>,
 }
 
 impl ChosenColumns {
-    /// From the settings form: one string per column, `System.Media.Duration` or `System.Media.Duration:140`.
-    /// Bad names, repeats and everything past [`MAX_COLUMNS`] are dropped; widths are kept in range.
+    /// From the settings form: one string per column, `System.Media.Duration`, `System.Media.Duration:0.15`
+    /// (relative ratio), or legacy pixel width `System.Media.Duration:140`. Bad names, repeats and everything
+    /// past [`MAX_COLUMNS`] are dropped; ratios are kept in range.
     pub fn from_setting(items: &[String]) -> Self {
         let mut cols: Vec<ChosenColumn> = Vec::new();
         for item in items {
-            let (name, width) = match item.rsplit_once(':') {
-                Some((n, w)) => (n, w.trim().parse::<u16>().unwrap_or(DEFAULT_WIDTH)),
-                None => (item.as_str(), DEFAULT_WIDTH),
+            let (name, ratio) = match item.rsplit_once(':') {
+                Some((n, raw)) => {
+                    let ratio = match raw.trim().parse::<f64>() {
+                        Ok(v) if v.is_finite() && v > 0.0 && v < 1.0 => round_ratio(v),
+                        Ok(v) if v.is_finite() && v >= 1.0 => {
+                            let px = v.clamp(f64::from(MIN_WIDTH), f64::from(MAX_WIDTH));
+                            round_ratio(px / LEGACY_REF_WIDTH)
+                        }
+                        _ => DEFAULT_RATIO,
+                    };
+                    (n, ratio)
+                }
+                None => (item.as_str(), DEFAULT_RATIO),
             };
             let name = name.trim();
             if !is_canonical_name(name) || cols.iter().any(|c| c.name == name) || cols.len() >= MAX_COLUMNS {
                 continue;
             }
-            cols.push(ChosenColumn { name: name.to_string(), width: width.clamp(MIN_WIDTH, MAX_WIDTH) });
+            cols.push(ChosenColumn { name: name.to_string(), ratio });
         }
         Self { cols }
     }
 
-    /// The settings form (see [`Self::from_setting`]); the default width is written out too, so a later
-    /// change of the default does not move a column the user saw.
+    /// The settings form (see [`Self::from_setting`]); the ratio is written out so later default
+    /// changes do not move a column the user saw.
     pub fn to_setting(&self) -> Vec<String> {
-        self.cols.iter().map(|c| format!("{}:{}", c.name, c.width)).collect()
+        self.cols.iter().map(|c| format!("{}:{}", c.name, format_ratio(c.ratio))).collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -105,7 +138,7 @@ impl ChosenColumns {
 
     /// Adds the column when it is not there, removes it when it is. Returns whether it is chosen now;
     /// adding past [`MAX_COLUMNS`] or a bad name changes nothing and returns false.
-    pub fn toggle(&mut self, name: &str, width: u16) -> bool {
+    pub fn toggle(&mut self, name: &str, ratio: f64) -> bool {
         if let Some(i) = self.position(name) {
             self.cols.remove(i);
             return false;
@@ -113,13 +146,13 @@ impl ChosenColumns {
         if self.cols.len() >= MAX_COLUMNS || !is_canonical_name(name) {
             return false;
         }
-        self.cols.push(ChosenColumn { name: name.to_string(), width: width.clamp(MIN_WIDTH, MAX_WIDTH) });
+        self.cols.push(ChosenColumn { name: name.to_string(), ratio: round_ratio(ratio) });
         true
     }
 
-    pub fn set_width(&mut self, ix: usize, width: u16) {
+    pub fn set_ratio(&mut self, ix: usize, ratio: f64) {
         if let Some(c) = self.cols.get_mut(ix) {
-            c.width = width.clamp(MIN_WIDTH, MAX_WIDTH);
+            c.ratio = round_ratio(ratio);
         }
     }
 
@@ -133,14 +166,14 @@ impl ChosenColumns {
 }
 
 /// How many of the columns, taken in order, fit into `room` pixels (a column is shown whole or not at all).
-pub fn fit_count(widths: impl IntoIterator<Item = u16>, room: f32) -> usize {
+pub fn fit_count(widths: impl IntoIterator<Item = f32>, room: f32) -> usize {
     let mut left = room;
     let mut n = 0;
     for w in widths {
-        if f32::from(w) > left {
+        if w > left {
             break;
         }
-        left -= f32::from(w);
+        left -= w;
         n += 1;
     }
     n
@@ -590,45 +623,50 @@ mod tests {
     #[test]
     fn settings_form_round_trips_and_drops_garbage() {
         let c = ChosenColumns::from_setting(&s(&[
-            "System.Media.Duration:140",
+            "System.Media.Duration:0.18",
             "System.Music.Artist",
-            "System.Media.Duration:200", // repeat
+            "System.Media.Duration:0.25", // repeat
             "not a name",
-            "System.Author:5000", // width out of range
-            "System.Title:abc",    // width not a number
+            "System.Author:5000", // legacy pixel width clamped and migrated to ratio
+            "System.Title:abc",   // width not a number
             "..:5",
         ]));
         assert_eq!(c.len(), 4);
-        assert_eq!(c.to_setting(), s(&["System.Media.Duration:140", "System.Music.Artist:130", "System.Author:600", "System.Title:130"]));
+        assert_eq!(c.to_setting(), s(&["System.Media.Duration:0.18", "System.Music.Artist:0.14", "System.Author:0.6667", "System.Title:0.14"]));
         let again = ChosenColumns::from_setting(&c.to_setting());
         assert_eq!(again, c);
         assert!(ChosenColumns::from_setting(&[]).is_empty());
+        // legacy pixel width converts cleanly to a proportional ratio
+        let legacy = ChosenColumns::from_setting(&s(&["System.Media.Duration:180"]));
+        assert_eq!(legacy.get(0).unwrap().ratio, 0.2);
+        assert_eq!(legacy.get(0).unwrap().pixel_width(1000.), 200.);
+        assert_eq!(legacy.get(0).unwrap().pixel_width(2400.), 480.);
     }
 
     #[test]
     fn columns_are_capped_toggled_and_moved() {
         let mut c = ChosenColumns::default();
         for i in 0..MAX_COLUMNS + 3 {
-            c.toggle(&format!("System.Test.P{i}"), 100);
+            c.toggle(&format!("System.Test.P{i}"), 0.15);
         }
         assert_eq!(c.len(), MAX_COLUMNS);
-        assert!(!c.toggle("System.Test.P0", 100), "toggling a chosen column removes it");
+        assert!(!c.toggle("System.Test.P0", 0.15), "toggling a chosen column removes it");
         assert_eq!(c.len(), MAX_COLUMNS - 1);
-        assert!(c.toggle("System.Test.New", 5), "room again");
-        assert_eq!(c.get(c.len() - 1).unwrap().width, MIN_WIDTH, "a width is kept in range");
+        assert!(c.toggle("System.Test.New", 0.001), "room again");
+        assert_eq!(c.get(c.len() - 1).unwrap().ratio, MIN_RATIO, "a ratio is kept in range");
         c.move_to(0, 2);
         assert_eq!(c.get(2).unwrap().name, "System.Test.P1");
-        c.set_width(0, 5000);
-        assert_eq!(c.get(0).unwrap().width, MAX_WIDTH);
-        assert!(!c.toggle("bad name", 100));
+        c.set_ratio(0, 5.0);
+        assert_eq!(c.get(0).unwrap().ratio, MAX_RATIO);
+        assert!(!c.toggle("bad name", 0.15));
     }
 
     #[test]
     fn fitting_takes_whole_columns_in_order() {
-        assert_eq!(fit_count([100, 100, 100], 250.), 2);
-        assert_eq!(fit_count([100, 300, 50], 250.), 1, "a column that does not fit stops the rest");
+        assert_eq!(fit_count([100., 100., 100.], 250.), 2);
+        assert_eq!(fit_count([100., 300., 50.], 250.), 1, "a column that does not fit stops the rest");
         assert_eq!(fit_count([], 250.), 0);
-        assert_eq!(fit_count([100], 99.), 0);
+        assert_eq!(fit_count([100.], 99.), 0);
     }
 
     #[test]

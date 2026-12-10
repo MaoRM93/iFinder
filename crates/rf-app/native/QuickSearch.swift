@@ -385,9 +385,9 @@ private final class ConcentricGlassView: NSGlassEffectView {
 
 @available(macOS 27.2, *)
 private final class WorkspaceGlass: NSView {
-    var menuOpen = false
+    var menuOpenCount = 0
     var keepsActiveAppearance: Bool {
-        window?.isKeyWindow == true || (menuOpen && NSApp.isActive)
+        window?.isKeyWindow == true || (menuOpenCount > 0 && NSApp.isActive)
     }
     let backdrop = NSVisualEffectView()
     let effects = NSGlassEffectContainerView()
@@ -611,7 +611,11 @@ func ifinderGlassMenuOpen(_ ptr: UnsafeMutableRawPointer, _ open: UInt8) {
     guard #available(macOS 27.2, *) else { return }
     let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
     guard let glass = view.superview?.subviews.first(where: { $0 is WorkspaceGlass }) as? WorkspaceGlass else { return }
-    glass.menuOpen = open != 0
+    if open != 0 {
+        glass.menuOpenCount += 1
+    } else {
+        glass.menuOpenCount = max(0, glass.menuOpenCount - 1)
+    }
     glass.updateBackdrop()
 }
 

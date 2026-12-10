@@ -67,6 +67,14 @@ fn unix_secs(t: Option<SystemTime>) -> Option<u32> {
     t?.duration_since(SystemTime::UNIX_EPOCH).ok().and_then(|d| u32::try_from(d.as_secs()).ok())
 }
 
+fn compressed_media(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        matches!(ext.to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "heic" | "avif" | "webp" | "mp3" | "aac" | "mp4" | "m4v" | "mkv"
+            | "zip" | "7z" | "rar" | "gz" | "xz" | "zst" | "bz2")
+    })
+}
+
 /// Reads and compresses one file in memory (stored when Deflate doesn't help).
 fn pack(path: &Path, level: u32) -> Result<Packed> {
     #[cfg(unix)]
@@ -78,7 +86,7 @@ fn pack(path: &Path, level: u32) -> Result<Packed> {
     let raw = std::fs::read(path).with_context(|| format!("Dosya okunamadı: {}", path.display()))?;
     let crc = crc32fast::hash(&raw);
     let size = raw.len() as u64;
-    if level == 0 || raw.is_empty() {
+    if level == 0 || raw.is_empty() || (level < 9 && compressed_media(path)) {
         return Ok(Packed { method: STORED, crc, size, data: raw });
     }
     let mut enc = DeflateEncoder::new(Vec::with_capacity(raw.len() / 2 + 64), Compression::new(level.min(9)));
@@ -291,8 +299,8 @@ fn central_entry(w: &Written, force64: bool) -> Vec<u8> {
 }
 
 /// Writes `items` as a ZIP to `part`. `force64` (tests) writes every ZIP64 record.
-pub(crate) fn write(items: &[Item], part: &Path, level: u32, ctx: &mut CompressCtx, force64: bool) -> Result<()> {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
+pub(crate) fn write(items: &[Item], part: &Path, level: u32, ctx: &mut CompressCtx, force64: bool, threads: Option<u32>) -> Result<()> {
+    let threads = threads.map(|n| n as usize).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())).clamp(1, 32);
     let pool = Pool {
         items,
         level,
@@ -384,7 +392,7 @@ pub(crate) fn write(items: &[Item], part: &Path, level: u32, ctx: &mut CompressC
 /// A big file: Deflate-streamed by the writer, then its local header patched in place.
 fn stream_big<W: Write + Seek>(out: &mut Out<W>, w: &mut Written, item: &Item, level: u32, ctx: &mut CompressCtx) -> Result<()> {
     // ZIP64 header layout from the start, so the patch has room for any size
-    w.method = if level == 0 { STORED } else { DEFLATE };
+    w.method = if level == 0 || (level < 9 && compressed_media(&item.path)) { STORED } else { DEFLATE };
     let header = local_header(w, true);
     out.put(&header)?;
     let data_start = out.pos;
@@ -409,7 +417,7 @@ fn stream_big<W: Write + Seek>(out: &mut Out<W>, w: &mut Written, item: &Item, l
             ctx.emit(false);
         }
     };
-    if level == 0 {
+    if w.method == STORED {
         feed(&mut out.w)?;
     } else {
         let mut enc = DeflateEncoder::new(&mut out.w, Compression::new(level.min(9)));
@@ -502,7 +510,7 @@ mod tests {
         for level in [0, 1, 6, 9] {
             let arch = b.join(format!("a{level}.zip"));
             let (mut p, c) = (|_| {}, || false);
-            write(&items(&root), &arch, level, &mut ctx(&mut p, &c), false).unwrap();
+            write(&items(&root), &arch, level, &mut ctx(&mut p, &c), false, None).unwrap();
             check(&arch, &root);
         }
         let _ = fs::remove_dir_all(&b);
@@ -515,7 +523,7 @@ mod tests {
         tree(&root);
         let arch = b.join("z64.zip");
         let (mut p, c) = (|_| {}, || false);
-        write(&items(&root), &arch, 6, &mut ctx(&mut p, &c), true).unwrap();
+        write(&items(&root), &arch, 6, &mut ctx(&mut p, &c), true, None).unwrap();
         check(&arch, &root);
         let _ = fs::remove_dir_all(&b);
     }
@@ -532,7 +540,7 @@ mod tests {
             n.get() > 20
         });
         let mut cx = ctx(&mut p, &c);
-        assert!(write(&items(&root), &arch, 6, &mut cx, false).is_err());
+        assert!(write(&items(&root), &arch, 6, &mut cx, false, None).is_err());
         assert!(cx.was_cancelled);
         let _ = fs::remove_dir_all(&b);
     }

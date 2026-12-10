@@ -33,6 +33,7 @@ resvg = { version = "0.46", default-features = false, features = ["text", "syste
 kamadak-exif = "0.6"
 encoding_rs = "0.8"
 libc = "0.2"
+tempfile = "3.27"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSPropertyList", "NSURL", "NSArray", "NSFileManager", "NSFileCoordinator", "NSItemProvider", "NSProgress", "NSOperation", "NSDate", "NSError", "NSData", "NSValue", "NSThread"] }
 objc2-quick-look-thumbnailing = "0.3"

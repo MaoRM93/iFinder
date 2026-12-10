@@ -401,7 +401,7 @@ impl FolderView {
         let mut g3: Vec<Item> = Vec::new();
         if mp.create_shortcut {
             let link_items = items.to_vec();
-            g3.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| create_shortcuts(link_items.clone())));
+            g3.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| send_shortcuts_to_desktop(link_items.clone())));
         }
         if !self.is_search() && !all_packages {
             let sel = items.to_vec();
@@ -416,20 +416,12 @@ impl FolderView {
             g3.push(Item::action(t!("Diğer panele kopyala"), icon(L::CopyPlus), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Copy, c.clone())))));
             g3.push(Item::action(t!("Diğer panele taşı"), icon(L::MoveRight), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, m.clone())))));
         }
-        let zip_items = items.to_vec();
-        let z7_items = items.to_vec();
-        let dlg_items = items.to_vec();
-        if mp.compress {
-            g3.push(Item::sub(
-                t!("Sıkıştır"),
-                icon(L::Archive),
-                vec![
-                    Item::action(t!("Arşiv oluştur…"), icon(L::Archive), move |w, cx| create_archive_dialog(dlg_items.clone(), w, cx)),
-                    Item::Separator,
-                    Item::action(t!("ZIP olarak sıkıştır"), icon(L::FileArchive), move |_, cx| compress(cx, zip_items.clone(), rf_archive::Format::Zip)),
-                    Item::action(t!("7z olarak sıkıştır"), icon(L::FileArchive), move |_, cx| compress(cx, z7_items.clone(), rf_archive::Format::SevenZ)),
-                ],
-            ));
+        if mp.compress && !items.is_empty() {
+            let sources = items.to_vec();
+            let current = self.current_dir().filter(|dir| dir.is_absolute());
+            g3.push(Item::action(t!("Sıkıştır"), icon(L::Archive), move |w, cx| {
+                create_archive_dialog(sources.clone(), current.clone(), w, cx)
+            }));
         }
         if mp.compress && !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)) {
             use crate::status_center::ExtractTo;
@@ -948,43 +940,42 @@ fn archive_stem(items: &[PathBuf]) -> Option<(PathBuf, String)> {
         }
         .unwrap_or_else(|| "Arşiv".into())
     } else {
-        rf_core::history::display_name(&dir)
+        crate::i18n::tx("", "{first} and others ({count} files)")
+            .replace("{count}", &items.len().to_string())
+            .replace("{first}", &rf_core::history::display_name(first))
     };
     Some((dir, stem))
 }
 
-fn compress(cx: &mut App, items: Vec<PathBuf>, format: rf_archive::Format) {
-    let Some((dir, stem)) = archive_stem(&items) else { return };
-    let dest = dir.join(format!("{stem}.{}", format.extension()));
-    crate::status_center::compress(cx, items, dest, format);
-}
-
 /// Files' "Create archive" dialog: name, format and compression level.
-fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+pub(crate) fn create_archive_dialog(items: Vec<PathBuf>, directory: Option<PathBuf>, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Choice, Kind};
     let Some((dir, stem)) = archive_stem(&items) else { return };
-    let count = items.len();
     let format = std::rc::Rc::new(std::cell::Cell::new(0usize));
-    let level = std::rc::Rc::new(std::cell::Cell::new(2usize));
+    let level = std::rc::Rc::new(std::cell::Cell::new(1usize));
     let protect = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let split = std::rc::Rc::new(std::cell::Cell::new(0usize));
-    let dict = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let threads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let destination = Rc::new(std::cell::RefCell::new(directory.unwrap_or(dir)));
+    let chosen_destination = destination.clone();
     let formats = [
         ("ZIP", rf_archive::Format::Zip),
         ("7z", rf_archive::Format::SevenZ),
         ("tar.zst", rf_archive::Format::TarZst),
         ("tar.gz", rf_archive::Format::TarGz),
+        ("tar.xz", rf_archive::Format::TarXz),
+        ("tar.bz2", rf_archive::Format::TarBz2),
         ("tar", rf_archive::Format::Tar),
     ];
     let choices = vec![
         Choice { label: t!("Biçim").into(), options: formats.iter().map(|(n, _)| SharedString::from(*n)).collect(), selected: format.clone() },
         Choice {
-            label: t!("Sıkıştırma düzeyi").into(),
-            options: vec![t!("Yok").into(), t!("Hızlı").into(), t!("Normal").into(), t!("En yüksek").into()],
+            label: crate::i18n::tx("", "Compression level").into(),
+            options: vec![t!("Hızlı").into(), crate::i18n::tx("", "Balanced").into(), crate::i18n::tx("", "Maximum").into()],
             selected: level.clone(),
         },
         // ZIP: AES-256; 7z: AES-256 with encrypted names
-        Choice { label: t!("Parola").into(), options: vec![t!("Yok").into(), t!("Parola koy…").into()], selected: protect.clone() },
+        Choice { label: crate::i18n::tx("", "Encryption").into(), options: vec![t!("Yok").into(), "AES-256".into()], selected: protect.clone() },
         // (parts as 7-Zip names them: name.zip.001, .002, ...)
         Choice {
             label: t!("Parçalara böl").into(),
@@ -992,12 +983,28 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
             selected: split.clone(),
         },
         Choice {
-            label: t!("Sözlük boyutu (7z)").into(),
-            options: std::iter::once(SharedString::from(t!("Otomatik"))).chain(DICT_SIZES.iter().map(|(n, _)| SharedString::from(*n))).collect(),
-            selected: dict.clone(),
+            label: crate::i18n::tx("", "Compression threads").into(),
+            options: ["自动", "1", "4", "8"].into_iter().map(SharedString::from).collect(),
+            selected: threads.clone(),
         },
     ];
-    let create = Button::new(t!("Oluştur"), Kind::Primary, move |name, window, cx| {
+    let format_for_rows = format.clone();
+    let protection_for_rows = protect.clone();
+    let available = move |row| {
+        let fmt = formats[format_for_rows.get()].1;
+        match row {
+            1 => fmt != rf_archive::Format::Tar,
+            2 | 3 => fmt.encrypts(),
+            4 => match fmt {
+                rf_archive::Format::Zip => protection_for_rows.get() == 0,
+                rf_archive::Format::SevenZ | rf_archive::Format::TarZst => true,
+                _ => false,
+            },
+            _ => true,
+        }
+    };
+    let available_for_submit = available.clone();
+    let create = Button::new(crate::i18n::tx("", "OK"), Kind::Primary, move |name, window, cx| {
         let name = name.unwrap_or_default();
         let name = name.trim();
         if name.is_empty() {
@@ -1006,16 +1013,23 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
             return Err(t!("Ad şu karakterleri içeremez: \\ / : * ? \" < > |").into());
         }
-        let lvl = [0, 1, 5, 9][level.get().min(3)];
+        let lvl = [1, 5, 9][level.get().min(2)];
         let fmt = formats.get(format.get()).map(|f| f.1).unwrap_or(rf_archive::Format::Zip);
-        let volume_size = split.get().checked_sub(1).and_then(|i| SPLIT_SIZES.get(i)).map(|s| s.1);
-        let dict_size = dict.get().checked_sub(1).and_then(|i| DICT_SIZES.get(i)).map(|s| s.1);
-        let dest = dir.join(format!("{name}.{}", fmt.extension()));
-        let opts = rf_archive::CompressOptions { password: None, dict_size, volume_size };
-        if protect.get() == 1 {
-            if !fmt.encrypts() {
-                return Err(t!("tar biçimleri parola desteklemez; ZIP ya da 7z seçin").into());
-            }
+        let volume_size = if available_for_submit(3) {
+            split.get().checked_sub(1).and_then(|i| SPLIT_SIZES.get(i)).map(|s| s.1)
+        } else {
+            None
+        };
+        let dest = chosen_destination.borrow().join(format!("{name}.{}", fmt.extension()));
+        let settings = cx.global::<crate::settings::Settings>();
+        let opts = rf_archive::CompressOptions {
+            volume_size,
+            threads: if available_for_submit(4) { [None, Some(1), Some(4), Some(8)][threads.get()] } else { None },
+            windows_names: settings.archive_windows_names,
+            skip_macos_metadata: settings.archive_skip_macos_metadata,
+            ..Default::default()
+        };
+        if available_for_submit(2) && protect.get() == 1 {
             // asked after this dialog closes (one dialog at a time)
             let items = items.clone();
             let d = dest.clone();
@@ -1030,19 +1044,21 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         Ok(())
     });
     crate::prompt::show_with(
-        t!("Arşiv oluştur"),
-        Some(format!("{} — {}", crate::i18n::items(count),t!("uzantı biçime göre eklenir"))),
-        Some((stem, t!("Arşiv adı").to_string())),
+        t!("Sıkıştır"),
+        None,
+        Some((stem, crate::i18n::tx("", "File name").to_string())),
         choices,
-        vec![create, Button::cancel()],
+        vec![Button::cancel(), create],
         window,
         cx,
     );
+    crate::prompt::archive_fields(crate::i18n::tx("", "File name"), 2, window, cx);
+    crate::prompt::archive_destination(destination, window, cx);
+    crate::prompt::archive_choice_availability(available, window, cx);
 }
 
 /// "Split into parts" sizes: e-mail attachments, a CD, FAT32's file limit (4 GB less 1 MB).
-const SPLIT_SIZES: &[(&str, u64)] = &[("25 MB", 25 << 20), ("100 MB", 100 << 20), ("700 MB", 700 << 20), ("1 GB", 1 << 30), ("4 GB", (4 << 30) - (1 << 20))];
-const DICT_SIZES: &[(&str, u64)] = &[("1 MB", 1 << 20), ("16 MB", 16 << 20), ("64 MB", 64 << 20), ("256 MB", 256 << 20)];
+const SPLIT_SIZES: &[(&str, u64)] = &[("100 MB", 100 << 20), ("1 GB", 1 << 30), ("4 GB", (4 << 30) - (1 << 20))];
 
 type Finish = Rc<dyn Fn(&mut App, String)>;
 
@@ -1086,15 +1102,18 @@ fn open_terminal(d: PathBuf) {
     });
 }
 
-/// A shortcut next to each item (unique name), like Explorer's "Create shortcut": a `.lnk` on
-/// Windows, a symlink named "<name> bağlantısı" on macOS.
-fn create_shortcuts(items: Vec<PathBuf>) {
+/// Creates Finder aliases on the Desktop using the original item names.
+fn send_shortcuts_to_desktop(items: Vec<PathBuf>) {
+    static DESKTOP_ALIASES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     std::thread::spawn(move || {
-        rf_mac::shell::ensure_com();
+        let Some(desktop) = dirs::desktop_dir() else {
+            log::warn!("shortcut: Desktop directory unavailable");
+            return;
+        };
+        let _guard = DESKTOP_ALIASES.lock().unwrap_or_else(|e| e.into_inner());
         for target in items {
-            let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
-            let (base, ext) = crate::ops::shortcut_name(&name.to_string_lossy(), true);
-            let link = rf_mac::fileops::unique_name(parent, &base, ext);
+            let Some(name) = target.file_name() else { continue };
+            let link = rf_mac::fileops::unique_name(&desktop, &name.to_string_lossy(), "");
             if let Err(e) = rf_mac::shortcut::create(&link, &target) {
                 log::warn!("shortcut: {e:#}");
             }

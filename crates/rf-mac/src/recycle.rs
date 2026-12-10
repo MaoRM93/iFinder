@@ -197,6 +197,46 @@ pub fn trash(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(dest)
 }
 
+/// Move a file to a private sibling directory before verifying it. Trash is only called
+/// with a verified, private path. A failed check restores the path without replacing a newer file.
+pub fn trash_verified_file(path: &Path, verify: impl FnOnce(&Path) -> bool) -> anyhow::Result<PathBuf> {
+    let parent = path.parent().ok_or_else(|| anyhow::anyhow!("Missing source directory"))?;
+    let name = path.file_name().ok_or_else(|| anyhow::anyhow!("Missing source name"))?;
+    let staging = tempfile::Builder::new().prefix(".rf-trash-").tempdir_in(parent)?;
+    let staged = staging.path().join(name);
+    std::fs::rename(path, &staged)?;
+    let result = if verify(&staged) {
+        trash(&staged)
+    } else {
+        Err(anyhow::anyhow!("源文件已变化，已保留原文件"))
+    };
+    match result {
+        Ok(trashed) => {
+            record_original(path, &trashed);
+            Ok(trashed)
+        }
+        Err(error) => {
+            use std::os::unix::ffi::OsStrExt;
+            let rollback = || -> std::io::Result<()> {
+                let from = std::ffi::CString::new(staged.as_os_str().as_bytes())?;
+                let to = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+                if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            };
+            let missing = std::fs::symlink_metadata(&staged)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+            if !missing && let Err(restore_error) = rollback() {
+                let preserved = staging.keep().join(name);
+                anyhow::bail!("{error}。原文件保留在 {}（{}）", preserved.display(), restore_error);
+            }
+            Err(error)
+        }
+    }
+}
+
 /// When the item landed in the Trash: moving it there is a rename, so the inode's change time
 /// is that moment (the Finder's "Date Added"). The modification time is the file's own and can
 /// be years older.
@@ -432,5 +472,35 @@ mod tests {
         assert!(std::fs::symlink_metadata(base.join("link")).is_err());
         assert_eq!(std::fs::read(base.join("target/keep.txt")).unwrap(), b"x");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+
+#[cfg(test)]
+mod verified_trash_tests {
+    use super::*;
+
+    #[test]
+    fn rejection_restores_source_without_touching_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.zip");
+        std::fs::write(&source, b"original").unwrap();
+        assert!(trash_verified_file(&source, |_| false).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn rejection_preserves_both_files_when_source_path_was_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.zip");
+        std::fs::write(&source, b"original").unwrap();
+        let mut preserved = PathBuf::new();
+        assert!(trash_verified_file(&source, |staged| {
+            preserved = staged.to_owned();
+            std::fs::write(&source, b"replacement").unwrap();
+            false
+        }).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(preserved).unwrap(), b"original");
     }
 }

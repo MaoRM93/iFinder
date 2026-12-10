@@ -254,7 +254,7 @@ struct Cols {
 #[derive(Clone)]
 struct ColumnResize;
 #[derive(Clone, Copy)]
-struct RecentColumnResize(usize, Pixels, u16);
+struct RecentColumnResize(usize, Pixels, f32);
 struct ColumnGhost;
 impl Render for ColumnGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -402,9 +402,9 @@ pub struct FolderView {
     grid_size: u8,
     /// Index into ROW_SIZES (Details row height), the "Size" slider in Details.
     row_size: u8,
-    /// Column resize in progress: (column, mouse x at start, width at start), live widths.
+    /// Column resize in progress: (column, mouse x at start, width at start), live relative ratios.
     col_drag: Option<(usize, f32, f32)>,
-    col_live: Option<[f32; 11]>,
+    col_live: Option<[f64; 11]>,
     /// The columns dragged since the last save, one bit each: only these get a stored width (the others stay automatic).
     col_dragged: u16,
     col_save_gen: u64,
@@ -480,7 +480,7 @@ pub struct FolderView {
     /// A recent item of the Home page pressed with the left button, and where: moved far enough, it is dragged out (`drag_paths_out`).
     home_press: Option<(PathBuf, Point<Pixels>)>,
     recent_resize: Option<RecentColumnResize>,
-    recent_widths: [Option<u16>; 2],
+    recent_ratios: [Option<f64>; 2],
     recent_save_gen: [u64; 2],
     /// Ctrl and the wheel turned so far toward the next size step (a touchpad turns in small pixel steps).
     zoom_acc: f32,
@@ -670,7 +670,7 @@ impl FolderView {
             picking: false,
             home_press: None,
             recent_resize: None,
-            recent_widths: [None; 2],
+            recent_ratios: [None; 2],
             recent_save_gen: [0; 2],
             zoom_acc: 0.0,
             name_hit: false,
@@ -3228,11 +3228,18 @@ impl FolderView {
         .detach();
     }
 
+    pub(super) fn table_width(&self) -> f32 {
+        (f32::from(self.content_width) - 20. - self.gutter()).max(320.)
+    }
+
     fn type_col_w(&self, cx: &App) -> Pixels {
         if self.is_search() {
-            // location shares the free width with the name instead of squeezing it
-            let free = f32::from(self.content_width) - 150. - 100. - 40. - self.gutter();
-            px((free * 0.45).clamp(160., 460.))
+            // location shares the remaining width proportionally with the name
+            let c = &cx.global::<crate::settings::Settings>().columns;
+            let w = self.col_widths(cx);
+            let taken = (if c.modified { w[0] } else { 0. }) + (if c.size { w[3] } else { 0. });
+            let free = (self.table_width() - taken).max(0.);
+            px((free * 0.45).round().max(160.))
         } else {
             px(self.col_widths(cx)[2])
         }
@@ -3435,6 +3442,14 @@ impl FolderView {
         }
         let Some(path) = self.path_of(ei) else { return };
         let e = &self.entries[ei as usize];
+        if !self.picking && !e.is_dir() && rf_archive::is_supported(&path) && path.is_file() {
+            cx.defer(move |cx| {
+                if let Some(handle) = cx.active_window() {
+                    let _ = handle.update(cx, |_, window, cx| crate::status_center::extract_dialog(path, window, cx));
+                }
+            });
+            return;
+        }
         // A macOS package is one item: an application is launched (LaunchServices), any other
         // package opens in its application. Its insides are reached with "Show Package Contents".
         let package = e.is_package();
@@ -3458,10 +3473,7 @@ impl FolderView {
             }).detach();
             return;
         }
-        let browse = !e.is_dir()
-            && cx.global::<crate::settings::Settings>().browse_archives
-            && crate::archive_view::is_browsable(&path);
-        if e.is_dir() || browse {
+        if e.is_dir() {
             if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
                 cx.emit(FolderEvent::OpenInNewTab(Location::Path(path)));
             } else {
@@ -3541,15 +3553,20 @@ impl FolderView {
 
     // ---------- rendering ----------
 
-    /// Column widths (modified, created, type, size, tags, git, sync): the live drag, else Settings, with every column nobody has
-    /// dragged at the width its content measures (`auto_cols.rs`).
-    /// …then the commit columns (message, author, date, hash) at 7..11.
-    fn col_widths(&self, cx: &App) -> [f32; 11] {
+    /// Relative column ratios (modified, created, type, size, tags, git, sync, commit[0..4]):
+    /// the live drag ratios if active, else Settings.
+    fn col_ratios(&self, cx: &App) -> [f64; 11] {
         self.col_live.unwrap_or_else(|| {
             let c = &cx.global::<crate::settings::Settings>().columns;
-            let (a, b, g) = (c.widths, c.extra_widths, c.git_widths);
-            self.auto_cols.apply([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3]].map(f32::from))
+            let (a, b, g) = (c.width_ratios, c.extra_ratios, c.git_ratios);
+            [a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3]]
         })
+    }
+
+    /// Column widths in pixels for the current pane width, resolved from relative ratios
+    /// (`auto_cols.rs` keeps a minimum readability floor for untouched automatic columns on narrow panes).
+    fn col_widths(&self, cx: &App) -> [f32; 11] {
+        self.auto_cols.resolve(self.col_ratios(cx), self.table_width())
     }
 
     /// Which Details columns show: the ones turned on that make sense here (git inside a
@@ -3697,15 +3714,20 @@ impl FolderView {
             .border_color(p.divider)
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColumnResize>, _, cx| {
                 let Some((ix, sx, sw)) = this.col_drag else { return };
-                let mut w = this.col_widths(cx);
+                let table_w = this.table_width();
+                let w = this.col_widths(cx);
                 // no wider than the room left: a column that no longer fits is hidden, so
                 // widening one would make it (or its neighbour) vanish under the pointer
-                let most = (w[ix] + this.spare_width(cx)).clamp(w[ix].min(600.), 600.);
-                w[ix] = (sw - (f32::from(e.event.position.x) - sx)).clamp(70., most.max(70.)).round();
-                if this.col_live.as_ref().is_some_and(|cur| cur.get(ix) == Some(&w[ix])) {
+                let cap = (table_w * auto_cols::MAX_RATIO as f32).round();
+                let most = (w[ix] + this.spare_width(cx)).min(cap).max(auto_cols::MIN_COL_PX);
+                let new_px = (sw - (f32::from(e.event.position.x) - sx)).clamp(auto_cols::MIN_COL_PX, most).round();
+                let new_ratio = auto_cols::kept_ratio(ix, new_px, table_w);
+                let mut ratios = this.col_ratios(cx);
+                if (ratios[ix] - new_ratio).abs() < 1e-6 {
                     return;
                 }
-                this.col_live = Some(w);
+                ratios[ix] = new_ratio;
+                this.col_live = Some(ratios);
                 this.col_dragged |= 1 << ix;
                 this.schedule_col_save(cx);
                 cx.notify();
@@ -3735,15 +3757,15 @@ impl FolderView {
             .children(self.props_header_cells(p, cx))
     }
 
-    fn store_col_width(c: &mut crate::settings::ColumnPrefs, ix: usize, width: u16) {
+    fn store_col_ratio(c: &mut crate::settings::ColumnPrefs, ix: usize, ratio: f64) {
         match ix {
-            0..=3 => c.widths[ix] = width,
-            4..=6 => c.extra_widths[ix - 4] = width,
-            _ => c.git_widths[(ix - 7).min(3)] = width,
+            0..=3 => c.width_ratios[ix] = ratio,
+            4..=6 => c.extra_ratios[ix - 4] = ratio,
+            _ => c.git_ratios[(ix - 7).min(3)] = ratio,
         }
     }
 
-    /// The column at `ix` gets its stock width again, which for most columns means "as wide as its content" (`auto_cols.rs`).
+    /// The column at `ix` gets its default proportional ratio again (`auto_cols.rs`).
     fn reset_col_width(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.col_drag = None;
         self.col_live = None;
@@ -3751,15 +3773,15 @@ impl FolderView {
         self.col_save_gen += 1;
         let d = crate::settings::ColumnPrefs::default();
         let stock = match ix {
-            0..=3 => d.widths[ix],
-            4..=6 => d.extra_widths[ix - 4],
-            _ => d.git_widths[(ix - 7).min(3)],
+            0..=3 => d.width_ratios[ix],
+            4..=6 => d.extra_ratios[ix - 4],
+            _ => d.git_ratios[(ix - 7).min(3)],
         };
-        crate::settings::update(cx, |s| Self::store_col_width(&mut s.columns, ix, stock));
+        crate::settings::update(cx, |s| Self::store_col_ratio(&mut s.columns, ix, stock));
         cx.notify();
     }
 
-    /// Writes dragged column widths to Settings once the drag pauses (a save per move would
+    /// Writes dragged column ratios to Settings once the drag pauses (a save per move would
     /// rewrite settings.toml dozens of times a second).
     fn schedule_col_save(&mut self, cx: &mut Context<Self>) {
         self.col_save_gen += 1;
@@ -3770,14 +3792,13 @@ impl FolderView {
                 if v.col_save_gen != generation {
                     return;
                 }
-                if let Some(w) = v.col_live.take() {
+                if let Some(ratios) = v.col_live.take() {
                     v.col_drag = None;
-                    // only the columns that were dragged: the live widths of the others are measured ones, and storing them would
-                    // end their being automatic
+                    // only the columns that were dragged: the others keep their stock ratios
                     let dragged = std::mem::take(&mut v.col_dragged);
                     crate::settings::update(cx, |s| {
-                        for ix in (0..w.len()).filter(|ix| dragged & (1 << ix) != 0) {
-                            Self::store_col_width(&mut s.columns, ix, auto_cols::kept(ix, w[ix]));
+                        for ix in (0..ratios.len()).filter(|ix| dragged & (1 << ix) != 0) {
+                            Self::store_col_ratio(&mut s.columns, ix, ratios[ix]);
                         }
                     });
                 }
@@ -4006,6 +4027,7 @@ impl FolderView {
                 })
             };
             let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
+            let is_renaming = rename_input.is_some();
             let name_el: AnyElement = match rename_input {
                 // the box grows to the left (border + padding) so the text keeps its place
                 Some(inp) => div()
@@ -4014,6 +4036,7 @@ impl FolderView {
                         cx.listener(move |_, ev: &KeyDownEvent, _, cx| crate::rtl::handle_key_down(&input, ev, cx))
                     })
                     .flex_1()
+                    .min_w_0()
                     .h(px(24.))
                     .ml(px(-RENAME_INSET))
                     .px(px(RENAME_INSET - 1.))
@@ -4152,12 +4175,15 @@ impl FolderView {
                             e.link,
                         ))
                         .child(name_el)
-                        // encrypted: an archive member that needs a password, or an EFS file
-                        .children((e.attrs & rf_core::attrs::ENCRYPTED != 0).then(|| Icon::new(L::Lock).size(px(12.)).flex_shrink_0().text_color(p.text_secondary)))
-                        .children(tag_dots)
-                        .children(git_badge)
-                        .child(div().flex_1())
-                        .children(cloud_badge),
+                        .when(!is_renaming, |d| {
+                            d
+                                // encrypted: an archive member that needs a password, or an EFS file
+                                .children((e.attrs & rf_core::attrs::ENCRYPTED != 0).then(|| Icon::new(L::Lock).size(px(12.)).flex_shrink_0().text_color(p.text_secondary)))
+                                .children(tag_dots)
+                                .children(git_badge)
+                                .child(div().flex_1())
+                                .children(cloud_badge)
+                        }),
                 )
                 .children(tag_cell)
                 .children(git_cell)
@@ -4655,11 +4681,14 @@ impl FolderView {
         let has_recent = !recent.is_empty() && shown("recent");
         let need_recent_fda = recent.is_empty() && shown("recent") && crate::background::full_disk_access(cx) == Some(false);
         let has_devices = has_devices && shown("devices");
-        let mut widths = cx.global::<crate::settings::Settings>().columns.recent_widths;
-        for (width, live) in widths.iter_mut().zip(self.recent_widths) {
-            *width = live.unwrap_or(*width);
+        let recent_table_w = (f32::from(self.content_width) - 48.).clamp(360., 1000.);
+        let mut ratios = cx.global::<crate::settings::Settings>().columns.recent_ratios;
+        for (ratio, live) in ratios.iter_mut().zip(self.recent_ratios) {
+            *ratio = live.unwrap_or(*ratio);
         }
-        let [name_width, access_width] = widths.map(|w| px(w.clamp(72, 600) as f32));
+        let max_recent_col = (recent_table_w * 0.65).round().max(72.);
+        let widths = ratios.map(|r| ((r.clamp(0.08, 0.65) as f32) * recent_table_w).round().clamp(72., max_recent_col));
+        let [name_width, access_width] = widths.map(px);
         let handle = |ix: usize, cx: &mut Context<Self>| {
             div()
                 .id(("recent-column-resize", ix))
@@ -4672,9 +4701,9 @@ impl FolderView {
                 .child(div().mx_auto().w(px(1.)).h_full().bg(p.divider))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.recent_resize = Some(RecentColumnResize(ix, event.position.x, widths[ix].clamp(72, 600)));
+                    this.recent_resize = Some(RecentColumnResize(ix, event.position.x, widths[ix]));
                 }))
-                .on_drag(RecentColumnResize(ix, px(0.), 0), |_, _, _, cx| cx.new(|_| ColumnGhost))
+                .on_drag(RecentColumnResize(ix, px(0.), 0.), |_, _, _, cx| cx.new(|_| ColumnGhost))
         };
         let mut recent_list = v_flex().gap_1().w_full().max_w(px(1000.));
         if !recent.is_empty() {
@@ -4691,21 +4720,24 @@ impl FolderView {
                     .border_color(p.divider)
                     .on_drag_move(cx.listener(|this, event: &DragMoveEvent<RecentColumnResize>, _, cx| {
                         let Some(RecentColumnResize(ix, start, width)) = this.recent_resize else { return };
+                        let table_w = (f32::from(this.content_width) - 48.).clamp(360., 1000.);
+                        let max_px = (table_w * 0.65).round().max(72.);
                         let delta = f32::from(event.event.position.x - start);
                         let delta = if ix == 0 { delta } else { -delta };
-                        let width = (f32::from(width) + delta).round().clamp(72., 600.) as u16;
-                        if this.recent_widths[ix] == Some(width) {
+                        let new_px = (width + delta).round().clamp(72., max_px);
+                        let ratio = (((f64::from(new_px) / f64::from(table_w)).clamp(0.08, 0.65) * 10_000.0).round()) / 10_000.0;
+                        if this.recent_ratios[ix].is_some_and(|cur| (cur - ratio).abs() < 1e-6) {
                             return;
                         }
-                        this.recent_widths[ix] = Some(width);
+                        this.recent_ratios[ix] = Some(ratio);
                         this.recent_save_gen[ix] += 1;
                         let generation = this.recent_save_gen[ix];
                         cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
                             let _ = this.update(cx, |this, cx| {
                                 if this.recent_save_gen[ix] == generation {
-                                    crate::settings::update(cx, |s| s.columns.recent_widths[ix] = width);
-                                    this.recent_widths[ix] = None;
+                                    crate::settings::update(cx, |s| s.columns.recent_ratios[ix] = ratio);
+                                    this.recent_ratios[ix] = None;
                                     cx.notify();
                                 }
                             });

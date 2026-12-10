@@ -496,7 +496,7 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
         .into_any_element()
 }
 
-fn credit_row(p: &Palette, id: &'static str, title: &str, desc: &str, url: &'static str, image: Option<std::sync::Arc<RenderImage>>) -> AnyElement {
+fn credit_row(p: &Palette, id: &'static str, title: &str, url: &'static str, image: Option<std::sync::Arc<RenderImage>>) -> AnyElement {
     let icon = div().size(px(18.)).flex_shrink_0().child(match image {
         Some(image) => gpui_kit::img(image).size(px(18.)).object_fit(ObjectFit::Contain).into_any_element(),
         None => Icon::new(L::Globe).size(px(18.)).text_color(p.text).into_any_element(),
@@ -505,7 +505,7 @@ fn credit_row(p: &Palette, id: &'static str, title: &str, desc: &str, url: &'sta
         .id(id)
         .hover(|s| s.bg(p.pressed))
         .on_click(move |_, _, _| open_url(url))
-        .child(card_body_with_icon(p, icon, title.to_owned().into(), Some(desc.to_owned().into()),
+        .child(card_body_with_icon(p, icon, title.to_owned().into(), None,
             Some(Icon::new(L::SquareArrowOutUpRight).size(px(14.)).text_color(p.text_secondary).into_any_element())))
         .into_any_element()
 }
@@ -2111,9 +2111,16 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push(card(
         p,
         L::FileArchive,
-        t!("Arşivleri klasör gibi aç"),
+        crate::i18n::tx("", "Check archive file names for Windows compatibility"),
         None,
-        sw("browse-arc", p, s.browse_archives, |s, v| s.browse_archives = v),
+        sw("archive-windows-names", p, s.archive_windows_names, |s, v| s.archive_windows_names = v),
+    ));
+    v.push(card(
+        p,
+        L::FileArchive,
+        crate::i18n::tx("", "Exclude macOS metadata files when compressing"),
+        None,
+        sw("archive-macos-metadata", p, s.archive_skip_macos_metadata, |s, v| s.archive_skip_macos_metadata = v),
     ));
     v.push(card(
         p,
@@ -3180,11 +3187,11 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             sw("auto-check-upd", p, rf_mac::updater::automatic_checks(), |_, on| rf_mac::updater::set_automatic_checks(on)),
         ),
         section(p, "GitHub"),
-        link_row(p, "site", L::Globe, crate::i18n::tx("Proje sayfası", "Project page"), Some("github.com/MaoRM93/iFinder"), |_, _| open_url(SITE_URL)),
+        link_row(p, "site", L::Globe, crate::i18n::tx("Proje sayfası", "Project page"), None, |_, _| open_url(SITE_URL)),
         link_row(p, "gh-issue", L::MessageSquare, t!("Hata bildir ya da öneride bulun"), None, |_, _| open_url(ISSUES_URL)),
         link_row(p, "gh-notes", L::ScrollText, t!("Sürüm notları"), None, |_, _| open_url(RELEASES_URL)),
         section(p, t!("Yardım ve destek")),
-        link_row(p, "open-log", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), settings::app_dir().map(|d| d.display().to_string()).as_deref(), |_, _| {
+        link_row(p, "open-log", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), None, |_, _| {
             if let Some(d) = settings::app_dir() {
                 std::thread::spawn(move || {
                     if let Err(e) = rf_mac::shell::open(&d) {
@@ -3194,24 +3201,28 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             }
         }),
         section(p, "致谢"),
-        credit_row(p, "upstream", "rustyfiles (MIT)", "原始上游项目由 Özer Güzel 开发，采用 MIT 许可证。", UPSTREAM_URL,
-            RUSTYFILES_ICON.clone()),
-        credit_row(p, "brysk-source", "Brysk (MIT)", "由 rexmont/brysk 移植至 macOS，采用 MIT 许可证。", BRYSK_URL,
-            BRYSK_ICON.clone()),
-        credit_row(p, "maceverything-source", "MacEverything (MIT)", "内置极速全盘文件索引、FSEvents 增量监控与全文检索引擎。MIT 许可证。",
-            "https://github.com/MaoRM93/EverythinginMac", MACEVERYTHING_ICON.clone()),
-        credit_row(p, "finder-replace-source", "finder-replace (MIT)",
-            "基于 Mikhail Khrustik 的作品，以 Rust 移植 Finder 程序坞点击集成功能。完整 MIT 声明随 iFinder 附带。",
-            "https://github.com/mishamyrt/finder-replace", FINDER_REPLACE_ICON.clone()),
+        credit_row(p, "upstream", "rustyfiles", UPSTREAM_URL, RUSTYFILES_ICON.clone()),
+        credit_row(p, "brysk-source", "Brysk", BRYSK_URL, BRYSK_ICON.clone()),
+        credit_row(
+            p,
+            "maceverything-source",
+            "MacEverything",
+            "https://github.com/MaoRM93/EverythinginMac",
+            MACEVERYTHING_ICON.clone(),
+        ),
+        credit_row(
+            p,
+            "finder-replace-source",
+            "finder-replace",
+            "https://github.com/mishamyrt/finder-replace",
+            FINDER_REPLACE_ICON.clone(),
+        ),
         link_row(
             p,
             "license",
             L::ScrollText,
             crate::i18n::tx("Lisans ve bildirimler", "Licence and notices"),
-            Some(crate::i18n::tx(
-                "Uygulamayla gelen MIT lisansını ve kaynak bildirimlerini aç.",
-                "打开随应用附带的 MIT 许可证与署名声明。",
-            )),
+            None,
             |_, _| open_bundled_notices(),
         ),
         expander(
@@ -3222,25 +3233,25 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             None,
             None,
             move || {
-                let libs: &[(&str, &str)] = &[
-                    ("Sparkle", "MIT and bundled third-party notices"),
-                    ("GPUI, gpui-kit", "Apache-2.0"),
-                    ("objc2, block2, dispatch2", "MIT"),
-                    ("core-foundation", "MIT / Apache-2.0"),
-                    ("finder-replace (Rust port)", "MIT · Mikhail Khrustik"),
-                    ("RE2, Abseil", "BSD-3-Clause / Apache-2.0"),
-                    ("FilmCraft", "MIT / Apache-2.0"),
-                    ("Lucide icons", "ISC"),
-                    ("7-Zip (7zz)", "LGPL-2.1-or-later / BSD-3-Clause"),
-                    ("libarchive (macOS)", "BSD-2-Clause"),
-                    ("zip, flate2, zstd, rarchive, hadris", "MIT / Apache-2.0"),
-                    ("resvg, tiny-skia", "MPL-2.0"),
-                    ("syntect, image, rayon", "MIT / Apache-2.0"),
-                    ("notify", "CC0 / Artistic-2.0"),
-                    ("chrono, serde, toml", "MIT / Apache-2.0"),
+                let libs: &[&str] = &[
+                    "Sparkle",
+                    "GPUI, gpui-kit",
+                    "objc2, block2, dispatch2",
+                    "core-foundation",
+                    "finder-replace (Rust port)",
+                    "RE2, Abseil",
+                    "FilmCraft",
+                    "Lucide icons",
+                    "7-Zip (7zz)",
+                    "libarchive (macOS)",
+                    "zip, flate2, zstd, rarchive, hadris",
+                    "resvg, tiny-skia",
+                    "syntect, image, rayon",
+                    "notify",
+                    "chrono, serde, toml",
                 ];
                 libs.iter()
-                    .map(|(n, l)| sub(&pp, n, Some(l), div().into_any_element()))
+                    .map(|n| sub(&pp, n, None, div().into_any_element()))
                     .collect()
             },
             cx,

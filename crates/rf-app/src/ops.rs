@@ -23,8 +23,7 @@ const MENU_PASTE: u32 = 7;
 const MENU_TAG_BASE: u32 = 100;
 const MENU_EXTRACT_HERE: u32 = 10;
 const MENU_EXTRACT_TO: u32 = 11;
-const MENU_ZIP: u32 = 12;
-const MENU_7Z: u32 = 13;
+const MENU_COMPRESS: u32 = 12;
 const MENU_TAGS: u32 = 14;
 const MENU_OPEN_LOCATION: u32 = 15;
 const MENU_BULK_RENAME: u32 = 16;
@@ -192,12 +191,8 @@ fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'sta
         .ok();
 }
 
-/// The name (and extension) a shortcut to `name` gets in its own folder. Explorer's "Create
-/// shortcut" adds " - Kısayol" and "Paste shortcut" keeps the name (both `.lnk`); on macOS both
-/// are symlinks called "<name> bağlantısı" with no extension, the Finder's way of naming a link.
-/// The word comes from the existing "Bağlantı" string (Turkish takes the possessive suffix).
-pub(crate) fn shortcut_name(name: &str, created: bool) -> (String, &'static str) {
-    let _ = created;
+/// The localized name of an alias pasted into the current folder.
+fn shortcut_name(name: &str) -> (String, &'static str) {
     let word = t!("Bağlantı");
     let word = if word == "Bağlantı" { "bağlantısı".to_string() } else { word.to_lowercase() };
     (format!("{name} {word}"), "")
@@ -344,7 +339,7 @@ impl FolderView {
             let work = cx.background_spawn(async move {
                 for p in paths {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Kısayol".into());
-                    let (base, ext) = shortcut_name(&name, false);
+                    let (base, ext) = shortcut_name(&name);
                     // never overwrite: the platform's unique name ("x (2).lnk" / "x bağlantısı 2")
                     let link = rf_mac::fileops::unique_name(&dir, &base, ext);
                     if let Err(e) = rf_mac::shortcut::create(&link, &p) {
@@ -803,8 +798,7 @@ impl FolderView {
                 }
                 v.push(item(MENU_EXTRACT_PICK, t!("Şuraya çıkar…")));
             }
-            v.push(item(MENU_ZIP, t!("ZIP olarak sıkıştır")));
-            v.push(item(MENU_7Z, t!("7z olarak sıkıştır")));
+            v.push(item(MENU_COMPRESS, t!("Sıkıştır")));
             v.push(item(MENU_TAGS, t!("Etiketle…")));
             v.push(item(MENU_SHELF, t!("Rafa ekle\tCtrl+Shift+S")));
             if self.dual {
@@ -878,18 +872,15 @@ impl FolderView {
                     crate::status_center::extract_to(cx, tag_items.clone(), to);
                 }
                 MenuOutcome::Custom(MENU_EXTRACT_PICK) => crate::status_center::extract_pick(cx, tag_items.clone()),
-                MenuOutcome::Custom(id @ (MENU_ZIP | MENU_7Z)) => {
-                    let format = if id == MENU_ZIP { rf_archive::Format::Zip } else { rf_archive::Format::SevenZ };
-                    if let Some(first) = tag_items.first() {
-                        let dir = first.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                        let stem = if tag_items.len() == 1 {
-                            first.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Arşiv".into())
-                        } else {
-                            rf_core::history::display_name(&dir)
-                        };
-                        let dest = dir.join(format!("{stem}.{}", format.extension()));
-                        crate::status_center::compress(cx, tag_items.clone(), dest, format);
-                    }
+                MenuOutcome::Custom(MENU_COMPRESS) => {
+                    let (items, directory) = (tag_items.clone(), paste_dir_ui.clone());
+                    cx.defer(move |cx| {
+                        if let Some(handle) = cx.active_window() {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                crate::ctx_menu::create_archive_dialog(items, Some(directory), window, cx)
+                            });
+                        }
+                    });
                 }
                 MenuOutcome::Custom(MENU_TAGS) => v.tag_menu(tag_items.clone(), cx),
                 MenuOutcome::Custom(MENU_SHELF) => cx.emit(crate::folder_view::FolderEvent::AddToShelf(tag_items.clone())),

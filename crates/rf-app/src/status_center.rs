@@ -994,6 +994,140 @@ fn archive_progress(t: &Tracker) -> impl FnMut(rf_archive::Progress) + '_ {
     }
 }
 
+#[derive(Default)]
+struct FileProgress {
+    name: String,
+    bytes: Option<(u64, u64)>,
+    started: Option<Instant>,
+}
+
+fn track_file(sample: &parking_lot::Mutex<FileProgress>, p: &rf_archive::Progress) {
+    let mut sample = sample.lock();
+    if sample.name != p.current || p.entry_bytes.zip(sample.bytes).is_some_and(|(n, old)| n.0 < old.0) {
+        sample.name.clone_from(&p.current);
+        sample.started = Some(Instant::now());
+    }
+    sample.bytes = p.entry_bytes;
+}
+
+fn archive_job_dialog(cx: &mut App, id: u64, file: Option<Arc<parking_lot::Mutex<FileProgress>>>) {
+    if id == 0 { return; }
+    let Some(window) = cx.active_window() else { return };
+    let Some(ops) = cx.try_global::<OpsGlobal>().map(|ops| ops.0.clone()) else { return };
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            if crate::prompt::current(window, cx).is_some() { return; }
+            let title = if file.is_some() { crate::i18n::tx("", "Extracting") } else { crate::i18n::tx("", "Compressing") };
+            crate::prompt::show_progress(title, &ops, move |ops, p| {
+                let op = ops.ops.iter().find(|op| op.id == id)?;
+                if op.phase != OpPhase::Running { return None; }
+                let row = |fraction: Option<f32>, eta: Option<f64>| {
+                    let width = fraction.unwrap_or(0.).clamp(0., 1.);
+                    let eta = eta.filter(|s| s.is_finite() && *s >= 0.).map(|s| {
+                        let secs = s.ceil() as u64;
+                        format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+                    }).unwrap_or_else(|| "--:--:--".into());
+                    let percent = fraction.map_or_else(|| "—".into(), |_| format!("{:.0}%", (width * 100.).floor()));
+                    v_flex().gap_1().child(div().h(px(6.)).w_full().rounded_full().bg(p.pressed)
+                        .child(div().h_full().w(relative(width)).rounded_full().bg(p.accent)))
+                        .child(div().text_sm().text_color(p.text_secondary).child(crate::i18n::tx("", "{percent} complete, estimated time remaining: {eta}")
+                            .replace("{percent}", &percent).replace("{eta}", &eta)))
+                };
+                let mut body = v_flex().gap_3();
+                if let Some(sample) = &file {
+                    let sample = sample.lock();
+                    let fraction = sample.bytes.map(|(done, total)| if total == 0 { 1. } else { done as f32 / total as f32 });
+                    let eta = sample.bytes.zip(sample.started).and_then(|((done, total), start)| {
+                        (done > 0).then(|| start.elapsed().as_secs_f64() * total.saturating_sub(done) as f64 / done as f64)
+                    });
+                    body = body.child(v_flex().gap_1()
+                        .child(div().child(crate::i18n::tx("", "Current file")))
+                        .child(div().text_sm().truncate().child(sample.name.clone()))
+                        .child(row(fraction, eta)))
+                        .child(div().child(crate::i18n::tx("", "Total progress")));
+                }
+                let fraction = Some(if op.total == 0 { 0. } else { (op.done as f32 / op.total as f32).min(0.999) });
+                let pace = op.stats.pace(op.secs(), (op.done, op.total), op.bytes.get());
+                Some(body.child(row(fraction, pace.eta_secs.map(|s| s as f64))).into_any_element())
+            }, window, cx);
+        });
+    });
+}
+
+pub fn extract_dialog(archive: std::path::PathBuf, window: &mut Window, cx: &mut App) {
+    use crate::prompt::{Button, Check, Kind};
+    use std::{cell::Cell, rc::Rc};
+    let Some(parent) = archive.parent().map(std::path::Path::to_path_buf) else { return };
+    let direct_parent = parent.clone();
+    let initial = rf_archive::named_dir(&archive, &parent);
+    let remove = Rc::new(Cell::new(false));
+    let direct = Rc::new(Cell::new(false));
+    let checks = vec![
+        Check { label: crate::i18n::tx("", "Delete the archive after extraction").into(), checked: remove.clone() },
+        Check { label: crate::i18n::tx("", "Extract directly to the current folder").into(), checked: direct.clone() },
+    ];
+    let confirm = Button::new(crate::i18n::tx("", "OK"), Kind::Primary, move |value, _, cx| {
+        let destination = if direct.get() {
+            parent.clone()
+        } else {
+            let path = std::path::PathBuf::from(value.unwrap_or_default().trim());
+            if !path.is_absolute() {
+                return Err("请输入绝对路径".into());
+            }
+            path
+        };
+        let source = if remove.get() {
+            if !rf_archive::is_single_volume(&archive) {
+                return Err("分卷压缩包会保留原文件".into());
+            }
+            Some(ArchiveIdentity::read(&archive).ok_or_else(|| SharedString::from("无法确认源压缩文件，已保留原文件"))?)
+        } else {
+            None
+        };
+        extract_to(cx, vec![archive.clone()], ExtractTo::FromDialog { destination, source });
+        Ok(())
+    });
+    crate::prompt::show_checks(
+        crate::i18n::tx("", "Extract"), (initial.to_string_lossy().into_owned(), crate::i18n::tx("", "Save location").into()),
+        checks, vec![Button::cancel(), confirm], window, cx,
+    );
+    crate::prompt::archive_fields(crate::i18n::tx("", "Save location"), usize::MAX, window, cx);
+    crate::prompt::direct_destination(direct_parent, window, cx);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveIdentity {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl ArchiveIdentity {
+    fn matches_moved(&self, path: &std::path::Path) -> bool {
+        Self::read(path).is_some_and(|actual| {
+            self.device == actual.device && self.inode == actual.inode
+                && self.size == actual.size && self.modified == actual.modified
+        })
+    }
+
+    fn read(path: &std::path::Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path).ok()?;
+        if !m.is_file() || path.to_str().is_none() {
+            return None;
+        }
+        Some(Self {
+            device: m.dev(),
+            inode: m.ino(),
+            size: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
 /// Where an archive from the file list is extracted.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExtractTo {
@@ -1008,6 +1142,7 @@ pub enum ExtractTo {
     Into(std::path::PathBuf),
     /// "Smart", inside this folder (several archives extracted to a chosen folder).
     SmartInto(std::path::PathBuf),
+    FromDialog { destination: std::path::PathBuf, source: Option<ArchiveIdentity> },
 }
 
 /// Extracts each archive as its own job. Protected ones ask for their password one after the
@@ -1077,12 +1212,16 @@ fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: Extract
 
 fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     let title = match &to {
+        ExtractTo::FromDialog { .. } => crate::i18n::tx("", "Extracting").into(),
         ExtractTo::Into(d) | ExtractTo::SmartInto(d) => format!("{} {} → {}", t!("Çıkarılıyor:"), short(&archive), short(d)),
         _ => format!("{} {}", t!("Çıkarılıyor:"), short(&archive)),
     };
     // the folder holding the result, when it is a new one: opened afterwards if the user wants
     let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
     let made2 = made.clone();
+    let modal = matches!(&to, ExtractTo::FromDialog { .. });
+    let sample = Arc::new(parking_lot::Mutex::new(FileProgress::default()));
+    let worker_sample = sample.clone();
     let work = move |t: Arc<Tracker>| {
         let opts = crate::archive_view::options(&archive);
         let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -1107,11 +1246,26 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             ExtractTo::Into(d) => (d.clone(), Some(d.clone())),
             ExtractTo::Smart => smart(&parent),
             ExtractTo::SmartInto(d) => smart(d),
+            ExtractTo::FromDialog { destination, .. } => (destination.clone(), Some(destination.clone())),
         };
         let cancel = t.cancel.clone();
-        let mut prog = archive_progress(&t);
+        let mut tracker = archive_progress(&t);
+        let mut prog = |p| {
+            if modal { track_file(&worker_sample, &p); }
+            tracker(p);
+        };
         match rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => {
+            Ok(stats) => {
+                if let ExtractTo::FromDialog { source: Some(source), .. } = &to {
+                    anyhow::ensure!(
+                        !cancel.load(Ordering::Relaxed) && stats.skipped == 0
+                            && stats.files > 0 && ArchiveIdentity::read(&archive).as_ref() == Some(source),
+                        "已保留源压缩文件：解压未完整完成，或源文件已变化"
+                    );
+                    rf_mac::recycle::trash_verified_file(&archive, |staged| {
+                        !cancel.load(Ordering::Relaxed) && source.matches_moved(staged)
+                    })?;
+                }
                 *made2.lock() = result;
                 Ok(true)
             }
@@ -1133,13 +1287,13 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             }
         }
     });
-    start_with(cx, title, work, Some(done));
+    let id = start_with_id(cx, title, work, Some(done));
+    if modal { archive_job_dialog(cx, id, Some(sample)); }
 }
 
 /// Creates an archive with options: a password, a 7z dictionary size, parts of a given size.
 pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format, level: u32, opts: rf_archive::CompressOptions) {
-    let title = format!("{} {} → {}", t!("Sıkıştırılıyor:"), crate::i18n::items(sources.len()), short(&dest));
-    start(cx, title, move |t| {
+    let id = start_with_id(cx, crate::i18n::tx("", "Compressing").into(), move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress_with(&sources, &dest, format, level, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
@@ -1147,25 +1301,8 @@ pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
             Err(e) => Err(e),
         }
-    });
-}
-
-pub fn compress(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format) {
-    compress_level(cx, sources, dest, format, 5)
-}
-
-/// `level`: 0 store … 9 smallest.
-pub fn compress_level(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format, level: u32) {
-    let title = format!("{} {} → {}", t!("Sıkıştırılıyor:"), crate::i18n::items(sources.len()), short(&dest));
-    start(cx, title, move |t| {
-        let cancel = t.cancel.clone();
-        let mut prog = archive_progress(&t);
-        match rf_archive::compress(&sources, &dest, format, level, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => Ok(true),
-            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
-            Err(e) => Err(e),
-        }
-    });
+    }, None);
+    archive_job_dialog(cx, id, None);
 }
 
 pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
@@ -1821,7 +1958,7 @@ mod tests {
 
 const FLYOUT_W: f32 = 400.;
 
-struct ScPopup(Option<AnyWindowHandle>);
+struct ScPopup(Option<(AnyWindowHandle, AnyWindowHandle)>);
 impl Global for ScPopup {}
 
 /// Keeps the popup window in step with `Ops::open` (call from an observer of the ops entity).
@@ -1835,21 +1972,29 @@ pub fn sync_popup(ops: &Entity<Ops>, cx: &mut App) {
         (true, None) if !in_window => {
             let Some(owner) = owner else { return };
             // the app window keeps its active look (Mica, caption) while the flyout has focus
+            let _ = owner.update(cx, |_, w, _| crate::native_glass::set_menu_open(w, true));
             crate::gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
             let opened = if std::env::var_os("RF_INWINDOW_MENU").is_some() { None } else { open_popup(ops, owner, cx) };
             match opened {
-                Some(h) => cx.set_global(ScPopup(Some(h))),
+                Some(h) => cx.set_global(ScPopup(Some((h, owner)))),
                 None => ops.update(cx, |o, cx| {
+                    let _ = owner.update(cx, |_, w, _| crate::native_glass::set_menu_open(w, false));
                     crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
                     o.in_window = true;
                     cx.notify();
                 }),
             }
         }
-        (false, Some(h)) => {
+        (false, Some((h, owner))) => {
             crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
             cx.set_global(ScPopup(None));
-            let _ = h.update(cx, |_, w, _| w.remove_window());
+            cx.defer(move |cx| {
+                let _ = h.update(cx, |_, w, _| w.remove_window());
+                let _ = owner.update(cx, |_, w, _| {
+                    crate::native_glass::set_menu_open(w, false);
+                    w.refresh();
+                });
+            });
         }
         (false, None) if in_window => ops.update(cx, |o, _| o.in_window = false),
         _ => {}

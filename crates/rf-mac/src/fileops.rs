@@ -166,9 +166,19 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     fn exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
-        let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-        let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+        let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        if unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
+            if std::fs::symlink_metadata(to).is_ok() {
+                return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            return std::fs::rename(from, to);
+        }
+        Err(err)
     }
     let same_entry = match (std::fs::symlink_metadata(from), std::fs::symlink_metadata(to)) {
         (Ok(a), Ok(b)) => {

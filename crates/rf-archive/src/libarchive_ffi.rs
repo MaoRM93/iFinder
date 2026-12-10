@@ -50,6 +50,7 @@ unsafe extern "C" {
     fn archive_read_support_filter_all(a: *mut Archive) -> c_int;
     fn archive_read_support_format_all(a: *mut Archive) -> c_int;
     fn archive_read_support_format_raw(a: *mut Archive) -> c_int;
+    fn archive_read_set_format_option(a: *mut Archive, module: *const c_char, option: *const c_char, value: *const c_char) -> c_int;
     fn archive_read_open(
         a: *mut Archive,
         client_data: *mut c_void,
@@ -94,6 +95,7 @@ unsafe extern "C" {
     fn archive_entry_symlink(entry: *mut ArchiveEntryRaw) -> *const c_char;
 
     fn archive_entry_set_pathname(entry: *mut ArchiveEntryRaw, name: *const c_char);
+    fn archive_entry_set_pathname_utf8(entry: *mut ArchiveEntryRaw, name: *const c_char);
     fn archive_entry_set_size(entry: *mut ArchiveEntryRaw, size: i64);
     fn archive_entry_set_filetype(entry: *mut ArchiveEntryRaw, ft: c_int);
     fn archive_entry_set_perm(entry: *mut ArchiveEntryRaw, perm: libc::mode_t);
@@ -291,6 +293,9 @@ fn open_read_archive(reader: Box<dyn Read>, raw_format: bool) -> Result<(ReadGua
             check_rc(a, archive_read_support_format_raw(a), "libarchive ham biçim")?;
         } else {
             check_rc(a, archive_read_support_format_all(a), "libarchive biçim")?;
+            // Keep literal ._* members. libarchive's mac-ext reader otherwise consumes
+            // them as AppleDouble metadata, even when they are ordinary files.
+            let _ = archive_read_set_format_option(a, c"tar".as_ptr(), c"mac-ext".as_ptr(), ptr::null());
         }
     }
     let mut state = Box::new(ReadStreamState { reader, buf: vec![0u8; CHUNK], io_err: None });
@@ -391,6 +396,11 @@ pub(crate) fn extract_archive(
                 continue;
             }
             check_rc(guard.0, rc, "Arşiv okunamadı")?;
+            // A warning may indicate an unrepresentable name or a damaged member. It must
+            // prevent callers from treating the archive as safe to discard.
+            if rc == ARCHIVE_WARN {
+                ex.stats.skipped += 1;
+            }
 
             let name = entry_path(entry);
             let ft = unsafe { archive_entry_filetype(entry) as u32 } & AE_IFMT;
@@ -417,6 +427,8 @@ pub(crate) fn extract_archive(
                 // size within `parwrite::SMALL`, and cap reading so lying/streaming headers cannot OOM
                 // or bypass `MAX_EXTRACT_BYTES`.
                 if size > 0 && size <= parwrite::SMALL {
+                    ex.entry_bytes = Some((0, size));
+                    ex.emit(&name, true);
                     let mut r = ArchiveEntryReader(guard.0);
                     let mut data = Vec::with_capacity((size as usize).min(parwrite::SMALL as usize));
                     let mut limited = (&mut r).take(parwrite::SMALL + 1);
@@ -430,16 +442,18 @@ pub(crate) fn extract_archive(
                             anyhow::bail!("Arşiv çıkarılan boyut sınırını aştı");
                         }
                         ex.done = next_done.unwrap();
+                        ex.entry_bytes = Some((data.len() as u64, size));
                         ex.emit(&name, false);
+                        ex.entry_bytes = None;
                         pw.submit_mode(safe_destination(dest, &rel)?, data, mt, Some(mode))?;
                     } else {
                         // Entry exceeded its declared small size: stream already-read prefix + rest.
                         let mut chained = std::io::Cursor::new(data).chain(r);
-                        ex.file_mode(&rel, &name, &mut chained, mt, Some(mode))?;
+                        ex.file_mode(&rel, &name, &mut chained, mt, Some(mode), Some(size))?;
                     }
                 } else {
                     let mut r = ArchiveEntryReader(guard.0);
-                    ex.file_mode(&rel, &name, &mut r, mt, Some(mode))?;
+                    ex.file_mode(&rel, &name, &mut r, mt, Some(mode), Some(size))?;
                 }
             } else if ft == AE_IFLNK {
                 if let Some(rel) = sanitize(&name)? {
@@ -509,12 +523,17 @@ pub(crate) fn write_tar(
     items: &[Item],
     part: &Path,
     level: u32,
+    threads: Option<u32>,
     ctx: &mut CompressCtx,
 ) -> Result<()> {
     let file = BufWriter::with_capacity(CHUNK, File::create(part)?);
     match format {
         Format::TarZst => {
-            let enc = zstd::Encoder::new(file, zstd_level(level))?;
+            let mut enc = zstd::Encoder::new(file, zstd_level(level))?;
+            let workers = threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(4) as u32));
+            if workers > 1 && ctx.total >= 8 * 1024 * 1024 {
+                enc.multithread(workers)?;
+            }
             let enc = write_tar_with_writer(None, items, enc, level, ctx)?;
             enc.finish()?.flush()?;
         }
@@ -522,11 +541,11 @@ pub(crate) fn write_tar(
             let mut w = write_tar_with_writer(Some(Format::Tar), items, file, level, ctx)?;
             w.flush()?;
         }
-        Format::TarGz => {
-            let mut w = write_tar_with_writer(Some(Format::TarGz), items, file, level, ctx)?;
+        Format::TarGz | Format::TarXz | Format::TarBz2 => {
+            let mut w = write_tar_with_writer(Some(format), items, file, level, ctx)?;
             w.flush()?;
         }
-        _ => bail!("Desteklenmeyen TAR yazma biçimi"),
+        Format::Zip | Format::SevenZ => bail!("Desteklenmeyen TAR yazma biçimi"),
     }
     Ok(())
 }
@@ -579,7 +598,7 @@ pub(crate) fn write_tar_kind<W: Write>(
         let eg = EntryGuard(e);
         let c_name = CString::new(item.name.as_str()).context("Geçersiz arşiv girdi adı")?;
         unsafe {
-            archive_entry_set_pathname(eg.0, c_name.as_ptr());
+            archive_entry_set_pathname_utf8(eg.0, c_name.as_ptr());
             if let Some(mt) = item.mtime {
                 if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
                     archive_entry_set_mtime(eg.0, d.as_secs() as libc::time_t, d.subsec_nanos() as libc::c_long);
@@ -656,6 +675,8 @@ fn write_tar_with_writer<W: Write>(
     let kind = match filter_fmt {
         Some(Format::Tar) | None => Kind::Tar,
         Some(Format::TarGz) => Kind::TarGz,
+        Some(Format::TarXz) => Kind::TarXz,
+        Some(Format::TarBz2) => Kind::TarBz2,
         _ => Kind::Tar,
     };
     let ctx_ptr = ctx as *mut CompressCtx;

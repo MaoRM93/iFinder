@@ -37,9 +37,61 @@ fn decode_codepage(raw: &[u8], cp: u32) -> Option<String> {
     }
 }
 
+/// Sample valid legacy names as a group so short names benefit from longer entries.
+#[derive(Default)]
+pub(crate) struct ZipNameSample {
+    detector: Option<chardetng::EncodingDetector>,
+    bytes: usize,
+}
+
+impl ZipNameSample {
+    pub fn add(&mut self, raw: &[u8], fallback: &str) {
+        if self.bytes >= 64 * 1024 || std::str::from_utf8(raw).is_ok()
+            || decode_codepage(raw, 437).as_deref() != Some(fallback)
+        {
+            return;
+        }
+        self.bytes += raw.len();
+        let detector = self.detector.get_or_insert_with(chardetng::EncodingDetector::new);
+        detector.feed(raw, false);
+        // Separate entries without looking like part of a multibyte character.
+        detector.feed(b" ", false);
+    }
+
+    pub fn encoding(mut self) -> Option<&'static encoding_rs::Encoding> {
+        let detector = self.detector.as_mut()?;
+        if self.bytes < 8 { return None; }
+        detector.feed(b"", true);
+        let (encoding, scored) = detector.guess_assess(None, false);
+        use encoding_rs::{BIG5, EUC_KR, GBK, SHIFT_JIS};
+        (scored && [BIG5, EUC_KR, GBK, SHIFT_JIS].contains(&encoding)).then_some(encoding)
+    }
+}
+
+pub(crate) fn zip_encoding<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<&'static encoding_rs::Encoding> {
+    let mut sample = ZipNameSample::default();
+    // Sampling headers only. Cap both the number of reads and the input to the detector.
+    for i in 0..archive.len().min(256) {
+        let Ok(entry) = archive.by_index_raw(i) else { break };
+        if let Ok(name) = entry.name() {
+            sample.add(entry.name_raw(), &name);
+        }
+    }
+    sample.encoding()
+}
+
 /// Best name for an entry: valid UTF-8 bytes are UTF-8 (flagged or not); anything else is the
 /// legacy OEM code page; `fallback` (the zip crate's own decoding) if that fails too.
+#[cfg(test)]
 pub fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
+    entry_name_with(raw, fallback, None)
+}
+
+pub(crate) fn entry_name_with<'a>(
+    raw: &[u8], fallback: Cow<'a, str>, encoding: Option<&'static encoding_rs::Encoding>,
+) -> Cow<'a, str> {
     if raw.is_ascii() {
         return fallback;
     }
@@ -49,6 +101,9 @@ pub fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
     // An explicit Unicode extra field may already have supplied a decoded name.
     if decode_codepage(raw, 437).as_deref() != Some(fallback.as_ref()) {
         return fallback;
+    }
+    if let Some(name) = encoding.and_then(|encoding| encoding.decode_without_bom_handling_and_without_replacement(raw)) {
+        return Cow::Owned(name.into_owned());
     }
     if let Some(name) = decode_codepage(raw, 936)
         && name.chars().filter(|c| matches!(c, '一'..='鿿')).count() >= 2

@@ -2103,7 +2103,7 @@
   "id": "f67615c4",
   "key": "Kısayol oluştur",
   "tr": "Kısayol oluştur",
-  "en": "Create shortcut"
+  "en": "Send Shortcut to Desktop"
  },
  {
   "id": "89e95bd9",
@@ -11680,5 +11680,137 @@
   "key": "Finder'da Göster",
   "tr": "Finder'da Göster",
   "en": "Show in Finder"
+ },
+ {
+  "id": "59a39b59",
+  "key": "en:File name",
+  "tr": "",
+  "en": "File name"
+ },
+ {
+  "id": "6b6dbced",
+  "key": "en:Save",
+  "tr": "",
+  "en": "Save"
+ },
+ {
+  "id": "de0eea00",
+  "key": "en:Save location",
+  "tr": "",
+  "en": "Save location"
+ },
+ {
+  "id": "d183708c",
+  "key": "en:Compression level",
+  "tr": "",
+  "en": "Compression level"
+ },
+ {
+  "id": "100f7b70",
+  "key": "en:Balanced",
+  "tr": "",
+  "en": "Balanced"
+ },
+ {
+  "id": "d060a65e",
+  "key": "en:Maximum",
+  "tr": "",
+  "en": "Maximum"
+ },
+ {
+  "id": "6f728a49",
+  "key": "en:Encryption",
+  "tr": "",
+  "en": "Encryption"
+ },
+ {
+  "id": "704329eb",
+  "key": "en:Compression threads",
+  "tr": "",
+  "en": "Compression threads"
+ },
+ {
+  "id": "99997683",
+  "key": "en:Advanced settings",
+  "tr": "",
+  "en": "Advanced settings"
+ },
+ {
+  "id": "77b9fab2",
+  "key": "en:OK",
+  "tr": "",
+  "en": "OK"
+ },
+ {
+  "id": "e16a9361",
+  "key": "en:Extract",
+  "tr": "",
+  "en": "Extract"
+ },
+ {
+  "id": "2f2269ac",
+  "key": "en:Compressing",
+  "tr": "",
+  "en": "Compressing"
+ },
+ {
+  "id": "7020703f",
+  "key": "en:Extracting",
+  "tr": "",
+  "en": "Extracting"
+ },
+ {
+  "id": "9a261cb1",
+  "key": "en:Delete the archive after extraction",
+  "tr": "",
+  "en": "Delete the archive after extraction"
+ },
+ {
+  "id": "53ab84f0",
+  "key": "en:Extract directly to the current folder",
+  "tr": "",
+  "en": "Extract directly to the current folder"
+ },
+ {
+  "id": "454b0e21",
+  "key": "en:Current file",
+  "tr": "",
+  "en": "Current file"
+ },
+ {
+  "id": "696d8e71",
+  "key": "en:Total progress",
+  "tr": "",
+  "en": "Total progress"
+ },
+ {
+  "id": "34302a32",
+  "key": "en:Check archive file names for Windows compatibility",
+  "tr": "",
+  "en": "Check archive file names for Windows compatibility"
+ },
+ {
+  "id": "ea3c6c15",
+  "key": "en:Exclude macOS metadata files when compressing",
+  "tr": "",
+  "en": "Exclude macOS metadata files when compressing"
+ },
+ {
+  "id": "9dbc90d1",
+  "key": "en:Choose save location",
+  "tr": "",
+  "en": "Choose save location"
+ },
+ {
+  "id": "1c2b3a0f",
+  "key": "en:{first} and others ({count} files)",
+  "tr": "",
+  "en": "{first} and others ({count} files)"
+ },
+ {
+  "id": "6223a18d",
+  "key": "en:{percent} complete, estimated time remaining: {eta}",
+  "tr": "",
+  "en": "{percent} complete, estimated time remaining: {eta}"
  }
 ]

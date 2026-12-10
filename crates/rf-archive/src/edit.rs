@@ -366,12 +366,13 @@ fn rewrite_zip(
     ctx: &mut CompressCtx,
 ) -> Result<u64> {
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context("Zip dosyası okunamadı")?;
+    let encoding = names::zip_encoding(&mut za);
     let mut encrypted = false;
     let mut keep_bytes = 0u64;
     for i in 0..za.len() {
         let f = za.by_index_raw(i).context("Zip girdisi okunamadı")?;
         encrypted |= f.encrypted();
-        let name = names::entry_name(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?).into_owned();
+        let name = names::entry_name_with(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?, encoding).into_owned();
         if !removed(&name) {
             keep_bytes += f.compressed_size();
         }
@@ -383,7 +384,7 @@ fn rewrite_zip(
     for i in 0..za.len() {
         check(ctx)?;
         let f = za.by_index_raw(i).context("Zip girdisi okunamadı")?;
-        let name = names::entry_name(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?).into_owned();
+        let name = names::entry_name_with(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?, encoding).into_owned();
         if removed(&name) {
             n_removed += 1;
             continue;
@@ -516,7 +517,8 @@ fn rewrite_7z(
             part,
             5,
             if encrypted { opts.pw() } else { None },
-            None,
+            &super::CompressOptions::default(),
+            &[],
             ctx,
         )?;
     }

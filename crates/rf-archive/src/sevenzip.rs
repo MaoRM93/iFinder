@@ -10,10 +10,8 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -25,7 +23,6 @@ use super::{
     timeconv, unique_path,
 };
 
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Locates the bundled official `7zz` binary without searching Homebrew or `PATH`.
 pub fn sevenzip_exe() -> Option<PathBuf> {
@@ -59,25 +56,6 @@ fn require_exe() -> Result<PathBuf> {
     sevenzip_exe().context("7zz motoru bulunamadı (uygulama paketi eksik olabilir)")
 }
 
-struct StageGuard(PathBuf);
-
-impl StageGuard {
-    fn new(parent: &Path) -> Result<Self> {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = parent.join(format!(".rf-stage-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).with_context(|| format!("Geçici klasör oluşturulamadı: {}", dir.display()))?;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for StageGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Runs `7zz` with optional `stdin` password, capturing bounded stdout/stderr and polling `cancelled`.
 struct RunOut {
     code: i32,
@@ -86,12 +64,17 @@ struct RunOut {
     stderr: Vec<u8>,
 }
 
+enum ToolProgress {
+    Percent(u8),
+    Entry(String),
+}
+
 fn spawn_and_wait(
     exe: &Path,
     args: &[OsString],
     password: Option<&str>,
     total_bytes: u64,
-    mut on_pct: Option<&mut dyn FnMut(u8)>,
+    mut on_pct: Option<&mut dyn FnMut(u8, Option<&str>)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<RunOut> {
     let mut cmd = Command::new(exe);
@@ -113,7 +96,8 @@ fn spawn_and_wait(
     let stdout_pipe = child.stdout.take().unwrap();
     let stderr_pipe = child.stderr.take().unwrap();
 
-    let (pct_tx, pct_rx) = mpsc::channel::<u8>();
+    let track_entries = args.iter().any(|arg| arg == "-bb1");
+    let (pct_tx, pct_rx) = mpsc::channel::<ToolProgress>();
     let out_handle = std::thread::spawn(move || -> (Vec<u8>, bool) {
         const MAX_STDOUT: usize = 8 * 1024 * 1024;
         let mut reader = stdout_pipe;
@@ -122,6 +106,7 @@ fn spawn_and_wait(
         let mut buf = [0u8; 4096];
         let mut tok = Vec::new();
         let mut last_pct: u8 = 255;
+        let mut line = Vec::new();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
@@ -136,6 +121,19 @@ fn spawn_and_wait(
                         truncated = true;
                     }
                     for &b in &buf[..n] {
+                        if track_entries {
+                            match b {
+                                b'\n' | b'\r' => {
+                                    if let Some(name) = line.strip_prefix(b"- ").and_then(|name| std::str::from_utf8(name).ok()) {
+                                        let _ = pct_tx.send(ToolProgress::Entry(name.to_owned()));
+                                    }
+                                    line.clear();
+                                }
+                                0x08 => { line.clear(); }
+                                _ if line.len() < 4096 => line.push(b),
+                                _ => {}
+                            }
+                        }
                         if matches!(b, b'\r' | b'\n' | 0x08 | b' ') {
                             if tok.ends_with(b"%") && tok.len() >= 2 && tok.len() <= 4 {
                                 if let Ok(s) = std::str::from_utf8(&tok[..tok.len() - 1]) {
@@ -143,7 +141,7 @@ fn spawn_and_wait(
                                         let p = p.min(100);
                                         if p != last_pct {
                                             last_pct = p;
-                                            let _ = pct_tx.send(p);
+                                            let _ = pct_tx.send(ToolProgress::Percent(p));
                                         }
                                     }
                                 }
@@ -178,14 +176,23 @@ fn spawn_and_wait(
 
     let _ = total_bytes;
     let mut last_emit = Instant::now();
+    let mut percent = 0;
+    let mut entry = None;
+    let mut report = |event: ToolProgress, force| {
+        let changed = match event {
+            ToolProgress::Percent(value) => { percent = value; false }
+            ToolProgress::Entry(name) => { entry = Some(name); true }
+        };
+        if (force || changed || percent == 100 || last_emit.elapsed() >= Duration::from_millis(40))
+            && let Some(cb) = on_pct.as_deref_mut()
+        {
+            cb(percent, entry.as_deref());
+            last_emit = Instant::now();
+        }
+    };
     let status = loop {
-        while let Ok(p) = pct_rx.try_recv() {
-            if let Some(cb) = on_pct.as_deref_mut() {
-                if p == 100 || last_emit.elapsed() >= Duration::from_millis(40) {
-                    cb(p);
-                    last_emit = Instant::now();
-                }
-            }
+        while let Ok(event) = pct_rx.try_recv() {
+            report(event, false);
         }
         if cancelled() {
             let _ = child.kill();
@@ -207,13 +214,10 @@ fn spawn_and_wait(
         }
     };
 
-    while let Ok(p) = pct_rx.try_recv() {
-        if let Some(cb) = on_pct.as_deref_mut() {
-            cb(p);
-        }
-    }
-
     let (stdout, stdout_truncated) = out_handle.join().unwrap_or_default();
+    while let Ok(event) = pct_rx.try_recv() {
+        report(event, true);
+    }
     let stderr = err_handle.join().unwrap_or_default();
     Ok(RunOut {
         code: status.code().unwrap_or(-1),
@@ -490,11 +494,12 @@ pub fn test(
         OsString::from("--"),
         path.as_os_str().to_owned(),
     ];
-    let mut on_pct = |pct: u8| {
+    let mut on_pct = |pct: u8, _: Option<&str>| {
         progress(Progress {
             done_bytes: total.saturating_mul(pct as u64) / 100,
             total_bytes: total,
             current: String::new(),
+            entry_bytes: None,
         });
     };
     let out = spawn_and_wait(&exe, &args, opts.pw(), total, Some(&mut on_pct), cancelled)?;
@@ -561,21 +566,22 @@ pub fn extract(
     }
 
     fs::create_dir_all(dest).with_context(|| format!("Klasör oluşturulamadı: {}", dest.display()))?;
-    let stage = StageGuard::new(dest)?;
+    let stage = tempfile::Builder::new().prefix(".rf-stage-").tempdir_in(dest)?;
 
     let mut args = vec![
         OsString::from("x"),
         OsString::from("-y"),
         OsString::from("-snld"),
         OsString::from("-bsp1"),
+        OsString::from("-bb1"),
         OsString::from("-sccUTF-8"),
-        OsString::from(format!("-o{}", stage.0.display())),
+        OsString::from(format!("-o{}", stage.path().display())),
         OsString::from("--"),
         path.as_os_str().to_owned(),
     ];
     if !opts.only.is_empty() {
         if selected_raw.is_empty() {
-            progress(Progress { done_bytes: 0, total_bytes: 0, current: String::new() });
+            progress(Progress { done_bytes: 0, total_bytes: 0, current: String::new(), entry_bytes: None });
             return Ok(ExtractStats::default());
         }
         for p in &selected_raw {
@@ -583,35 +589,39 @@ pub fn extract(
         }
     }
 
-    let archive_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut on_pct = |pct: u8| {
+    let entry_sizes: std::collections::HashMap<_, _> = entries.iter()
+        .filter(|member| !member.entry.is_dir && !member.is_symlink)
+        .map(|member| (member.entry.path.as_str(), member.entry.size)).collect();
+    let mut on_pct = |pct: u8, current: Option<&str>| {
+        let entry_bytes = current.and_then(|name| {
+            let size = *entry_sizes.get(name)?;
+            let path = sanitize(name).ok()??;
+            let metadata = std::fs::symlink_metadata(stage.path().join(path)).ok();
+            let done = metadata.filter(|m| m.is_file()).map_or(0, |m| m.len().min(size));
+            Some((done, size))
+        });
         progress(Progress {
             done_bytes: total.saturating_mul(pct as u64) / 100,
             total_bytes: total,
-            current: archive_name.clone(),
+            current: current.unwrap_or_default().to_owned(),
+            entry_bytes,
         });
     };
 
     let out = spawn_and_wait(&exe, &args, opts.pw(), total, Some(&mut on_pct), cancelled)?;
-    if out.code != 0 && out.code != 1 {
+    if out.code != 0 {
         return Err(classify_7zz_error(&out, opts.pw().is_some()));
     }
-    if out.stdout_truncated {
-        bail!("Arşiv listesi çok büyük (çıktı sınırı aşıldı)");
-    }
-
     // Safe commit from staging to `dest`.
     let mut stats = ExtractStats::default();
     let mut links: Vec<(PathBuf, PathBuf)> = Vec::new();
-    commit_stage(&stage.0, &stage.0, dest, &mut stats, &mut links, cancelled)?;
+    commit_stage(&stage.path(), &stage.path(), dest, &mut stats, &mut links, cancelled)?;
     restore_links(dest, links, &mut stats, cancelled)?;
     progress(Progress {
         done_bytes: total,
         total_bytes: total,
         current: String::new(),
+            entry_bytes: None,
     });
     Ok(stats)
 }
@@ -703,31 +713,23 @@ fn atomic_publish_file(
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
                 // Cross-volume: copy to a private temp file on the destination volume, then RENAME_EXCL.
                 let parent = target.parent().unwrap_or_else(|| Path::new("."));
-                let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-                let part = parent.join(format!(".rf-part-{}-{seq}", std::process::id()));
-                let copy_res = (|| -> Result<()> {
-                    let mut f_in = fs::File::open(src)?;
-                    let mut f_out = fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
+                let local_stage = tempfile::Builder::new().prefix(".rf-part-").tempdir_in(parent)?;
+                let part = local_stage.path().join("file");
+                {
+                    use std::io::{Read, Write};
+                    let mut input = fs::File::open(src)?;
+                    let mut output = fs::File::create(&part)?;
                     let mut buf = [0u8; 64 * 1024];
                     loop {
-                        if cancelled() {
-                            return Err(Cancelled.into());
-                        }
-                        let n = std::io::Read::read(&mut f_in, &mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        std::io::Write::write_all(&mut f_out, &buf[..n])?;
+                        if cancelled() { return Err(Cancelled.into()); }
+                        let n = input.read(&mut buf)?;
+                        if n == 0 { break; }
+                        output.write_all(&buf[..n])?;
                     }
-                    let _ = f_out.set_permissions(md.permissions());
+                    let _ = output.set_permissions(md.permissions());
                     if let Ok(mt) = md.modified() {
-                        let _ = f_out.set_modified(mt);
+                        let _ = output.set_modified(mt);
                     }
-                    Ok(())
-                })();
-                if let Err(err) = copy_res {
-                    let _ = fs::remove_file(&part);
-                    return Err(err);
                 }
                 for _ in 0..64 {
                     let final_target = unique_path(wanted, true);
@@ -739,13 +741,9 @@ fn atomic_publish_file(
                             return Ok(());
                         }
                         Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
-                        Err(e) => {
-                            let _ = fs::remove_file(&part);
-                            return Err(e.into());
-                        }
+                        Err(e) => return Err(e.into()),
                     }
                 }
-                let _ = fs::remove_file(&part);
                 bail!("Hedef dosya adı çakışması çözülemedi: {}", wanted.display());
             }
             Err(e) => return Err(e.into()),
@@ -760,7 +758,8 @@ pub(crate) fn compress_7z(
     part: &Path,
     level: u32,
     password: Option<&str>,
-    dict_size: Option<u64>,
+    opts: &super::CompressOptions,
+    excluded: &[String],
     ctx: &mut CompressCtx,
 ) -> Result<()> {
     let exe = require_exe()?;
@@ -773,8 +772,15 @@ pub(crate) fn compress_7z(
         OsString::from("-sccUTF-8"),
         OsString::from("-y"),
     ];
-    if let Some(d) = dict_size.filter(|_| level > 0) {
+    if let Some(d) = opts.dict_size.filter(|_| level > 0) {
         args.push(OsString::from(format!("-md={}b", d)));
+    }
+    if let Some(threads) = opts.threads {
+        args.push(OsString::from(format!("-mmt={threads}")));
+    }
+    if !excluded.is_empty() {
+        args.push(OsString::from("-spd"));
+        args.extend(excluded.iter().map(|name| OsString::from(format!("-x!{name}"))));
     }
     if password.is_some() {
         // -p without value reads password from stdin (never exposed in argv); -mhe=on encrypts headers.
@@ -791,15 +797,16 @@ pub(crate) fn compress_7z(
     let cancelled = ctx.cancelled;
     let current = ctx.current.clone();
     let progress = &mut *ctx.progress;
-    let mut on_pct = |pct: u8| {
+    let mut on_pct = |pct: u8, _: Option<&str>| {
         progress(Progress {
             done_bytes: total.saturating_mul(pct as u64) / 100,
             total_bytes: total,
             current: current.clone(),
+            entry_bytes: None,
         });
     };
     let out = spawn_and_wait(&exe, &args, password, total, Some(&mut on_pct), cancelled)?;
-    if out.code != 0 && out.code != 1 {
+    if out.code != 0 {
         return Err(classify_7zz_error(&out, password.is_some()));
     }
     ctx.done = total;

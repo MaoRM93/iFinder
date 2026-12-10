@@ -45,7 +45,7 @@ impl Choice {
 /// reopen it.
 #[derive(Default)]
 struct Host {
-    open: Option<AnyWindowHandle>,
+    open: Option<(AnyWindowHandle, AnyWindowHandle)>,
     closed: Option<(SharedString, Instant)>,
 }
 impl Global for Host {}
@@ -69,6 +69,11 @@ pub fn settings_select_box_fill(id: impl Into<SharedString>, p: &Palette, label:
 
 pub fn settings_select_box(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
     field(id, p, label, 32., false, true, choices)
+}
+
+/// A standard field that uses the full width of a dialog row.
+pub fn dialog_select_box(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString>, choices: impl Fn(&App) -> Vec<Choice> + 'static) -> AnyElement {
+    field(id, p, label, 32., true, false, choices)
 }
 
 /// The smallest and the largest width of a field that sizes itself.
@@ -156,7 +161,7 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, settings
     if choices.is_empty() {
         return;
     }
-    close_open(cx);
+    close_open(false, cx);
     let search = choices.len() > SEARCH_FROM;
     // opened from a window that shows glass (or from a popup that does): the liquid list on real glass
     let settings_radius = settings_style.then(|| crate::native_glass::window_corner(window).max(theme::RADIUS));
@@ -200,6 +205,7 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, settings
         window_background: if settings_style { WindowBackgroundAppearance::Transparent } else { theme::popup_material(liquid) },
         ..Default::default()
     };
+    crate::native_glass::set_menu_open(window, true);
     let opened = cx.open_window(opts, move |w, cx| {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if let Ok(h) = w.window_handle() {
@@ -214,18 +220,28 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, settings
         Ok(h) => {
             // the app window keeps its active look while the popup has the keyboard
             crate::gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
-            cx.default_global::<Host>().open = Some(h.into());
+            cx.default_global::<Host>().open = Some((h.into(), main));
         }
-        Err(e) => log::warn!("select popup: {e:#}"),
+        Err(e) => {
+            crate::native_glass::set_menu_open(window, false);
+            log::warn!("select popup: {e:#}");
+        }
     }
 }
 
 /// Closes the open popup (if any), after the current update.
-fn close_open(cx: &mut App) {
-    let Some(w) = cx.default_global::<Host>().open.take() else { return };
+fn close_open(reactivate: bool, cx: &mut App) {
+    let Some((w, main)) = cx.default_global::<Host>().open.take() else { return };
     crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
     cx.defer(move |cx| {
         let _ = w.update(cx, |_, window, _| window.remove_window());
+        let _ = main.update(cx, |_, window, _| {
+            if reactivate {
+                window.activate_window();
+            }
+            crate::native_glass::set_menu_open(window, false);
+            window.refresh();
+        });
     });
 }
 
@@ -259,7 +275,7 @@ impl SelectView {
         let focus = cx.focus_handle();
         let mut subs = vec![cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if !window.is_window_active() {
-                this.dismiss(cx);
+                this.dismiss(false, cx);
             }
         })];
         let search = search.then(|| {
@@ -317,20 +333,20 @@ impl SelectView {
     }
 
     /// Closes without choosing (Esc, a click elsewhere).
-    fn dismiss(&mut self, cx: &mut Context<Self>) {
+    fn dismiss(&mut self, reactivate: bool, cx: &mut Context<Self>) {
         if self.done {
             return;
         }
         self.done = true;
         cx.default_global::<Host>().closed = Some((self.key.clone(), Instant::now()));
-        close_open(cx);
+        close_open(reactivate, cx);
     }
 
     fn pick(&mut self, pos: usize, cx: &mut Context<Self>) {
         let Some(&ix) = self.shown.get(pos) else { return };
         let run = self.choices[ix].run.clone();
         let main = self.main;
-        self.dismiss(cx);
+        self.dismiss(true, cx);
         cx.defer(move |cx| {
             let _ = main.update(cx, |_, window, cx| {
                 window.activate_window();
@@ -363,7 +379,7 @@ impl SelectView {
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let n = self.shown.len();
         match ev.keystroke.key.as_str() {
-            "escape" => self.dismiss(cx),
+            "escape" => self.dismiss(true, cx),
             "enter" => self.pick(self.hl, cx),
             "down" => self.move_hl(if self.hl + 1 < n { self.hl + 1 } else { 0 }, cx),
             "up" => self.move_hl(if self.hl > 0 { self.hl - 1 } else { n.saturating_sub(1) }, cx),

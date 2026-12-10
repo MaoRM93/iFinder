@@ -51,13 +51,21 @@ pub struct Check {
     pub checked: Rc<std::cell::Cell<bool>>,
 }
 
+type ProgressBody = Rc<dyn Fn(&App, &Palette) -> Option<AnyElement>>;
+
 pub struct DialogView {
     title: SharedString,
     message: Option<SharedString>,
     error: Option<SharedString>,
     input: Option<Entity<InputState>>,
     choices: Vec<Choice>,
-    check: Option<Check>,
+    archive_fields: Option<(SharedString, usize)>,
+    advanced: bool,
+    destination: Option<Rc<std::cell::RefCell<std::path::PathBuf>>>,
+    choice_available: Option<Rc<dyn Fn(usize) -> bool>>,
+    direct_destination: Option<(std::path::PathBuf, String)>,
+    progress: Option<ProgressBody>,
+    checks: Vec<Check>,
     buttons: Vec<Button>,
     focus: FocusHandle,
     /// Keyboard control: a button index, or `buttons.len()` for the optional checkbox.
@@ -91,12 +99,12 @@ pub fn show_with(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, input, false, choices, None, buttons, window, cx)
+    show_inner(title, message, input, false, choices, Vec::new(), buttons, window, cx)
 }
 
 /// A notice with one optional, large checkbox.
 pub fn show_check(title: impl Into<SharedString>, message: Option<String>, check: Check, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
-    show_inner(title, message, None, false, Vec::new(), Some(check), buttons, window, cx)
+    show_inner(title, message, None, false, Vec::new(), vec![check], buttons, window, cx)
 }
 
 /// A plain notice with one button.
@@ -129,7 +137,15 @@ pub fn ask(title: impl Into<SharedString>, message: String, window: &mut Window,
 
 /// A dialog whose text box hides what is typed (passwords).
 pub fn show_secret(title: impl Into<SharedString>, message: Option<String>, placeholder: String, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
-    show_inner(title, message, Some((String::new(), placeholder)), true, Vec::new(), None, buttons, window, cx)
+    show_inner(title, message, Some((String::new(), placeholder)), true, Vec::new(), Vec::new(), buttons, window, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_checks(
+    title: impl Into<SharedString>, input: (String, String), checks: Vec<Check>,
+    buttons: Vec<Button>, window: &mut Window, cx: &mut App,
+) {
+    show_inner(title, None, Some(input), false, Vec::new(), checks, buttons, window, cx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -139,7 +155,7 @@ fn show_inner(
     input: Option<(String, String)>,
     masked: bool,
     choices: Vec<Choice>,
-    check: Option<Check>,
+    checks: Vec<Check>,
     buttons: Vec<Button>,
     window: &mut Window,
     cx: &mut App,
@@ -171,7 +187,13 @@ fn show_inner(
             error: None,
             input,
             choices,
-            check,
+            archive_fields: None,
+            advanced: false,
+            destination: None,
+            choice_available: None,
+            direct_destination: None,
+            progress: None,
+            checks,
             buttons,
             focus: cx.focus_handle(),
             keyed,
@@ -184,6 +206,77 @@ fn show_inner(
     }
     cx.set_global(Host(Some((window.window_handle(), view, restore))));
     window.refresh();
+}
+
+pub fn show_progress(
+    title: &'static str, ops: &Entity<crate::status_center::Ops>,
+    render: impl Fn(&crate::status_center::Ops, &Palette) -> Option<AnyElement> + 'static,
+    window: &mut Window, cx: &mut App,
+) {
+    if render(ops.read(cx), &Palette::for_window(window)).is_none() { return; }
+    show(title, None, None, Vec::new(), window, cx);
+    if let Some(entity) = current(window, cx) {
+        let handle = window.window_handle();
+        let ops_entity = ops.clone();
+        entity.update(cx, |this, cx| {
+            this.progress = Some(Rc::new(move |cx, palette| render(ops_entity.read(cx), palette)));
+            this._sub = Some(cx.observe(ops, move |this, _, cx| {
+                let view = cx.entity();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if current(window, cx).as_ref() != Some(&view) { return; }
+                        let running = view.read(cx).progress.as_ref().is_some_and(|render| {
+                            render(cx, &Palette::for_window(window)).is_some()
+                        });
+                        if !running { close(window, cx); }
+                    });
+                });
+                if this.progress.is_some() { cx.notify(); }
+            }));
+            cx.notify();
+        });
+    }
+}
+
+pub fn archive_fields(label: impl Into<SharedString>, advanced_start: usize, window: &mut Window, cx: &mut App) {
+    if let Some(view) = current(window, cx) {
+        view.update(cx, |view, cx| {
+            view.archive_fields = Some((label.into(), advanced_start));
+            if let Some(input) = &view.input {
+                input.update(cx, |input, cx| input.select_all(window, cx));
+            }
+            cx.notify();
+        });
+    }
+}
+
+pub fn archive_destination(
+    path: Rc<std::cell::RefCell<std::path::PathBuf>>, window: &mut Window, cx: &mut App,
+) {
+    if let Some(view) = current(window, cx) {
+        view.update(cx, |view, cx| {
+            view.destination = Some(path);
+            cx.notify();
+        });
+    }
+}
+
+pub fn archive_choice_availability(available: impl Fn(usize) -> bool + 'static, window: &mut Window, cx: &mut App) {
+    if let Some(view) = current(window, cx) {
+        view.update(cx, |view, cx| {
+            view.choice_available = Some(Rc::new(available));
+            cx.notify();
+        });
+    }
+}
+
+pub fn direct_destination(path: std::path::PathBuf, window: &mut Window, cx: &mut App) {
+    if let Some(view) = current(window, cx) {
+        view.update(cx, |view, cx| {
+            view.direct_destination = Some((path, String::new()));
+            cx.notify();
+        });
+    }
 }
 
 pub fn current(window: &Window, cx: &App) -> Option<Entity<DialogView>> {
@@ -206,8 +299,23 @@ impl DialogView {
     }
 
     fn press(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix == self.buttons.len() && let Some(check) = &self.check {
-            check.checked.set(!check.checked.get());
+        if let Some(check) = ix.checked_sub(self.buttons.len()).and_then(|i| self.checks.get(i)) {
+            let checked = !check.checked.get();
+            check.checked.set(checked);
+            if ix == self.buttons.len() + 1
+                && let (Some((parent, previous)), Some(input)) = (&mut self.direct_destination, &self.input)
+            {
+                let value = if checked {
+                    *previous = input.read(cx).value().to_string();
+                    parent.to_string_lossy().into_owned()
+                } else {
+                    std::mem::take(previous)
+                };
+                input.update(cx, |input, cx| {
+                    input.set_value(value, window, cx);
+                    input.set_disabled(checked, cx);
+                });
+            }
             cx.notify();
             return;
         }
@@ -225,7 +333,7 @@ impl DialogView {
     /// Moves the keyboard to the next (`step` 1) or the previous (-1) button, round. From the text box it goes to the first or the
     /// last button, and the box gives up the keyboard.
     fn step(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.buttons.len() + usize::from(self.check.is_some());
+        let n = self.buttons.len() + self.checks.len();
         if n == 0 {
             return;
         }
@@ -249,6 +357,7 @@ impl Render for DialogView {
         let p = Palette::for_window(window);
         let mut buttons = h_flex().gap_2().justify_end();
         for (ix, b) in self.buttons.iter().enumerate() {
+            let archive_liquid = p.liquid && self.archive_fields.is_some();
             let (bg, fg) = match b.kind {
                 Kind::Primary => (p.accent, p.accent_text),
                 Kind::Danger => (p.danger, p.accent_text),
@@ -266,7 +375,7 @@ impl Render for DialogView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(theme::RADIUS_SM)
+                    .rounded(if archive_liquid { px(18.) } else { theme::RADIUS_SM })
                     .text_sm()
                     .bg(bg)
                     .text_color(fg)
@@ -279,6 +388,72 @@ impl Render for DialogView {
         }
         let mut choice_rows = Vec::new();
         for (ci, c) in self.choices.iter().enumerate() {
+            if let Some((_, advanced_start)) = &self.archive_fields {
+                if ci == *advanced_start {
+                    if let Some(destination) = &self.destination {
+                        let directory = destination.clone();
+                        let view = cx.entity().downgrade();
+                        let path = destination.borrow().to_string_lossy().into_owned();
+                        choice_rows.push(v_flex().gap_1()
+                            .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::tx("", "Save")))
+                            .child(h_flex().id("choose-archive-destination").gap_2().px_3().h(px(32.))
+                                .rounded(if p.liquid { px(16.) } else { theme::RADIUS_SM })
+                                .bg(p.hover).hover(|style| style.bg(p.pressed)).cursor_pointer()
+                                .child(div().flex_1().min_w_0().truncate().child(path))
+                                .child("…")
+                                .on_click(move |_, _, cx| {
+                                    let (tx, rx) = futures::channel::oneshot::channel();
+                                    let title = crate::i18n::tx("", "Choose save location");
+                                    rf_mac::sta::run(move |owner| {
+                                        let _ = tx.send(rf_mac::dialogs::pick(owner, title, rf_mac::dialogs::Pick::Folder));
+                                    });
+                                    let (directory, view) = (directory.clone(), view.clone());
+                                    cx.spawn(async move |cx| {
+                                        if let Ok(Some(path)) = rx.await {
+                                            let _ = view.update(cx, |_, cx| {
+                                                *directory.borrow_mut() = path;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }).detach();
+                                })));
+                    }
+                    choice_rows.push(v_flex().child(div().id("archive-advanced").cursor_pointer()
+                        .child(format!("{} {}", if self.advanced { "▾" } else { "▸" }, crate::i18n::tx("", "Advanced settings")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.advanced = !this.advanced;
+                            cx.notify();
+                        }))));
+                }
+                if ci >= *advanced_start && !self.advanced {
+                    continue;
+                }
+                if self.choice_available.as_ref().is_some_and(|available| !available(ci)) {
+                    choice_rows.push(v_flex().gap_1()
+                        .child(div().text_xs().text_color(p.text_secondary).child(c.label.clone()))
+                        .child(div().h(px(32.)).px_3().flex().items_center().rounded(theme::RADIUS_SM)
+                            .bg(p.hover).text_color(p.text_tertiary).child("—")));
+                    continue;
+                }
+                let selected = c.selected.clone();
+                let options = c.options.clone();
+                let view = cx.entity().downgrade();
+                let label = options.get(selected.get()).cloned().unwrap_or_default();
+                let field = crate::select_box::dialog_select_box(
+                    format!("archive-choice-{ci}"), &p, label, move |_| {
+                        options.iter().enumerate().map(|(index, label)| {
+                            let state = selected.clone();
+                            let view = view.clone();
+                            crate::select_box::Choice::new(label.clone(), selected.get() == index, move |_, cx| {
+                                state.set(index);
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            })
+                        }).collect()
+                    });
+                choice_rows.push(v_flex().gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(c.label.clone())).child(field));
+                continue;
+            }
             let mut seg = h_flex().p(px(2.)).gap(px(2.)).rounded(theme::RADIUS_SM).bg(p.content_bg).border_1().border_color(p.border);
             let cur = c.selected.get();
             for (oi, o) in c.options.iter().enumerate() {
@@ -310,11 +485,11 @@ impl Render for DialogView {
                     .child(seg),
             );
         }
-        let check = self.check.as_ref().map(|check| {
+        let checks = self.checks.iter().enumerate().map(|(i, check)| {
             let on = check.checked.get();
-            let keyed = self.keyed == Some(self.buttons.len());
+            let keyed = self.keyed == Some(self.buttons.len() + i);
             let me = cx.entity().downgrade();
-            h_flex().id("dlg-check").h(px(40.)).gap_3().items_center().cursor_pointer()
+            h_flex().id(("dlg-check", i)).h(px(40.)).gap_3().items_center().cursor_pointer()
                 .role(Role::CheckBox).aria_label(check.label.clone()).aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .when(keyed, |d| d.aria_active_descendant())
                 .child(div().size(px(22.)).flex_shrink_0().rounded(px(4.)).border_2()
@@ -322,14 +497,14 @@ impl Render for DialogView {
                     .bg(if on { p.accent } else { p.content_bg }).flex().items_center().justify_center()
                     .when(on, |d| d.child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Check).size(px(16.)).text_color(p.accent_text))))
                 .child(div().text_sm().whitespace_nowrap().child(check.label.clone()))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let ix = this.buttons.len();
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let ix = this.buttons.len() + i;
                     this.keyed = Some(ix);
                     window.focus(&this.focus, cx);
                     this.press(ix, window, cx);
                 }))
                 .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                    let _ = me.update(cx, |this, cx| this.press(this.buttons.len(), window, cx));
+                    let _ = me.update(cx, |this, cx| this.press(this.buttons.len() + i, window, cx));
                 })
         });
         div()
@@ -375,7 +550,8 @@ impl Render for DialogView {
             }))
             .child(
                 v_flex()
-                    .w(px(440.))
+                    .w(if self.archive_fields.is_some() || self.progress.is_some() { px(520.) } else { px(440.) })
+                    .max_w(relative(0.96))
                     .rounded(theme::RADIUS)
                     .bg(p.card_bg)
                     .border_1()
@@ -388,7 +564,11 @@ impl Render for DialogView {
                             .p_6()
                             .gap_3()
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
+                            .children(self.progress.as_ref().and_then(|render| render(cx, &p)))
                             .children(self.message.clone().map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
+                            .children(self.archive_fields.as_ref().map(|(label, _)| {
+                                div().text_xs().text_color(p.text_secondary).child(label.clone())
+                            }))
                             .children(self.input.as_ref().map(|i| {
                                 div()
                                     .h(px(34.))
@@ -403,9 +583,9 @@ impl Render for DialogView {
                             }))
                             .children(self.error.clone().map(|e| div().text_xs().text_color(p.danger).child(e)))
                             .children(choice_rows)
-                            .children(check),
+                            .children(checks),
                     )
-                    .child(div().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(buttons))
+                    .when(self.progress.is_none(), |d| d.child(div().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(buttons)))
                     .with_animation("dialog-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| {
                         el.opacity(t).mt(px(10. * (1. - t)))
                     }),

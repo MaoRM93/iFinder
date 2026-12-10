@@ -20,6 +20,7 @@ pub type Body = Rc<dyn Fn(&Palette, &mut Window, &mut App) -> AnyElement>;
 
 struct Host {
     window: Option<AnyWindowHandle>,
+    owner: Option<AnyWindowHandle>,
     key: &'static str,
     /// When a flyout closed itself (focus left): a click on its button right after is the
     /// click that closed it, not a request to reopen.
@@ -29,7 +30,7 @@ impl Global for Host {}
 
 fn host(cx: &mut App) -> &mut Host {
     if !cx.has_global::<Host>() {
-        cx.set_global(Host { window: None, key: "", closed: None });
+        cx.set_global(Host { window: None, owner: None, key: "", closed: None });
     }
     cx.global_mut::<Host>()
 }
@@ -41,9 +42,28 @@ pub fn is_open(cx: &App) -> bool {
 
 /// Closes the open flyout, if any.
 pub fn close(cx: &mut App) {
-    if let Some(w) = host(cx).window.take() {
+    close_inner(false, cx);
+}
+
+fn close_inner(reactivate: bool, cx: &mut App) {
+    let (win, owner) = {
+        let h = host(cx);
+        (h.window.take(), h.owner.take())
+    };
+    if let Some(w) = win {
         crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
-        let _ = w.update(cx, |_, window, _| window.remove_window());
+        cx.defer(move |cx| {
+            let _ = w.update(cx, |_, window, _| window.remove_window());
+            if let Some(owner) = owner {
+                let _ = owner.update(cx, |_, window, _| {
+                    if reactivate {
+                        window.activate_window();
+                    }
+                    crate::native_glass::set_menu_open(window, false);
+                    window.refresh();
+                });
+            }
+        });
     }
 }
 
@@ -85,6 +105,8 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, own
         ..Default::default()
     };
     // the app window keeps its active look (Mica, caption) while the flyout has focus
+    let owner_handle = owner.window_handle();
+    crate::native_glass::set_menu_open(owner, true);
     crate::gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
     let r = cx.open_window(opts, move |w, cx| {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -100,9 +122,11 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, own
         Ok(w) => {
             let h = host(cx);
             h.window = Some(w.into());
+            h.owner = Some(owner_handle);
             h.key = key;
         }
         Err(e) => {
+            crate::native_glass::set_menu_open(owner, false);
             crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
             log::warn!("flyout: {e:#}")
         }
@@ -159,7 +183,7 @@ impl Render for FlyoutView {
             .text_color(p.text)
             .on_key_down(|ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
-                    close(cx);
+                    close_inner(true, cx);
                 }
             })
             .child(

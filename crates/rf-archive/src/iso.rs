@@ -177,7 +177,7 @@ fn extract_fs<F: FileSystem>(
             continue;
         }
         fs.open(n.id, OpenMode::Read).map_err(|e| anyhow!("ISO dosyası açılamadı: {e}"))?;
-        let res = ex.file(&rel, &n.path, &mut NodeReader { fs: &mut *fs, node: n.id, off: 0, size: n.size }, n.mtime);
+        let res = ex.file_mode(&rel, &n.path, &mut NodeReader { fs: &mut *fs, node: n.id, off: 0, size: n.size }, n.mtime, None, Some(n.size));
         let _ = fs.close(n.id);
         res?;
     }

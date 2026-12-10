@@ -309,35 +309,45 @@ impl Default for MenuPrefs {
 }
 
 /// Details-view columns that can be hidden (name is always shown).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColumnPrefs {
     pub modified: bool,
     pub created: bool,
     pub kind: bool,
     pub size: bool,
-    /// Widths (px) of modified, created, type, size; dragged in the header.
-    pub widths: [u16; 4],
-    /// Home recent list: name and access widths. Location fills the remaining space.
-    pub recent_widths: [u16; 2],
+    /// Relative ratios (share of table width) of modified, created, type, size; dragged in the header.
+    pub width_ratios: [f64; 4],
+    /// Home recent list: relative ratios (share of list width) of name and access. Location fills the rest.
+    pub recent_ratios: [f64; 2],
     /// Files' "File tag", "Git status" and "Sync status" columns. Git shows only inside a
     /// repository, sync only in folders with cloud files.
     pub tags: bool,
     pub git: bool,
     pub sync: bool,
-    /// Widths of tags, git, sync.
-    pub extra_widths: [u16; 3],
+    /// Relative ratios of tags, git, sync.
+    pub extra_ratios: [f64; 3],
     /// Files' commit columns (inside a repository): last commit message, author, date, hash.
     pub git_message: bool,
     pub git_author: bool,
     pub git_date: bool,
     pub git_hash: bool,
-    pub git_widths: [u16; 4],
-    /// Columns for Windows properties the user added ("Diğer sütunlar…"): `System.Media.Duration:140`
-    /// (canonical name, width), in the order they show after the fixed columns. Empty = none, and
+    /// Relative ratios of commit message, author, date, hash.
+    pub git_ratios: [f64; 4],
+    /// Columns for Windows properties the user added ("Diğer sütunlar…"): `System.Media.Duration:0.14`
+    /// (canonical name, relative ratio), in the order they show after the fixed columns. Empty = none, and
     /// then nothing of the property columns runs and the file has no such key.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<String>,
+    /// Legacy pixel widths from earlier versions; migrated to relative ratios once on load and never written back.
+    #[serde(default, skip_serializing)]
+    widths: Option<[u16; 4]>,
+    #[serde(default, skip_serializing)]
+    recent_widths: Option<[u16; 2]>,
+    #[serde(default, skip_serializing)]
+    extra_widths: Option<[u16; 3]>,
+    #[serde(default, skip_serializing)]
+    git_widths: Option<[u16; 4]>,
 }
 
 impl Default for ColumnPrefs {
@@ -347,18 +357,83 @@ impl Default for ColumnPrefs {
             created: false,
             kind: true,
             size: true,
-            widths: [150, 150, 150, 100],
-            recent_widths: [260, 180],
+            width_ratios: [0.21, 0.21, 0.13, 0.11],
+            recent_ratios: [0.28, 0.20],
             tags: true,
             git: true,
             sync: true,
-            extra_widths: [130, 120, 150],
+            extra_ratios: [0.15, 0.14, 0.14],
             git_message: false,
             git_author: false,
             git_date: false,
             git_hash: false,
-            git_widths: [240, 130, 140, 90],
+            git_ratios: [0.26, 0.15, 0.16, 0.10],
             properties: Vec::new(),
+            widths: None,
+            recent_widths: None,
+            extra_widths: None,
+            git_widths: None,
+        }
+    }
+}
+
+impl ColumnPrefs {
+    fn sanitize_ratio(r: f64, default: f64, min: f64, max: f64) -> f64 {
+        if !r.is_finite() || r <= 0.0 {
+            return default;
+        }
+        ((r.clamp(min, max) * 10_000.0).round()) / 10_000.0
+    }
+
+    pub(crate) fn migrate_legacy_widths(&mut self) {
+        const LEGACY_WIDTHS: [u16; 4] = [150, 150, 150, 100];
+        const LEGACY_EXTRA: [u16; 3] = [130, 120, 150];
+        const LEGACY_GIT: [u16; 4] = [240, 130, 140, 90];
+        const LEGACY_RECENT: [u16; 2] = [260, 180];
+        const REF_TABLE_W: f64 = 900.0;
+        const REF_RECENT_W: f64 = 950.0;
+        let def = Self::default();
+
+        if let Some(old) = self.widths.take() {
+            for i in 0..4 {
+                if (self.width_ratios[i] - def.width_ratios[i]).abs() < 1e-6 && old[i] != LEGACY_WIDTHS[i] {
+                    self.width_ratios[i] = Self::sanitize_ratio(f64::from(old[i]) / REF_TABLE_W, def.width_ratios[i], 0.04, 0.70);
+                }
+            }
+        }
+        if let Some(old) = self.extra_widths.take() {
+            for i in 0..3 {
+                if (self.extra_ratios[i] - def.extra_ratios[i]).abs() < 1e-6 && old[i] != LEGACY_EXTRA[i] {
+                    self.extra_ratios[i] = Self::sanitize_ratio(f64::from(old[i]) / REF_TABLE_W, def.extra_ratios[i], 0.04, 0.70);
+                }
+            }
+        }
+        if let Some(old) = self.git_widths.take() {
+            for i in 0..4 {
+                if (self.git_ratios[i] - def.git_ratios[i]).abs() < 1e-6 && old[i] != LEGACY_GIT[i] {
+                    self.git_ratios[i] = Self::sanitize_ratio(f64::from(old[i]) / REF_TABLE_W, def.git_ratios[i], 0.04, 0.70);
+                }
+            }
+        }
+        if let Some(old) = self.recent_widths.take() {
+            for i in 0..2 {
+                if (self.recent_ratios[i] - def.recent_ratios[i]).abs() < 1e-6 && old[i] != LEGACY_RECENT[i] {
+                    self.recent_ratios[i] = Self::sanitize_ratio(f64::from(old[i]) / REF_RECENT_W, def.recent_ratios[i], 0.08, 0.65);
+                }
+            }
+        }
+        for i in 0..4 {
+            self.width_ratios[i] = Self::sanitize_ratio(self.width_ratios[i], def.width_ratios[i], 0.04, 0.70);
+            self.git_ratios[i] = Self::sanitize_ratio(self.git_ratios[i], def.git_ratios[i], 0.04, 0.70);
+        }
+        for i in 0..3 {
+            self.extra_ratios[i] = Self::sanitize_ratio(self.extra_ratios[i], def.extra_ratios[i], 0.04, 0.70);
+        }
+        for i in 0..2 {
+            self.recent_ratios[i] = Self::sanitize_ratio(self.recent_ratios[i], def.recent_ratios[i], 0.08, 0.65);
+        }
+        if !self.properties.is_empty() {
+            self.properties = rf_core::propcols::ChosenColumns::from_setting(&self.properties).to_setting();
         }
     }
 }
@@ -615,6 +690,8 @@ pub struct Settings {
     pub browse_archives: bool,
     /// After extracting an archive into a new folder, that folder opens in a tab.
     pub open_after_extract: bool,
+    pub archive_windows_names: bool,
+    pub archive_skip_macos_metadata: bool,
     /// Search through the Windows Search index (contents, AQS) where the folder is indexed. Windows only; false on macOS.
     pub search_index: bool,
     // ---- Developer tools
@@ -859,6 +936,8 @@ impl Default for Settings {
             address_commands: true,
             browse_archives: true,
             open_after_extract: false,
+            archive_windows_names: true,
+            archive_skip_macos_metadata: true,
             search_index: false,
             ide_button: IdePref::GitRepos,
             ide_path: String::new(),
@@ -1142,6 +1221,7 @@ impl Settings {
             self.backdrop = BackdropPref::Acrylic;
             self.blur_strength = 10;
         }
+        self.columns.migrate_legacy_widths();
         self.parts_unnamed_in_old_file.clear();
     }
 
@@ -1766,5 +1846,23 @@ mod independent_access_tests {
         assert!(s.quick_access.as_ref().unwrap().is_empty());
         assert_eq!(s.pinned, Some(vec![path.clone()]));
         assert!(s.pinned_labels.contains_key(&path));
+    }
+
+    #[test]
+    fn legacy_column_pixel_widths_migrate_to_ratios_and_do_not_re_serialize_pixels() {
+        let old = "[columns]\nwidths = [270, 150, 150, 100]\nrecent_widths = [380, 180]\nproperties = [\"System.Media.Duration:180\"]\n";
+        let s = super::Settings::parse_migrated(old).unwrap();
+        let def = super::ColumnPrefs::default();
+        assert_eq!(s.columns.width_ratios[0], 0.3, "dragged modified width 270px migrates to 0.30 ratio");
+        assert_eq!(s.columns.width_ratios[1], def.width_ratios[1], "untouched stock pixel keeps default ratio");
+        assert_eq!(s.columns.width_ratios[2], def.width_ratios[2]);
+        assert_eq!(s.columns.width_ratios[3], def.width_ratios[3]);
+        assert_eq!(s.columns.recent_ratios[0], 0.4, "dragged recent name width 380px migrates to 0.40 ratio");
+        assert_eq!(s.columns.recent_ratios[1], def.recent_ratios[1]);
+        assert_eq!(s.columns.properties, vec!["System.Media.Duration:0.2"]);
+        let serialized = toml::to_string_pretty(&s).unwrap();
+        assert!(serialized.contains("width_ratios"), "writes relative ratios");
+        assert!(!serialized.contains("\nwidths ="), "does not write legacy pixel widths");
+        assert!(!serialized.contains("recent_widths"), "does not write legacy recent pixel widths");
     }
 }
