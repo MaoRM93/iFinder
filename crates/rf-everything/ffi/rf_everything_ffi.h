@@ -35,7 +35,8 @@ RfEverythingEngine* rf_me_create(
     const char* cache_dir,
     const char* log_dir,
     const char* const* excluded_paths,
-    size_t excluded_count
+    size_t excluded_count,
+    uint16_t http_port
 );
 
 void rf_me_destroy(RfEverythingEngine* handle);

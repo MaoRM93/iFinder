@@ -278,7 +278,7 @@ impl Preview {
                 facts.extend(list.iter().take(2).map(|(_, v)| v.clone()));
             }
         }
-        facts.push(format::datetime(e.modified_ms));
+        facts.push(crate::i18n::modified_time(e.modified_ms));
         v_flex()
             .size_full()
             .gap_3()
@@ -291,7 +291,7 @@ impl Preview {
                     .gap_3()
                     .items_baseline()
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(crate::rtl::display_text(&e.name)))
-                    .child(div().text_sm().text_color(p.text_secondary).child(facts.join(" · "))),
+                    .child(div().text_sm().text_color(p.text_secondary).child(facts.join("  "))),
             )
             .into_any_element()
     }
@@ -447,7 +447,7 @@ impl Preview {
             let txt = match &self.folder_size {
                 Some((fp, Some(fs))) if fp == path => {
                     let shown = if on_disk { fs.allocated.unwrap_or(fs.bytes) } else { fs.bytes };
-                    format!("{} · {} {}, {} {}", format::size(shown), group(fs.files), t!("dosya"), group(fs.dirs), t!("klasör"))
+                    format!("{}  {} {}, {} {}", format::size(shown), group(fs.files), crate::i18n::tx("个文件", "files"), group(fs.dirs), t!("klasör"))
                 }
                 _ => t!("Hesaplanıyor…").to_string(),
             };
@@ -463,7 +463,7 @@ impl Preview {
                 rows.push((crate::i18n::t(label), value.clone()));
             }
         }
-        rows.push((t!("Değiştirilme"), format::datetime(e.modified_ms)));
+        rows.push((t!("Değiştirilme"), crate::i18n::modified_time(e.modified_ms)));
         rows.push((t!("Oluşturulma"), format::datetime(e.created_ms)));
         // zero-width space after each separator: long paths wrap at folder boundaries
         rows.push((t!("Konum"), dir.to_string_lossy().replace('\\', "\\\u{200B}")));

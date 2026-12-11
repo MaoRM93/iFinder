@@ -31,7 +31,7 @@ pub fn delete_message(facts: DeleteFacts, name: Option<&str>) -> String {
     }
     if !detail.is_empty() {
         s.push('\n');
-        s.push_str(&detail.join(" · "));
+        s.push_str(&detail.join("  "));
     }
     s.push('\n');
     s.push_str(t!("Bu işlem geri alınamaz."));
@@ -60,7 +60,7 @@ pub fn delete_status(r: &DeleteReport) -> (String, bool) {
     if parts.is_empty() {
         parts.push(t!("Hiçbir öğe silinmedi").to_string());
     }
-    let mut s = parts.join(" · ");
+    let mut s = parts.join("  ");
     if let Some(e) = &r.error {
         s.push_str(": ");
         s.push_str(e);
@@ -99,7 +99,7 @@ mod tests {
         assert_eq!(one.lines().count(), 2, "{one}");
         let many = delete_message(DeleteFacts { count: 12, folders: 3, bytes: 5 * 1024 * 1024 }, None);
         assert!(many.starts_with("12 "), "{many}");
-        assert!(many.contains(" · "), "{many}");
+        assert!(many.contains("  "), "{many}");
         assert!(many.contains('3'), "{many}");
         assert_eq!(many.lines().count(), 3, "{many}");
         // a count of one with no name (the name is unknown): still the count

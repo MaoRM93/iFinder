@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::Icon;
-use gpui_kit::{AnyElement, Hsla, IntoElement as _, Pixels, RenderImage, Styled as _, img};
+use gpui_kit::{AnyElement, Hsla, ParentElement as _, div, IntoElement as _, Pixels, RenderImage, Styled as _, img};
 
 fn svg_source(icon: L, primary: &str, accent: &str, stroke_width: &str) -> Option<String> {
     let body = match icon {
@@ -144,6 +144,31 @@ fn svg_source(icon: L, primary: &str, accent: &str, stroke_width: &str) -> Optio
     ))
 }
 
+fn supplied_image(svg: &'static str) -> Option<Arc<RenderImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, Option<Arc<RenderImage>>>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().ok()?;
+    cache.entry(svg).or_insert_with(|| {
+        rf_mac::thumbs::render_svg_to_bgra(svg, 48)
+            .and_then(|bgra| crate::image_cache::to_render_image(&bgra))
+    }).clone()
+}
+
+fn asset_theme(dark: bool) -> usize {
+    let (_, high_contrast) = crate::native_glass::accessibility();
+    usize::from(dark) + if high_contrast { 2 } else { 0 }
+}
+
+pub fn toolbar(icon: L, size: Pixels, enabled: bool, dark: bool, selected: bool) -> AnyElement {
+    let source = |state| crate::command_icon_assets::source(icon, false, asset_theme(dark), state);
+    let state = if !enabled { 1 } else if selected { 2 } else { 0 };
+    let Some(image) = source(state).and_then(supplied_image) else {
+        return render(icon, size, enabled, dark, None);
+    };
+    // The button paints hover and press feedback. Keep the glyph mounted
+    // throughout the press so hit-testing changes cannot hide it.
+    img(image).size(size).flex_shrink_0().into_any_element()
+}
+
 fn cached_image(icon: L, dark: bool, enabled: bool, thin: bool) -> Option<Arc<RenderImage>> {
     static CACHE: OnceLock<Mutex<HashMap<(u32, bool, bool, bool), Option<Arc<RenderImage>>>>> = OnceLock::new();
     let key = (icon as u32, dark, enabled, thin);
@@ -159,7 +184,7 @@ fn cached_image(icon: L, dark: bool, enabled: bool, thin: bool) -> Option<Arc<Re
         (true, true) => ("#F3F3F3", "#60CDFF"),
         (true, false) => ("#737373", "#3A6E8C"),
     };
-    let stroke_width = if thin { "1.45" } else { "1.9" };
+    let stroke_width = if thin { "1.4" } else { "1.65" };
     let rendered = svg_source(icon, primary, accent, stroke_width)
         .and_then(|svg| rf_mac::thumbs::render_svg_to_bgra(&svg, 48))
         .and_then(|bgra| crate::image_cache::to_render_image(&bgra));
@@ -180,6 +205,10 @@ pub fn render_menu(icon: L, size: Pixels, enabled: bool, dark: bool, fallback_co
 }
 
 fn render_with_weight(icon: L, size: Pixels, thin: bool, enabled: bool, dark: bool, fallback_color: Option<Hsla>) -> AnyElement {
+    if let Some(image) = crate::command_icon_assets::source(icon, true, asset_theme(dark), 0).and_then(supplied_image) {
+        return div().size(size).flex_shrink_0().opacity(if enabled { 1. } else { 0.45 })
+            .child(img(image).size(size)).into_any_element();
+    }
     if let Some(im) = cached_image(icon, dark, enabled, thin) {
         return img(im).size(size).flex_shrink_0().into_any_element();
     }

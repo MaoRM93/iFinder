@@ -104,7 +104,7 @@ impl Viewer for FontViewer {
                 v_flex()
                     .gap_1()
                     .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(info.family.clone()))
-                    .child(div().text_sm().text_color(p.text_secondary).child(format!("{} · {} {}", info.style, info.glyphs, crate::t!("glif")))),
+                    .child(div().text_sm().text_color(p.text_secondary).child(format!("{}  {} {}", info.style, info.glyphs, crate::t!("glif")))),
             )
             .child(
                 div()

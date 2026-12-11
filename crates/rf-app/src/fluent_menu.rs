@@ -147,6 +147,8 @@ pub struct MenuView {
     /// Bumped by `set_root` (the root popup must be rebuilt).
     root_gen: u64,
     pos: Point<Pixels>,
+    replacing: bool,
+    toolbar_anchor: Option<&'static str>,
     /// `open[d]` = index of the open submenu row in level `d`.
     open: Vec<usize>,
     /// Keyboard highlight: (level, index).
@@ -235,17 +237,23 @@ fn normalize_separators(items: Vec<Item>) -> Vec<Item> {
 
 /// Opens `menu` at `pos` (window coordinates), replacing any open menu.
 pub fn show(mut menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    if host(cx).is_some() {
-        close(window, cx);
-    }
-    menu.items = normalize_separators(menu.items);
-    let restore = window.focused(cx);
     let main = window.window_handle();
+    let previous = host(cx);
+    let replacing = previous.as_ref().is_some_and(|h| h.main == main);
+    let restore = if replacing {
+        previous.as_ref().and_then(|h| h.restore.clone())
+    } else {
+        window.focused(cx)
+    };
+    dismiss(window, cx, replacing);
+    menu.items = normalize_separators(menu.items);
     let view = cx.new(|cx| MenuView {
         quick: menu.quick,
         root: Rc::new(menu.items),
         root_gen: 0,
         pos,
+        replacing,
+        toolbar_anchor: None,
         open: Vec::new(),
         hl: None,
         pending: Default::default(),
@@ -291,6 +299,16 @@ pub fn show(mut menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut Ap
     cx.set_global(Host(Some(HostState { main, view: view.clone(), restore, popup: false, wins: Default::default() })));
     window.refresh();
     view
+}
+
+pub fn set_toolbar_anchor(id: &'static str, cx: &mut App) {
+    if let Some(h) = host(cx) {
+        h.view.update(cx, |menu, _| menu.toolbar_anchor = Some(id));
+    }
+}
+
+pub fn toolbar_anchor(cx: &App) -> Option<&'static str> {
+    host(cx)?.view.read(cx).toolbar_anchor
 }
 
 /// Whether any menu is open (toolbar buttons hide their tooltips meanwhile).
@@ -356,21 +374,33 @@ fn watch_orphan(view: Entity<MenuView>, cx: &mut App) {
 /// Closes the open menu (if any) and gives focus back. `window` is the window whose handler
 /// asks (the app window, or one of the menu's own popups).
 pub fn close(window: &mut Window, cx: &mut App) {
+    dismiss(window, cx, false);
+}
+
+fn dismiss(window: &mut Window, cx: &mut App, replacing: bool) {
     let Some(h) = host(cx) else { return };
     cx.set_global(Host(None));
     if !h.popup {
-        if let Some(f) = h.restore {
-            window.focus(&f, cx);
+        if !replacing {
+            if let Some(f) = h.restore {
+                window.focus(&f, cx);
+            }
+            window.refresh();
         }
-        window.refresh();
         return;
     }
-    crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    if !replacing {
+        crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     let wins: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
     // after the current update: a window can't be removed while it is the one being updated
     cx.defer(move |cx| {
         for w in wins {
             let _ = w.update(cx, |_, window, _| window.remove_window());
+        }
+        // A newer menu on this window already owns its backdrop and focus.
+        if replacing || host(cx).is_some_and(|current| current.main == h.main) {
+            return;
         }
         let _ = h.main.update(cx, |_, window, cx| {
             crate::native_glass::set_menu_open(window, false);
@@ -1094,6 +1124,7 @@ impl Render for MenuView {
         for (lv, (items, r)) in levels.iter().zip(&rects).enumerate() {
             let (x, y) = (f32::from(r.origin.x), f32::from(r.origin.y));
             let content = self.render_level(lv, items, &p, Some(f32::from(r.size.height)), cx);
+            let replacing = self.replacing;
             panels.push(
                 div()
                     .id(("menu", lv))
@@ -1114,6 +1145,7 @@ impl Render for MenuView {
                     .child(content)
                     // Fluent flyout entrance: a short fade with a few pixels of drop
                     .with_animation(("menu-in", lv), Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()), move |el, t| {
+                        let t = if replacing && lv == 0 { 1. } else { t };
                         el.opacity(if glass { 1. } else { t }).top(px(y - 6. * (1. - t)))
                     })
                     .into_any_element(),

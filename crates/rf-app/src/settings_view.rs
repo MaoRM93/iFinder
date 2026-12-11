@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -348,7 +348,7 @@ pub(crate) fn beside(control: AnyElement) -> Div {
 }
 
 pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
-    card_body_with_icon(p, Icon::new(icon).size(px(18.)).flex_shrink_0().text_color(p.text).into_any_element(), title, desc, control)
+    card_body_with_icon(p, crate::material_icons::render(icon, px(18.), p.text), title, desc, control)
 }
 
 fn card_body_with_icon(p: &Palette, icon: AnyElement, title: SharedString, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
@@ -405,7 +405,7 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
         .justify_center()
         .rounded(theme::RADIUS_SM)
         .hover(|s| s.bg(p.pressed))
-        .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(px(14.)))
+        .child(crate::material_icons::render(if open { L::ChevronUp } else { L::ChevronDown }, px(16.), p.text_secondary))
         .on_click(move |_, window, cx| {
             let u = ui(cx);
             if u.open.remove(key) {
@@ -491,7 +491,7 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
             icon,
             title.to_string().into(),
             desc.map(|d| d.to_string().into()),
-            Some(Icon::new(L::SquareArrowOutUpRight).size(px(14.)).text_color(p.text_secondary).into_any_element()),
+            Some(crate::material_icons::render(L::SquareArrowOutUpRight, px(15.), p.text_secondary)),
         ))
         .into_any_element()
 }
@@ -499,14 +499,14 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 fn credit_row(p: &Palette, id: &'static str, title: &str, url: &'static str, image: Option<std::sync::Arc<RenderImage>>) -> AnyElement {
     let icon = div().size(px(18.)).flex_shrink_0().child(match image {
         Some(image) => gpui_kit::img(image).size(px(18.)).object_fit(ObjectFit::Contain).into_any_element(),
-        None => Icon::new(L::Globe).size(px(18.)).text_color(p.text).into_any_element(),
+        None => crate::material_icons::render(L::Globe, px(18.), p.text),
     }).into_any_element();
     shell(p)
         .id(id)
         .hover(|s| s.bg(p.pressed))
         .on_click(move |_, _, _| open_url(url))
         .child(card_body_with_icon(p, icon, title.to_owned().into(), None,
-            Some(Icon::new(L::SquareArrowOutUpRight).size(px(14.)).text_color(p.text_secondary).into_any_element())))
+            Some(crate::material_icons::render(L::SquareArrowOutUpRight, px(15.), p.text_secondary))))
         .into_any_element()
 }
 
@@ -556,7 +556,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool) 
                 .items_center()
                 .rounded(theme::RADIUS_SM)
                 .bg(p.hover)
-                .child(Icon::new(L::Search).size(px(14.)).flex_shrink_0().text_color(p.text_secondary))
+                .child(crate::material_icons::render(L::Search, px(15.), p.text_secondary))
                 .child(Input::new(&search).appearance(false).cleanable(true)),
         );
     }
@@ -610,7 +610,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool) 
                 })
                 .when(on && lens, |d| d.child(crate::glass::lens_probe(crate::glass::SLOT_SETTINGS, crate::glass::key_of(&i))))
                 .when(!on, |d| d.hover(|s| s.bg(p.hover)))
-                .child(Icon::new(icon).size(px(16.)).text_color(if on { p.accent } else { p.text_secondary }))
+                .child(crate::material_icons::render(icon, px(17.), if on { p.accent } else { p.text_secondary }))
                 .when(!strip, |d| d.child(h_flex().gap_2().items_center().child(crate::i18n::t(label)).when(experimental(pg), |d| d.child(experimental_pill(p)))))
                 .on_click({
                     let search = search.clone();
@@ -676,7 +676,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool) 
                                     .children(f.desc.map(|d| div().text_xs().text_color(p.text_secondary).child(d))),
                             )
                             .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(page_label))
-                            .child(Icon::new(L::ChevronRight).size(px(14.)).flex_shrink_0().text_color(p.text_secondary)),
+                            .child(crate::material_icons::render(L::ChevronRight, px(15.), p.text_secondary)),
                     )
                     .into_any_element(),
             );
@@ -844,7 +844,7 @@ fn maceverything_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElemen
                             .on_click(|_, _, cx| {
                                 crate::quick_search::apply_preset(crate::quick_search::DEFAULT_HOTKEY, cx);
                             })
-                            .child(Icon::new(L::RotateCcw).size(px(14.))),
+                            .child(crate::material_icons::render(L::RotateCcw, px(15.), p.text_secondary)),
                     )
                 })
                 .into_any_element();
@@ -866,7 +866,7 @@ fn maceverything_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElemen
                             .items_center()
                             .text_xs()
                             .text_color(p.danger)
-                            .child(Icon::new(L::CircleAlert).size(px(13.)).text_color(p.danger))
+                            .child(crate::material_icons::render(L::CircleAlert, px(14.), p.danger))
                             .child(msg),
                     )
                 })
@@ -930,7 +930,7 @@ fn maceverything_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElemen
                                 }
                             })
                         })),
-                        sub(&pp, "仅匹配文件名 (wfn:)", None, switch("me-wfn", &pp, wfn_s, move |_, cx| {
+                        sub(&pp, "全字匹配文件名 (wfn:)", None, switch("me-wfn", &pp, wfn_s, move |_, cx| {
                             settings::update(cx, |s| {
                                 s.mac_everything_match_filename = !wfn_s;
                                 if s.mac_everything_match_filename {
@@ -1018,6 +1018,64 @@ fn maceverything_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElemen
                 .detach();
             }),
         ),
+        {
+            static MCP_COPIED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let pp = *p;
+            let mcp_on = s.mac_everything_mcp_enabled;
+            let me_on = s.mac_everything_enabled;
+            let port = if s.mac_everything_port == 0 {
+                crate::maceverything::DEFAULT_PORT
+            } else {
+                s.mac_everything_port
+            };
+            let status_sub: String = if !me_on || !mcp_on {
+                "未启用".into()
+            } else if rf_everything::is_loaded() {
+                format!("端口：127.0.0.1:{port}")
+            } else {
+                "正在启动".into()
+            };
+            let copied = MCP_COPIED_AT
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+            let copy_label = if copied { "已复制" } else { "复制 JSON" };
+            expander(
+                "me-mcp",
+                p,
+                L::Plug,
+                "MCP 连接器",
+                Some("向 Claude、Cursor、Codex、AGY、DSH 等工具暴露本地文件搜索"),
+                Some(switch("me-mcp-toggle", p, mcp_on, move |_, cx| {
+                    settings::update(cx, |s| s.mac_everything_mcp_enabled = !mcp_on);
+                })),
+                move || {
+                    vec![
+                        sub(&pp, "本地服务状态", Some(status_sub.as_str()), div().into_any_element()),
+                        sub(
+                            &pp,
+                            "客户端接入配置",
+                            None,
+                            button("me-mcp-copy", &pp, copy_label, |_, cx| {
+                                let json = crate::maceverything::mcp_config_json();
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(json));
+                                if let Ok(mut g) = MCP_COPIED_AT.lock() {
+                                    *g = Some(std::time::Instant::now());
+                                }
+                                cx.refresh_windows();
+                                cx.spawn(async |cx| {
+                                    cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                                    let _ = cx.update(|cx| cx.refresh_windows());
+                                })
+                                .detach();
+                            }),
+                        ),
+                    ]
+                },
+                cx,
+            )
+        },
     ]
 }
 
@@ -1046,14 +1104,9 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             dropdown(
                 "datefmt",
                 p,
-                match s.date_format {
-                    DatePref::Chinese => DatePref::Chinese,
-                    DatePref::English => DatePref::English,
-                    _ if crate::i18n::active().code().starts_with("zh") => DatePref::Chinese,
-                    _ => DatePref::English,
-                },
+                if s.date_format == DatePref::English { DatePref::English } else { DatePref::System },
                 vec![
-                    (DatePref::Chinese, "yyyy年mm月dd日 hh:mm".into()),
+                    (DatePref::System, "yyyy/mm/dd hh:mm".into()),
                     (DatePref::English, "dd/mm, yyyy hh:mm".into()),
                 ],
                 |s, v| s.date_format = v,
@@ -2698,7 +2751,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
         let load = hybrid::load_snapshot();
         let pct = |v: Option<f32>| v.map(crate::i18n::pct).unwrap_or_else(|| "—".into());
         format!(
-            "{} {} · {} {} · {} {} · {} {:.1} ms · {} {}",
+            "{} {}  {} {}  {} {}  {} {:.1} ms  {} {}",
             t!("Şu an:"),
             hybrid::current_backend_label(),
             t!("GPU yükü"),
@@ -2998,7 +3051,7 @@ fn update_card(p: &Palette, _s: &Settings) -> AnyElement {
         State::NotInstalled => Some(crate::i18n::tx("Bu geliştirme kopyası uygulama paketi olmadan güncellenemez.", "This development copy needs its app bundle to update.").to_string()),
         State::Checking => Some(t!("Denetleniyor…").to_string()),
         State::UpToDate => Some(crate::i18n::tx("Uyumlu yeni bir güncelleme yok.", "No compatible updates are available.").to_string()),
-        State::Available(version) => Some(format!("Brysk {version} — {}", crate::i18n::tx("güncelleme var", "update available"))),
+        State::Available(version) => Some(format!("iFinder {version} — {}", crate::i18n::tx("güncelleme var", "update available"))),
         State::Installing => Some(crate::i18n::tx("Güncellemeden önce etkin dosya işlemlerinin bitmesi bekleniyor.", "Waiting for active file operations before updating.").to_string()),
         State::Failed(error) => Some(format!("{} {error}", t!("Denetlenemedi:"))),
         _ => None,
@@ -3034,7 +3087,7 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         State::Idle => t!("Güncellemeler GitHub'dan gelir.").to_string(),
         State::Checking => t!("Denetleniyor…").to_string(),
         State::UpToDate => t!("Brysk güncel.").to_string(),
-        State::Downloading(v, pct) => format!("{} {v} · %{pct}", t!("İndiriliyor:")),
+        State::Downloading(v, pct) => format!("{} {v}  %{pct}", t!("İndiriliyor:")),
         State::Ready(v) => format!("{} {v}. {}", t!("İndirildi:"), t!("Yeniden başlatınca uygulanır.")),
         State::Failed(e) => format!("{} {e}", t!("Denetlenemedi:")),
     };
@@ -3184,7 +3237,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             L::RefreshCw,
             crate::i18n::tx("Güncellemeleri kendiliğinden denetle", "Check for updates automatically"),
             None,
-            sw("auto-check-upd", p, rf_mac::updater::automatic_checks(), |_, on| rf_mac::updater::set_automatic_checks(on)),
+            sw("auto-check-upd", p, crate::installer::automatic_checks(), |_, on| crate::installer::set_automatic_checks(on)),
         ),
         section(p, "GitHub"),
         link_row(p, "site", L::Globe, crate::i18n::tx("Proje sayfası", "Project page"), None, |_, _| open_url(SITE_URL)),

@@ -357,3 +357,16 @@ mod tests {
         }
     }
 }
+
+/// Displays today's modification times using the local calendar and UI language.
+pub fn modified_time(ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+
+    if ms > 0
+        && let Some(date) = Local.timestamp_millis_opt(ms).single()
+        && date.date_naive() == Local::now().date_naive()
+    {
+        return format!("{} {}", t("Bugün"), date.format("%H:%M"));
+    }
+    rf_core::format::datetime(ms)
+}

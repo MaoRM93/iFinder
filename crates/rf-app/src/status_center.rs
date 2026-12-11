@@ -54,6 +54,7 @@ pub struct OpState {
     dismissed: bool,
     /// Its card is folded to a one-line pill.
     collapsed: bool,
+    minimized_progress: bool,
     /// Names that already exist, waiting for an answer.
     question: Option<Question>,
     /// A folder the finished card offers to open.
@@ -98,6 +99,7 @@ impl OpState {
             words: None,
             dismissed: false,
             collapsed: false,
+            minimized_progress: false,
             question: None,
             open_dest: None,
             undo_mark: None,
@@ -299,6 +301,10 @@ impl Ops {
 
     /// The operations as the strip and the cards see them, oldest first: the running ones, the
     /// ones that ended lately and the failures nobody has looked at.
+    pub(crate) fn progress_minimized(&self, id: u64) -> bool {
+        self.ops.iter().any(|op| op.id == id && op.minimized_progress)
+    }
+
     pub(crate) fn views(&self) -> Vec<OpView> {
         self.ops
             .iter()
@@ -483,7 +489,7 @@ impl OpState {
             open_dest: self.open_dest.clone(),
             can_undo,
             action: self.action.clone(),
-            brief: xfer::Brief { running, noticed: ran_ms >= xfer::CARD_APPEAR_MS, asking: question.is_some(), failed: matches!(self.phase, OpPhase::Failed(_)), dismissed: self.dismissed },
+            brief: xfer::Brief { running, noticed: self.minimized_progress || ran_ms >= xfer::CARD_APPEAR_MS, asking: question.is_some(), failed: matches!(self.phase, OpPhase::Failed(_)), dismissed: self.dismissed },
         }
     }
 }
@@ -985,12 +991,21 @@ pub fn archive_progress_pub(t: &Tracker) -> impl FnMut(rf_archive::Progress) + '
 
 /// Archive progress (bytes) → tracker units (permille, fits u32).
 fn archive_progress(t: &Tracker) -> impl FnMut(rf_archive::Progress) + '_ {
+    let interval = Duration::from_millis(50);
+    let mut last_update: Option<Instant> = None;
+    let mut last_done = 0;
     move |p: rf_archive::Progress| {
         let total = p.total_bytes.max(1);
-        let done = (p.done_bytes.min(total) * 1000 / total) as u32;
-        // the bytes too, for a speed in MB/s
+        let done = (u128::from(p.done_bytes.min(total)) * 1000 / u128::from(total)) as u32;
         t.bytes.set(p.done_bytes, p.total_bytes);
-        (t.on_progress)(1000, done, Some(p.current))
+        // Archive engines can report every small file or chunk. The UI only
+        // needs the latest item at its next refresh, plus the first completion.
+        let completed = done == 1000 && last_done != 1000;
+        if completed || last_update.is_none_or(|time| time.elapsed() >= interval) {
+            last_update = Some(Instant::now());
+            last_done = done;
+            (t.on_progress)(1000, done, Some(p.current));
+        }
     }
 }
 
@@ -1010,6 +1025,17 @@ fn track_file(sample: &parking_lot::Mutex<FileProgress>, p: &rf_archive::Progres
     sample.bytes = p.entry_bytes;
 }
 
+pub(crate) fn minimize_archive_progress(id: u64, cx: &mut App) {
+    if let Some(ops) = cx.try_global::<OpsGlobal>().map(|ops| ops.0.clone()) {
+        ops.update(cx, |ops, cx| {
+            if let Some(op) = ops.ops.iter_mut().find(|op| op.id == id) {
+                op.minimized_progress = true;
+                cx.notify();
+            }
+        });
+    }
+}
+
 fn archive_job_dialog(cx: &mut App, id: u64, file: Option<Arc<parking_lot::Mutex<FileProgress>>>) {
     if id == 0 { return; }
     let Some(window) = cx.active_window() else { return };
@@ -1018,7 +1044,7 @@ fn archive_job_dialog(cx: &mut App, id: u64, file: Option<Arc<parking_lot::Mutex
         let _ = window.update(cx, |_, window, cx| {
             if crate::prompt::current(window, cx).is_some() { return; }
             let title = if file.is_some() { crate::i18n::tx("", "Extracting") } else { crate::i18n::tx("", "Compressing") };
-            crate::prompt::show_progress(title, &ops, move |ops, p| {
+            crate::prompt::show_progress(title, &ops, Some(id), move |ops, p| {
                 let op = ops.ops.iter().find(|op| op.id == id)?;
                 if op.phase != OpPhase::Running { return None; }
                 let row = |fraction: Option<f32>, eta: Option<f64>| {
@@ -1552,11 +1578,11 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
             } else {
                 let mut text = crate::i18n::pct(frac * 100.0);
                 if let Some(v) = pace.speed.filter(|v| *v >= 1.0) {
-                    text = format!("{text} · {}", crate::transfer_view::speed_text(v));
+                    text = format!("{text}  {}", crate::transfer_view::speed_text(v));
                 }
                 match pace.eta_secs {
-                    Some(r) => format!("{text} · {} {}", fmt_duration(r as f32), t!("kaldı")),
-                    None => format!("{text} · {} {}", elapsed as u64, t!("sn")),
+                    Some(r) => format!("{text}  {} {}", fmt_duration(r as f32), t!("kaldı")),
+                    None => format!("{text}  {} {}", elapsed as u64, t!("sn")),
                 }
             };
             (text, p.text_secondary, L::LoaderCircle)

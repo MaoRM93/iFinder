@@ -397,7 +397,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
     let pct = v.frac.map(|f| crate::i18n::pct(f * 100.0)).unwrap_or_default();
     let speed = v.pace.speed.filter(|s| *s >= 1.0 && fit.speed).map(speed_text);
     let eta = v.pace.eta_secs.filter(|_| fit.eta).map(eta_text);
-    let text = if v.paused { format!("{} · {}", v.words, t!("Duraklatıldı")) } else { v.words.clone() };
+    let text = if v.paused { format!("{}  {}", v.words, t!("Duraklatıldı")) } else { v.words.clone() };
     let pause = {
         let ops = ops.clone();
         icon_button(
@@ -461,8 +461,10 @@ const CARD_W: f32 = 340.0;
 
 /// The cards at the bottom right corner of the content, `bottom` pixels above its lower edge
 /// (above the status bar). `None` when no card is due.
-pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, show_center: bool, cx: &App) -> Option<AnyElement> {
-    let views = ops.read(cx).views();
+pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, show_center: bool, show_regular: bool, progress_job: Option<u64>, cx: &App) -> Option<AnyElement> {
+    let state = ops.read(cx);
+    let mut views = state.views();
+    views.retain(|v| Some(v.id) != progress_job && (show_regular || state.progress_minimized(v.id)));
     let stages: Vec<(u64, Stage)> = views.iter().map(|v| (v.id, v.stage)).collect();
     let stack = xfer::stack(&stages);
     if stack.shown.is_empty() {
@@ -600,7 +602,7 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
 
     // folded to one line: the pace and a thin bar
     if v.collapsed {
-        let pace = [Some(pct), speed, eta].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let pace = [Some(pct), speed, eta].into_iter().flatten().collect::<Vec<_>>().join("  ");
         let pace = if v.paused { t!("Duraklatıldı").to_string() } else { pace };
         return shell
             .p_2()
@@ -618,7 +620,7 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
 
     let current = v.current.clone().map(|c| xfer::middle_truncate(&c, 44));
     let totals = v.bytes.map(bytes_text);
-    let pace = [speed, eta].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let pace = [speed, eta].into_iter().flatten().collect::<Vec<_>>().join("  ");
     let bars = (!v.bars.is_empty()).then(|| {
         h_flex().h(px(20.)).gap(px(2.)).items_end().children(v.bars.iter().map(|b| {
             div().w(px(5.)).h(px(20. * b.max(0.07))).rounded(px(1.5)).bg(accent).opacity(0.35 + 0.65 * b)

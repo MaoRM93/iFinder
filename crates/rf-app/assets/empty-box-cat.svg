@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="422" viewBox="0 0 440 422" fill="none" role="img" aria-labelledby="title">
+  <title id="title">A puzzled cat in an empty box</title>
+  <!-- The original illustration is reconstructed as editable vector paths. -->
+  <g stroke="#b4b4b4" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="miter">
+    <!-- Back edge and right flap of the open box -->
+    <path d="M60 183.5H204.8 M304.1 183.5H360.6L326.6 233.5"/>
+    <!-- Front face and right side -->
+    <path d="M94.4 233.5V372.2H326.6V233.5 M237 233.5V372.2"/>
+    <!-- Fold in the right face -->
+    <path d="M281.7 233.5V316.6L237 372.2 M281.7 316.6L326.6 372.2"/>
+    <!-- Package markings -->
+    <path d="M120.5 301.6L155.2 334.4L141.2 348.4L107.2 316.5Z"/>
+    <circle cx="165.6" cy="305.5" r="13.5"/>
+  </g>
+  <!-- Curled tail -->
+  <path d="M134.7 183.1C136.4 172 143.4 157.5 147.8 145.2C153.7 129.1 151.9 114.6 142.4 104.5C131.7 92.5 117.5 88.3 101.6 93.1C94.1 95.9 87.1 91.9 87.1 84.4C87.1 78.1 92.8 74.2 100.3 72.4C123.5 66.2 145.2 76.2 158.2 92.5C173.4 111.7 175.6 131.3 168.3 150.1C164 161.4 157.8 175.1 155.1 183.1" stroke="#171717" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Cat silhouette -->
+  <path d="M205.2 184.7C209.5 158.1 217.8 126.6 226.7 106.1Q228.1 102.2 231.1 105.4L244.8 121H272.3L284.4 105.5Q286.9 102.7 288.3 106.9C299.4 147.9 306 194.1 308.2 232.5" stroke="#171717" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Eyes and tiny inverted-V mouth -->
+  <g fill="#171717">
+    <circle cx="238.8" cy="139.1" r="2.15"/>
+    <circle cx="256.9" cy="139.1" r="2.15"/>
+  </g>
+  <path d="M238.9 158.1L246.8 147.1L254.1 158.1" stroke="#171717" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- The front flap sits in front of the cat -->
+  <path d="M60 183.5H204.8L237 233.5H94.4Z M237 233.5H326.6" stroke="#b4b4b4" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="miter"/>
+  <!-- Added question mark, hand-drawn in matching monoline style -->
+  <path d="M320.8 102.8C321 96.8 325.5 92.8 331.4 92.8C337.4 92.8 341.5 96.8 341.5 102.1C341.5 107.2 338.4 109.9 334.4 112.8C331.3 115 330.7 117.3 330.7 121.1" stroke="#171717" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="330.7" cy="128.3" r="1.35" fill="#171717"/>
+</svg>

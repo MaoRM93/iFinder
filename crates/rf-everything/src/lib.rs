@@ -12,7 +12,7 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +49,7 @@ unsafe extern "C" {
         log_dir: *const c_char,
         excluded_paths: *const *const c_char,
         excluded_count: usize,
+        http_port: u16,
     ) -> *mut RfEverythingEngine;
     fn rf_me_destroy(handle: *mut RfEverythingEngine);
     fn rf_me_set_excluded_paths(
@@ -125,6 +126,7 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: RwLock<()> = RwLock::new(());
 static LAST_USED_SEC: AtomicU64 = AtomicU64::new(0);
 static REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
+static HTTP_PORT: AtomicU16 = AtomicU16::new(0);
 
 fn engine_slot() -> &'static Mutex<Option<Arc<EngineBox>>> {
     ENGINE.get_or_init(|| Mutex::new(None))
@@ -194,6 +196,9 @@ fn ensure_reaper() {
                 std::thread::sleep(Duration::from_secs(IDLE_CHECK_SECS));
                 if STOPPING.load(Ordering::Acquire) {
                     break;
+                }
+                if HTTP_PORT.load(Ordering::Acquire) != 0 {
+                    continue;
                 }
                 if now_secs().saturating_sub(LAST_USED_SEC.load(Ordering::Relaxed))
                     < IDLE_UNLOAD_SECS
@@ -271,6 +276,7 @@ fn ensure_started() -> Option<EngineUse> {
         .filter_map(|p| CString::new(p.as_str()).ok())
         .collect();
     let ptrs: Vec<*const c_char> = c_excl.iter().map(|s| s.as_ptr()).collect();
+    let http_port = HTTP_PORT.load(Ordering::Acquire);
     let ptr = unsafe {
         rf_me_create(
             root.as_ptr(),
@@ -278,6 +284,7 @@ fn ensure_started() -> Option<EngineUse> {
             logs.as_ptr(),
             ptrs.as_ptr(),
             ptrs.len(),
+            http_port,
         )
     };
     if !ptr.is_null() {
@@ -321,6 +328,26 @@ pub fn is_running() -> bool {
 /// Nonblocking snapshot for UI rendering. Initialization may still be in progress.
 pub fn is_loaded() -> bool {
     LOADED.load(Ordering::Acquire)
+}
+
+/// Returns the configured local HTTP port (0 when disabled).
+pub fn http_port() -> u16 {
+    HTTP_PORT.load(Ordering::Acquire)
+}
+
+/// Configures the local HTTP port (e.g. 19860 for MCP) and restarts/starts the engine as needed.
+pub fn set_http_port(port: u16) {
+    let prev = HTTP_PORT.swap(port, Ordering::AcqRel);
+    if prev != port && is_running() {
+        unload();
+    }
+    if port != 0 && !is_running() {
+        let _ = std::thread::Builder::new()
+            .name("rf-me-mcp-start".into())
+            .spawn(|| {
+                let _ = ensure_started();
+            });
+    }
 }
 
 /// Stores excluded paths and forwards them to the engine ONLY if it is already running.

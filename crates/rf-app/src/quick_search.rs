@@ -604,7 +604,7 @@ fn run_search(revision: u64, generation: u64, query: String, cx: &mut App) {
                     Some(hits) if !hits.is_empty() => {
                         let count = hits.len();
                         let display = count.min(RESULT_LIMIT);
-                        let label = if content_query.is_some() { "内容匹配 · " } else { "" };
+                        let label = if content_query.is_some() { "内容匹配 " } else { "" };
                         let count_text = if count > display { format!("显示前 {display} 项") } else { format!("{count} 项结果") };
                         (hits, format!("{label}{count_text}"))
                     }

@@ -65,6 +65,7 @@ pub struct DialogView {
     choice_available: Option<Rc<dyn Fn(usize) -> bool>>,
     direct_destination: Option<(std::path::PathBuf, String)>,
     progress: Option<ProgressBody>,
+    pub(crate) progress_job: Option<u64>,
     checks: Vec<Check>,
     buttons: Vec<Button>,
     focus: FocusHandle,
@@ -193,6 +194,7 @@ fn show_inner(
             choice_available: None,
             direct_destination: None,
             progress: None,
+            progress_job: None,
             checks,
             buttons,
             focus: cx.focus_handle(),
@@ -209,7 +211,7 @@ fn show_inner(
 }
 
 pub fn show_progress(
-    title: &'static str, ops: &Entity<crate::status_center::Ops>,
+    title: &'static str, ops: &Entity<crate::status_center::Ops>, progress_job: Option<u64>,
     render: impl Fn(&crate::status_center::Ops, &Palette) -> Option<AnyElement> + 'static,
     window: &mut Window, cx: &mut App,
 ) {
@@ -219,6 +221,7 @@ pub fn show_progress(
         let handle = window.window_handle();
         let ops_entity = ops.clone();
         entity.update(cx, |this, cx| {
+            this.progress_job = progress_job;
             this.progress = Some(Rc::new(move |cx, palette| render(ops_entity.read(cx), palette)));
             this._sub = Some(cx.observe(ops, move |this, _, cx| {
                 let view = cx.entity();
@@ -489,13 +492,13 @@ impl Render for DialogView {
             let on = check.checked.get();
             let keyed = self.keyed == Some(self.buttons.len() + i);
             let me = cx.entity().downgrade();
-            h_flex().id(("dlg-check", i)).h(px(40.)).gap_3().items_center().cursor_pointer()
+            h_flex().id(("dlg-check", i)).h(px(30.)).gap_2().items_center().cursor_pointer()
                 .role(Role::CheckBox).aria_label(check.label.clone()).aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .when(keyed, |d| d.aria_active_descendant())
-                .child(div().size(px(22.)).flex_shrink_0().rounded(px(4.)).border_2()
+                .child(div().size(px(16.)).flex_shrink_0().rounded(px(3.)).border_1()
                     .border_color(if keyed { p.text } else if on { p.accent } else { p.text_secondary })
                     .bg(if on { p.accent } else { p.content_bg }).flex().items_center().justify_center()
-                    .when(on, |d| d.child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Check).size(px(16.)).text_color(p.accent_text))))
+                    .when(on, |d| d.child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Check).size(px(12.)).text_color(p.accent_text))))
                 .child(div().text_sm().whitespace_nowrap().child(check.label.clone()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let ix = this.buttons.len() + i;
@@ -509,6 +512,7 @@ impl Render for DialogView {
         });
         div()
             .id("dialog-layer")
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
@@ -525,6 +529,9 @@ impl Render for DialogView {
                 let in_box = this.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
                 match ev.keystroke.key.as_str() {
                     "escape" => {
+                        if let Some(id) = this.progress_job {
+                            crate::status_center::minimize_archive_progress(id, cx);
+                        }
                         close(window, cx);
                         cx.stop_propagation();
                     }
@@ -550,7 +557,7 @@ impl Render for DialogView {
             }))
             .child(
                 v_flex()
-                    .w(if self.archive_fields.is_some() || self.progress.is_some() { px(520.) } else { px(440.) })
+                    .w(if self.progress_job.is_some() { px(400.) } else if self.archive_fields.is_some() || self.progress.is_some() { px(520.) } else { px(440.) })
                     .max_w(relative(0.96))
                     .rounded(theme::RADIUS)
                     .bg(p.card_bg)
@@ -563,14 +570,28 @@ impl Render for DialogView {
                         v_flex()
                             .p_6()
                             .gap_3()
-                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
+                            .child(h_flex().items_center().justify_between()
+                                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
+                                .when_some(self.progress_job, |row, id| row.child(
+                                    div().id("minimize-archive-progress").size(px(28.))
+                                        .flex().items_center().justify_center().rounded(theme::RADIUS_SM)
+                                        .role(Role::Button).aria_label(crate::t!("Simge durumuna küçült"))
+                                        .hover(|s| s.bg(p.hover)).cursor_pointer()
+                                        .child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Minus).size(px(15.)))
+                                        .on_click(move |_, window, cx| {
+                                            crate::status_center::minimize_archive_progress(id, cx);
+                                            close(window, cx);
+                                        })
+                                )))
                             .children(self.progress.as_ref().and_then(|render| render(cx, &p)))
                             .children(self.message.clone().map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
                             .children(self.archive_fields.as_ref().map(|(label, _)| {
                                 div().text_xs().text_color(p.text_secondary).child(label.clone())
                             }))
                             .children(self.input.as_ref().map(|i| {
-                                div()
+                                let direct = self.direct_destination.is_some()
+                                    && self.checks.get(1).is_some_and(|check| check.checked.get());
+                                h_flex()
                                     .h(px(34.))
                                     .px_2()
                                     .flex()
@@ -579,7 +600,40 @@ impl Render for DialogView {
                                     .bg(p.content_bg)
                                     .border_1()
                                     .border_color(if self.error.is_some() { p.danger } else { p.accent })
-                                    .child(Input::new(i).appearance(false))
+                                    .child(div().flex_1().min_w_0().child(Input::new(i).appearance(false)))
+                                    .when(self.direct_destination.is_some(), |row| row.child(
+                                        div().id("browse-extraction-folder").size(px(26.)).flex_shrink_0()
+                                            .flex().items_center().justify_center().rounded(theme::RADIUS_SM)
+                                            .role(Role::Button)
+                                            .aria_label(crate::i18n::tx("", "Choose save location"))
+                                            .child(crate::material_icons::render(gpui_kit::assets::IconName::FolderOpen, px(16.), p.text_secondary))
+                                            .when(direct, |button| button.opacity(0.45))
+                                            .when(!direct, |button| button.cursor_pointer().hover(|style| style.bg(p.hover))
+                                                .on_click(cx.listener(|_, _, window, cx| {
+                                                    let handle = window.window_handle();
+                                                    let view = cx.entity().downgrade();
+                                                    let (tx, rx) = futures::channel::oneshot::channel();
+                                                    let title = crate::i18n::tx("", "Choose save location");
+                                                    rf_mac::sta::run(move |owner| {
+                                                        let _ = tx.send(rf_mac::dialogs::pick(owner, title, rf_mac::dialogs::Pick::Folder));
+                                                    });
+                                                    cx.spawn(async move |_, cx| {
+                                                        let Ok(Some(path)) = rx.await else { return };
+                                                        let _ = handle.update(cx, |_, window, cx| {
+                                                            let Some(dialog) = current(window, cx) else { return };
+                                                            if view.upgrade().as_ref() != Some(&dialog) { return; }
+                                                            dialog.update(cx, |this, cx| {
+                                                                if this.checks.get(1).is_some_and(|check| check.checked.get()) { return; }
+                                                                if let Some(input) = &this.input {
+                                                                    input.update(cx, |input, cx| input.set_value(path.to_string_lossy().into_owned(), window, cx));
+                                                                    this.error = None;
+                                                                    cx.notify();
+                                                                }
+                                                            });
+                                                        });
+                                                    }).detach();
+                                                })))
+                                    ))
                             }))
                             .children(self.error.clone().map(|e| div().text_xs().text_color(p.danger).child(e)))
                             .children(choice_rows)

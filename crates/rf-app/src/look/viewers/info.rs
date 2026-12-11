@@ -297,7 +297,7 @@ impl Render for InfoView {
             if let Some(c) = &pe.company {
                 lines.push(line(&p, t!("Şirket"), c.clone()));
             }
-            let ver = pe.version.clone().map_or_else(|| pe.arch.to_string(), |v| format!("{v} · {}", pe.arch));
+            let ver = pe.version.clone().map_or_else(|| pe.arch.to_string(), |v| format!("{v}  {}", pe.arch));
             lines.push(line(&p, t!("Sürüm"), ver));
         }
         if let Some((kind, a)) = &self.app {
@@ -345,7 +345,7 @@ impl Render for InfoView {
                 K::Unknown => "",
             };
             lines.push(line(&p, t!("Tür"), format!("ELF {} bit {kind}", e.bits).trim_end().to_string()));
-            let os = e.os.map(|o| format!(" · {o}")).unwrap_or_default();
+            let os = e.os.map(|o| format!("  {o}")).unwrap_or_default();
             lines.push(line(&p, t!("İşlemci"), format!("{}{os}", e.machine)));
             if let Some(i) = &e.interpreter {
                 lines.push(line(&p, t!("Yükleyici"), i.clone()));
@@ -364,7 +364,7 @@ impl Render for InfoView {
         }
         if let Some(e) = &self.entry {
             if e.modified_ms > 0 {
-                lines.push(line(&p, t!("Değiştirme"), format::datetime(e.modified_ms)));
+                lines.push(line(&p, t!("Değiştirme"), crate::i18n::modified_time(e.modified_ms)));
             }
         }
         h_flex()

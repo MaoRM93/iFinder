@@ -104,7 +104,7 @@ impl Render for HexView {
         let rows = self.bytes.len().div_ceil(ROW);
         let partial = (self.bytes.len() as u64) < self.total;
         let note = if partial {
-            format!("{} · {}", rf_core::format::size(self.total), t!("İlk 256 KB gösteriliyor"))
+            format!("{}  {}", rf_core::format::size(self.total), t!("İlk 256 KB gösteriliyor"))
         } else {
             rf_core::format::size(self.total)
         };

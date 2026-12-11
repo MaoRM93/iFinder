@@ -273,7 +273,7 @@ fn classify_7zz_error(out: &RunOut, had_password: bool) -> anyhow::Error {
 /// Parses `7zz`'s `Modified = YYYY-MM-DD HH:MM:SS` into Unix milliseconds.
 fn parse_7zz_mtime(s: &str) -> i64 {
     let s = s.trim();
-    if s.len() < 19 {
+    if !s.as_bytes().get(..19).is_some_and(|prefix| prefix.is_ascii()) {
         return 0;
     }
     let y: u16 = s[0..4].parse().unwrap_or(0);

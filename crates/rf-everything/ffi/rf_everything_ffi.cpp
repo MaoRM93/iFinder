@@ -48,7 +48,8 @@ RfEverythingEngine* rf_me_create(
     const char* cache_dir,
     const char* log_dir,
     const char* const* excluded_paths,
-    size_t excluded_count
+    size_t excluded_count,
+    uint16_t http_port
 ) {
     if (!cache_dir || !log_dir) {
         return nullptr;
@@ -66,7 +67,7 @@ RfEverythingEngine* rf_me_create(
     cfg.scanRoot = root;
     cfg.cachePath = cache;
     cfg.logPath = logs;
-    cfg.httpPort = 0;  // Embedded mode: never bind HTTP port 19860
+    cfg.httpPort = http_port;
     cfg.lowMemoryMode = true;
 
     auto wrapper = std::make_unique<RfEverythingEngine>();

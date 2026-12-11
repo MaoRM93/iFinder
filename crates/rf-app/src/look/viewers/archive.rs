@@ -292,7 +292,7 @@ impl Render for ArchiveView {
             t!("dosya")
         );
         let sizes = format!(
-            "{} {} · {} {}",
+            "{} {}  {} {}",
             t!("Sıkıştırılmış:"),
             if tree.packed > 0 { format::size(tree.packed) } else { "—".into() },
             t!("Açılmış:"),

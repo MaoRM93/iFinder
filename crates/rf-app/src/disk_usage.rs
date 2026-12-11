@@ -329,9 +329,9 @@ impl Render for DiskUsageView {
                 .child(label)
         };
         let summary = format!(
-            "{} · {}",
+            "{}  {}",
             format::size(t.weight(cur, metric)),
-            format!("{} {}", count(t.files(cur) as u64), t!("dosya"))
+            format!("{} {}", count(t.files(cur) as u64), crate::i18n::tx("个文件", "files"))
         );
         let header = h_flex()
             .px_3()
@@ -360,6 +360,12 @@ impl Render for DiskUsageView {
             let frac = w as f32 / total as f32;
             let cat = category_of(t, id);
             let is_dir = t.is_dir(id);
+            let image = if is_dir {
+                crate::folder_view::win11_icon(crate::folder_view::win11_kind_for_path(&t.path(id)))
+            } else {
+                let extension = t.name(id).rsplit_once('.').map_or("", |(_, ext)| ext);
+                crate::folder_view::file_ext_icon(extension)
+            };
             let sel = self.selected == Some(id);
             let hov = self.hover == Some(id);
             list = list.child(
@@ -386,7 +392,11 @@ impl Render for DiskUsageView {
                     .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| v.activate(id, ev.click_count(), cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |v, _, window, cx| v.context_menu(id, window, cx)))
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, _, cx| v.open_in_new_tab(id, cx)))
-                    .child(Icon::new(icons::icon_for(cat)).size(px(16.)).text_color(theme::kind_color(cat, p.dark)))
+                    .child(if let Some(image) = image {
+                        img(image).size(px(16.)).object_fit(ObjectFit::Contain).flex_shrink_0().into_any_element()
+                    } else {
+                        Icon::new(icons::icon_for(cat)).size(px(16.)).text_color(theme::kind_color(cat, p.dark)).into_any_element()
+                    })
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(t.name(id).to_string()))
                     .child(div().w(px(76.)).flex_shrink_0().text_right().text_color(p.text_secondary).child(format::size(w)))
                     .child(
@@ -495,12 +505,12 @@ impl Render for DiskUsageView {
         let focus = hover.or(selected).unwrap_or(cur);
         let foot = {
             let path = t.path(focus);
-            let mut s = format!("{}  ·  {}", path.to_string_lossy(), format::size(t.weight(focus, metric)));
+            let mut s = format!("{}  {}", path.to_string_lossy(), format::size(t.weight(focus, metric)));
             if t.is_dir(focus) {
-                s.push_str(&format!("  ·  {}", format!("{} {}", count(t.files(focus) as u64), t!("dosya"))));
+                s.push_str(&format!("  {}", format!("{} {}", count(t.files(focus) as u64), crate::i18n::tx("个文件", "files"))));
             }
             if t.skipped() > 0 && focus == 0 {
-                s.push_str(&format!("  ·  {} {}", t.skipped(), t!("klasör okunamadı")));
+                s.push_str(&format!("  {} {}", t.skipped(), t!("klasör okunamadı")));
             }
             s
         };
@@ -543,7 +553,7 @@ impl DiskUsageView {
             .gap_2()
             .child(Icon::new(L::ChartPie).size(px(40.)).text_color(p.accent))
             .child(div().text_color(p.text).child(t!("Disk kullanımı hesaplanıyor…")))
-            .child(div().text_sm().text_color(p.text_secondary).child(format!("{} {} · {} · {} s", count(entries), t!("öğe"), format::size(bytes), secs)))
+            .child(div().text_sm().text_color(p.text_secondary).child(format!("{} {}  {}  {} s", count(entries), t!("öğe"), format::size(bytes), secs)))
             .child(div().text_xs().text_color(p.text_tertiary).child(t!("Sekmeyi kapatmak taramayı durdurur")))
     }
 }

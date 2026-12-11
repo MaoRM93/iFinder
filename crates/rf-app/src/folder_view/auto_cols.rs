@@ -179,7 +179,7 @@ impl FolderView {
         let tags_sig = tagged.iter().fold(0u64, |h, t| t.tags.iter().fold(h.rotate_left(7) ^ 0x9E37, |h, id| h.wrapping_mul(31).wrapping_add(u64::from(*id))));
         let key = Key {
             listing: self.entries_gen,
-            probes: [format::datetime(SAMPLE_DATE_MS), format::size(1023)],
+            probes: [crate::i18n::modified_time(SAMPLE_DATE_MS), format::size(1023)],
             language: t!("Boyut").as_ptr() as usize,
             calc_link: !prefs.calculate_folder_sizes,
             git: self.git.as_ref().map_or(0, |g| Arc::as_ptr(g) as usize),
@@ -205,7 +205,7 @@ impl FolderView {
         let heading = |label: &str| width(label, xs);
 
         // dates: the widest forms the formatter gives in the style that is set (a full date; the longest "… ago" forms)
-        let dates: Vec<String> = [400 * DAY, 59 * 60_000, 23 * 3_600_000, 6 * DAY].iter().map(|ago| format::datetime(now - ago)).collect();
+        let dates: Vec<String> = [400 * DAY, 59 * 60_000, 23 * 3_600_000, 6 * DAY].iter().map(|ago| crate::i18n::modified_time(now - ago)).collect();
         let date_w = widest(&dates, sm);
         // sizes: four digits, three with a unit, a decimal point; and the "calculate" link of a folder, which is drawn smaller
         // Decimal units switch to KB at 1000; include the widest bytes label in both modes.

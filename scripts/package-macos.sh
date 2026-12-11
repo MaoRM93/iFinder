@@ -51,7 +51,6 @@ done
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/Helpers/DirectLook.app"
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/MacOS/7zz"
 codesign --force --options runtime --timestamp --sign "$IDENTITY" --identifier com.ifinder.app.finder-agent "$APP/Contents/MacOS/ifinder-finder-agent"
-CODESIGN_ID="$IDENTITY" ./scripts/sign-sparkle.sh "$APP"
 codesign --force --options runtime --timestamp --sign "$IDENTITY" \
     --entitlements packaging/macos/iFinder.entitlements "$APP"
 codesign --verify --deep --strict "$APP"

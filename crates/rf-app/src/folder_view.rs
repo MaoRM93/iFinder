@@ -2694,7 +2694,7 @@ impl FolderView {
                     if !e.is_dir() {
                         f.push(format::size(e.size));
                     }
-                    f.push(format::datetime(e.modified_ms));
+                    f.push(crate::i18n::modified_time(e.modified_ms));
                     f
                 });
                 let name_text = crate::rtl::display_text(&row_name(e, show_ext, renamed.as_ref()));
@@ -2729,6 +2729,8 @@ impl FolderView {
                         div()
                             .flex_1()
                             .h(px(24.))
+                            .flex()
+                            .items_center()
                             .ml(px(-RENAME_INSET))
                             .px(px(RENAME_INSET - 1.))
                             .rounded(px(4.))
@@ -2736,7 +2738,7 @@ impl FolderView {
                             .border_1()
                             .border_color(p.accent)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(gpui_kit::component::input::Input::new(&inp).appearance(false).small().px_0()),
+                            .child(gpui_kit::component::input::Input::new(&inp).appearance(false).small().h_full().px_0().py_0()),
                     )
                 } else {
                     base
@@ -4038,6 +4040,8 @@ impl FolderView {
                     .flex_1()
                     .min_w_0()
                     .h(px(24.))
+                    .flex()
+                    .items_center()
                     .ml(px(-RENAME_INSET))
                     .px(px(RENAME_INSET - 1.))
                     .rounded(px(4.))
@@ -4045,7 +4049,7 @@ impl FolderView {
                     .border_1()
                     .border_color(p.accent)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(gpui_kit::component::input::Input::new(&inp).appearance(false).small().px_0())
+                    .child(gpui_kit::component::input::Input::new(&inp).appearance(false).small().h_full().px_0().py_0())
                     .into_any_element(),
                 None => div()
                     .min_w_0()
@@ -4198,7 +4202,7 @@ impl FolderView {
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(format::datetime(e.modified_ms))
+                        .child(crate::i18n::modified_time(e.modified_ms))
                 }))
                 .children(show_created.then(|| {
                     div()
@@ -4296,9 +4300,36 @@ impl FolderView {
                                 this.navigate(Location::Search { root: PathBuf::from("/"), query: query.clone() }, cx);
                             }))
                     )).into_any_element()
+            } else if self.filter.query.is_empty() {
+                let removable = match self.location() {
+                    Location::Path(path)
+                        if self.entries.is_empty()
+                            && !self.picking
+                            && path.parent().is_some()
+                            && crate::archive_view::split(path).is_none() => Some(path.clone()),
+                    _ => None,
+                };
+                v_flex()
+                    .flex_1().size_full().items_center().justify_center().gap_2()
+                    .child(empty_folder_cat(p))
+                    .child(div().text_color(p.text_secondary).child(t!("Bu klasör boş")))
+                    .when_some(removable, |view, path| view.child(
+                        div().id("delete-empty-folder")
+                            .text_sm().text_color(gpui_kit::rgb(0x0078D4)).underline().cursor_pointer()
+                            .child(t!("Bu klasör silinsin mi?"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if matches!(this.location(), Location::Path(current) if current == &path)
+                                    && std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+                                    && std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none())
+                                {
+                                    this.delete_paths(vec![path.clone()], false, window, cx);
+                                }
+                            }))
+                    ))
+                    .into_any_element()
             } else {
-                let msg = if self.filter.query.is_empty() { t!("Bu klasör boş") } else { t!("Eşleşen öğe yok") };
-                empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
+                empty_state(p, L::FolderOpen, t!("Eşleşen öğe yok").to_string(), "").into_any_element()
             }
         } else if self.view_mode == ViewMode::Columns {
             self.render_columns(p, cx)
@@ -4998,15 +5029,22 @@ pub(crate) fn win11_icon(kind: &'static str) -> Option<std::sync::Arc<RenderImag
         .clone()
 }
 
-pub(crate) fn file_ext_icon(ext: &'static str) -> Option<std::sync::Arc<RenderImage>> {
-    static EXT_ICONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, Option<std::sync::Arc<RenderImage>>>>> =
+pub(crate) fn file_ext_icon(ext: &str) -> Option<std::sync::Arc<RenderImage>> {
+    static EXT_ICONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<RenderImage>>>>> =
         std::sync::OnceLock::new();
     let map = EXT_ICONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let ext = ext.to_ascii_lowercase();
+    if let Some(image) = guard.get(&ext) {
+        return image.clone();
+    }
+    if guard.len() >= 256 {
+        guard.clear();
+    }
     guard
-        .entry(ext)
+        .entry(ext.clone())
         .or_insert_with(|| {
-            rf_mac::file_icons::icon_for_extension(ext, 32).and_then(|b| crate::image_cache::to_render_image(&b))
+            rf_mac::file_icons::icon_for_extension(&ext, 32).and_then(|b| crate::image_cache::to_render_image(&b))
         })
         .clone()
 }
@@ -5289,6 +5327,24 @@ const ROW_SIZES: [f32; 5] = [26., 30., 36., 44., 52.];
 const DEFAULT_ROW_SIZE: u8 = 1;
 
 const SLOW_LOAD: std::time::Duration = std::time::Duration::from_millis(400);
+
+fn empty_folder_cat(p: &Palette) -> AnyElement {
+    use std::sync::{Arc, OnceLock};
+
+    static IMAGE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+    let image = IMAGE.get_or_init(|| {
+        rf_mac::thumbs::render_svg_rect_to_bgra(
+            include_str!("../assets/empty-box-cat.svg"),
+            288,
+            276,
+        )
+        .and_then(|bgra| crate::image_cache::to_render_image(&bgra))
+    });
+    match image {
+        Some(image) => img(image.clone()).w(px(144.)).h(px(138.)).flex_shrink_0().into_any_element(),
+        None => Icon::new(L::FolderOpen).size(px(40.)).text_color(p.text_tertiary).into_any_element(),
+    }
+}
 
 fn empty_state(p: &Palette, icon: L, title: String, sub: &'static str) -> impl IntoElement {
     v_flex()

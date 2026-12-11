@@ -93,6 +93,7 @@ const COMPACT_MIN: (u16, u16) = (340, 300);
 /// A tab holds one folder view, or two side by side (dual pane).
 #[derive(Clone)]
 struct Tab {
+    opened_at: u64,
     left: Entity<FolderView>,
     right: Option<Entity<FolderView>>,
     right_active: bool,
@@ -110,6 +111,7 @@ impl Tab {
 
 pub struct Workspace {
     tabs: Vec<Tab>,
+    next_tab_order: u64,
     /// Compact overlay (small, always-on-top window): the placement to restore on exit.
     compact: Option<CompactRestore>,
     active: usize,
@@ -926,6 +928,7 @@ impl Workspace {
             sidebar_ext_drag: false,
             side_tree: Default::default(),
             picker: None,
+            next_tab_order: 0,
             viewport_w: f32::from(window.viewport_size().width),
             viewport_h: f32::from(window.viewport_size().height),
             address_width: 0.,
@@ -1245,7 +1248,8 @@ impl Workspace {
 
     pub fn open_tab(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.new_view(loc, window, cx);
-        self.tabs.push(Tab { left: view.clone(), right: None, right_active: false });
+        self.tabs.push(Tab { opened_at: self.next_tab_order, left: view.clone(), right: None, right_active: false });
+        self.next_tab_order += 1;
         self.session_dirty = true;
         let ix = self.tabs.len() - 1;
         // Settings → Appearance → Animations: the "+" grows into the new tab, then a new "+"
@@ -2216,12 +2220,12 @@ impl Workspace {
             .text_color(p.text_secondary)
             .hover(|s| s.bg(p.hover))
             .when(!popups_open, |d| d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Sekme eylemleri")).build(w, cx)))
-            .child(Icon::new(if self.compact.is_some() { L::PictureInPicture2 } else { L::PanelLeft }).size(px(16.)))
+            .child(crate::material_icons::render(if self.compact.is_some() { L::PictureInPicture2 } else { L::PanelLeft }, px(17.), p.text_secondary))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| this.tab_actions_menu(anchor, window, cx)))
     }
 
-    fn render_titlebar(&mut self, p: &Palette, native: bool, offset: f32, actions_in_sidebar: bool, tab_radius: Pixels, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_titlebar(&mut self, p: &Palette, native: bool, offset: f32, actions_in_sidebar: bool, tab_radius: Pixels, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let popups_open = self.popups_open(cx);
         let update_available = self.picker.is_none() && matches!(crate::installer::state(), crate::installer::State::Available(_));
         let content_width = (self.viewport_w - 80. - if update_available { 166. } else { 8. }).max(0.);
@@ -2242,13 +2246,23 @@ impl Workspace {
             self.tab_scrolled_to = Some(self.active);
             self.tab_scroll.scroll_to_item(self.active);
         }
-        // Equal-width tabs that share the strip (like Files / WinUI TabView "Equal"): wide
-        // while there are few, shrinking as more open, scrolling only below the minimum.
         let lead = if actions_in_sidebar { 0. } else { TITLEBAR_LEAD };
         let strip = (content_width - lead - offset - 40.).max(120.);
-        let n = self.tabs.len().max(1) as f32;
-        let tab_w = ((strip - 4.) / n - 4.).clamp(TAB_MIN_W, TAB_MAX_W);
-        let roomy = tab_w >= 110.;
+        let count = self.tabs.len().max(1) as f32;
+        let equal_width = ((strip - 4.) / count - 4.).min(TAB_MAX_W);
+        let newest = self.tabs.iter().enumerate().max_by_key(|(_, tab)| tab.opened_at);
+        let newest_index = newest.map(|(index, _)| index);
+        let newest_min = newest.map_or(0., |(_, tab)| {
+            let title = tab.view().read(cx).title(cx);
+            let prefix: String = title.chars().take(5).collect();
+            let sample = if prefix.len() < title.len() { format!("{prefix}…") } else { prefix };
+            let run = TextRun { len: sample.len(), font: window.text_style().font(), color: p.text, background_color: None, underline: None, strikethrough: None };
+            let width = window.text_system().layout_line(&sample, window.rem_size() * 0.875, &[run], None).width;
+            // Padding, icon, close button and the gaps between them.
+            f32::from(width).ceil() + 72.
+        });
+        let compact_tabs = count > 1. && equal_width < newest_min;
+        let newest_width = (strip - (count - 1.) * (TAB_ICON_W + 4.) - 8.).clamp(newest_min, TAB_MAX_W.max(newest_min));
         let mut tab_claimed = false;
         for (i, tab) in self.tabs.iter().enumerate() {
             let v = tab.view().read(cx);
@@ -2257,6 +2271,9 @@ impl Workspace {
             let is_home_tab = matches!(v.location(), Location::Home);
             let tab_dir = v.location().path().map(Path::to_path_buf);
             let active = i == self.active;
+            let icon_only = compact_tabs && Some(i) != newest_index;
+            let tab_w = if icon_only { TAB_ICON_W } else if compact_tabs { newest_width } else { equal_width.max(newest_min) };
+            let roomy = tab_w >= 110.;
             let drag = TabDrag { ix: i, title: title.clone().into() };
             let accent = p.accent;
             let drop_bg = p.selection;
@@ -2272,8 +2289,8 @@ impl Workspace {
                     .flex_shrink_0()
                     .h(px(32.))
                     .w(px(tab_w))
-                    .pl_3()
-                    .pr_1()
+                    .when(icon_only, |d| d.justify_center())
+                    .when(!icon_only, |d| d.pl_3().pr_1())
                     .gap_2()
                     .items_center()
                     .rounded(theme::RADIUS)
@@ -2307,10 +2324,14 @@ impl Workspace {
                             None => Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(if active { p.accent } else { p.text_secondary }).into_any_element(),
                         }
                     } else {
-                        Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(if active { p.accent } else { p.text_secondary }).into_any_element()
+                        crate::material_icons::render(icon, px(15.), if active { p.accent } else { p.text_secondary })
                     })
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
-                    .child(
+                    .when(icon_only && !popups_open, |d| {
+                        let title = title.clone();
+                        d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(w, cx))
+                    })
+                    .when(!icon_only, |d| d.child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title)))
+                    .when(!icon_only, |d| d.child(
                         div()
                             .id(("tab-close", i))
                             .size(px(22.))
@@ -2328,7 +2349,7 @@ impl Workspace {
                                 cx.stop_propagation();
                                 this.close_tab(i, window, cx);
                             })),
-                    )
+                    ))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -2390,7 +2411,7 @@ impl Workspace {
                 // the button moves when a tab opens or closes: a plain round fill stands in for the lens meanwhile
                 .when(plus_lens && crate::glass::lens_phase(self.glass_hwnd, crate::glass::SLOT_NEW_TAB) != crate::glass::LensPhase::Rest, |d| d.bg(p.tab_active))
                 .hover(|s| s.bg(p.hover))
-                .child(Icon::new(L::Plus).size(px(14.)))
+                .child(crate::material_icons::render(L::Plus, px(16.), p.text))
                 // the title bar arms a window move on mouse down: the slightest jitter then
                 // swallows the mouse up and the click never happens
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2860,7 +2881,7 @@ impl Workspace {
                     .active(|s| s.bg(p.pressed))
                     .on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
             })
-            .child(Icon::new(icon).size(px(16.)))
+            .child(crate::material_icons::render(icon, px(17.), if enabled { p.text } else { p.text_tertiary }))
             .into_any_element()
     }
 
@@ -3057,16 +3078,10 @@ impl Workspace {
         let command_color = |enabled| {
             if enabled { p.text } else if p.dark { p.text.opacity(0.70) } else { p.text_tertiary }
         };
-        let command_icon = |icon: L, enabled: bool| {
-            if p.dark && !enabled {
-                Icon::new(icon).size(px(16.)).text_color(command_color(false)).into_any_element()
-            } else {
-                crate::dual_icons::render(icon, px(16.), enabled, p.dark, None)
-            }
-        };
         let cmd = |id: &'static str, icon: L, tip: &'static str, enabled: bool, cx: &mut Context<Self>, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             div()
                 .id(id)
+                .group(id)
                 .h(px(32.))
                 .w(px(36.))
                 .flex_shrink_0()
@@ -3081,12 +3096,20 @@ impl Workspace {
                         .active(|s| s.bg(p.pressed))
                         .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
                 })
-                .child(command_icon(icon, enabled))
+                .child(crate::dual_icons::toolbar(icon, px(16.), enabled, p.dark, false))
         };
         let popups_open = self.popups_open(cx);
         let drop = |id: &'static str, icon: L, label: Option<&'static str>, tip: &'static str, enabled: bool, cx: &mut Context<Self>, which: fn(&Self, &App) -> crate::ctx_menu::BarMenu| {
+            let anchor = std::rc::Rc::new(std::cell::Cell::new(None));
+            let measured = anchor.clone();
             h_flex()
+                .relative()
+                .child(canvas(
+                    move |bounds, _, _| measured.set(Some(point(bounds.left(), bounds.bottom() + px(4.)))),
+                    |_, _, _, _| {},
+                ).absolute().inset_0())
                 .id(id)
+                .group(id)
                 .h(px(32.))
                 .px_2()
                 .gap_1()
@@ -3097,15 +3120,16 @@ impl Workspace {
                 .font_weight(FontWeight::NORMAL)
                 .text_color(command_color(enabled))
                 .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx)))
-                .child(command_icon(icon, enabled))
+                .child(crate::dual_icons::toolbar(icon, px(16.), enabled, p.dark, crate::fluent_menu::toolbar_anchor(cx) == Some(id)))
                 .children(label.map(|l| div().child(crate::i18n::t(l))))
-                .child(Icon::new(L::ChevronDown).size(px(12.)).text_color(p.text_secondary))
+                .child(crate::dual_icons::toolbar(L::ChevronDown, px(12.), enabled, p.dark, crate::fluent_menu::toolbar_anchor(cx) == Some(id)))
                 .when(enabled, |d| {
                     d.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)).on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         let menu = which(this, cx);
-                        // drop down from under the button (the bar's bottom edge)
-                        let pos = point(ev.position().x - px(14.), theme::TITLEBAR_H + px(48. + 46.));
+                        let pos = anchor.get().unwrap_or_else(|| ev.position());
                         this.active_tab().clone().update(cx, |v, cx| v.show_bar_menu(menu, pos, window, cx));
+                        crate::fluent_menu::set_toolbar_anchor(id, cx);
+                        cx.notify();
                     }))
                 })
         };
@@ -3183,6 +3207,7 @@ impl Workspace {
             .children(on("preview").then(|| {
                 div()
                     .id("cb-preview")
+                    .group("cb-preview")
                     .h(px(32.))
                     .w(px(36.))
                     .flex()
@@ -3192,7 +3217,7 @@ impl Workspace {
                     .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Önizleme bölmesi  (Alt+P)")).build(w, cx))
                     .when(preview_open, |d| d.bg(p.selection).text_color(p.accent))
                     .when(!preview_open, |d| d.hover(|s| s.bg(p.hover)))
-                    .child(Icon::new(L::PanelRight).size(px(15.)))
+                    .child(crate::dual_icons::toolbar(L::Info, px(15.), true, p.dark, preview_open))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_preview(cx);
                     }))
@@ -3372,6 +3397,8 @@ impl Workspace {
                         });
                         let custom = if matches!(target3, Location::Home) {
                             crate::folder_view::win11_icon("explorer-home")
+                        } else if icon == L::Settings {
+                            crate::material_icons::image_for(L::Settings, icon_color)
                         } else if cfg!(target_os = "macos") && icon == L::Usb && target3.path().is_some() {
                             target3.path().and_then(|path| self.images.update(cx, |cache, cx| cache.volume_icon(path, cx)))
                         } else if is_pinned || kind == Some("icloud") {
@@ -3637,14 +3664,19 @@ impl Workspace {
                 );
                 if ejectable && !rail {
                     col = col.child(
-                        h_flex()
-                            .items_center()
-                            .child(div().flex_1().min_w_0().child(item))
+                        div()
+                            .relative()
+                            .w_full()
+                            .child(item)
                             .child(
                                 div()
                                     .id(("sb-eject-volume", i))
+                                    .absolute()
+                                    .right(px(4.))
+                                    .top_0()
+                                    .bottom_0()
+                                    .my_auto()
                                     .size(px(26.))
-                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -3653,7 +3685,11 @@ impl Workspace {
                                     .hover(|s| s.bg(p.hover).text_color(p.text))
                                     .cursor_pointer()
                                     .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Diski çıkar")).build(w, cx))
-                                    .on_click(move |_, _, cx| Self::eject_volume(path.clone(), cx))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        Self::eject_volume(path.clone(), cx);
+                                    })
                                     .child(Icon::new(L::Eject).size(px(14.))),
                             ),
                     );
@@ -3884,7 +3920,7 @@ impl Workspace {
                 let s = if has_dir || sel_size == 0 {
                     crate::i18n::items_selected(sel)
                 } else {
-                    format!("{} · {}", crate::i18n::items_selected(sel), format::size(sel_size))
+                    format!("{}  {}", crate::i18n::items_selected(sel), format::size(sel_size))
                 };
                 left = left.child(div().text_color(p.text).child(s));
             }
@@ -4005,7 +4041,7 @@ const TAB_ANIM_MS: u64 = 200;
 const PLUS_ANIM_MS: u64 = 160;
 /// Dragged files held over a tab this long open it (Explorer uses about the same).
 const DRAG_HOVER_MS: u64 = 500;
-const TAB_MIN_W: f32 = 72.;
+const TAB_ICON_W: f32 = 36.;
 const TAB_MAX_W: f32 = 220.;
 const SIDEBAR_MIN: f32 = 160.;
 /// The icons-only sidebar, and the width below which a drag collapses to it.
@@ -4133,7 +4169,7 @@ fn render_backend_badge(p: &Palette) -> impl IntoElement + use<> {
         .hover(|s| s.bg(p.pressed))
         .cursor_pointer()
         .child(Icon::new(if is_cpu { L::Cpu } else { L::Gauge }).size(px(12.)).text_color(if is_cpu { p.danger } else { p.accent }))
-        .child(format!("{backend} · {mode_label}"))
+        .child(format!("{backend} {mode_label}"))
         .on_click(|_, _, cx| {
             use crate::settings::RendererPref;
             let next = match hybrid::mode() {
@@ -4533,7 +4569,7 @@ impl Render for Workspace {
         self.tab_lens = glass_on && !native;
         self.tab_lens_claimed = false;
         self.plus_lens_claimed = false;
-        let titlebar = self.render_titlebar(&p, native, (native_offset - 80.).max(0.), native && show_sidebar, tab_radius, cx);
+        let titlebar = self.render_titlebar(&p, native, (native_offset - 80.).max(0.), native && show_sidebar, tab_radius, window, cx);
         self.tab_lens = false;
         let strip_frame = crate::glass::StripFrame { on_screen: true, tab_claimed: self.tab_lens_claimed, plus_claimed: self.plus_lens_claimed };
         let toolbar = self.render_toolbar(&p, native, native_offset, window, cx);
@@ -4647,9 +4683,8 @@ impl Render for Workspace {
         });
         // (the status bar is the content panel's: the window less the sidebar when it is shown, and the panel's margin)
         let strip_bar_w = (!native && surface == crate::transfer_view::Surface::Strip).then(|| (f32::from(window.viewport_size().width) - side_used - 10.0).max(0.0));
-        let cards = (native || surface == crate::transfer_view::Surface::Card)
-            .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, !native, cx))
-            .flatten();
+        let progress_job = crate::prompt::current(window, cx).and_then(|dialog| dialog.read(cx).progress_job);
+        let cards = crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, !native, native || surface == crate::transfer_view::Surface::Card, progress_job, cx);
         let status = self.render_statusbar(&p, strip_bar_w, cx);
         let picker_footer = self.picker.clone().map(|pk| crate::picker::footer(self, &pk, &p, window, cx));
         // Taskbar title follows the active folder.
@@ -5043,18 +5078,24 @@ impl Render for Workspace {
                             .h_full()
                             .mr_2()
                             .rounded(content_radius)
-                            .when(!native, |d| d.bg(p.content_bg).border_1().border_color(p.border))
+                            .border_1()
+                            .when(!native, |d| d.bg(p.content_bg).border_color(p.border))
                             .when(native && workspace_has_material, |d| {
                                 let treatment = match workspace_appearance {
                                     crate::settings::GlassWorkspaceAppearance::Tonal => crate::native_glass::Treatment::ContentTonal,
                                     crate::settings::GlassWorkspaceAppearance::Soft => crate::native_glass::Treatment::ContentSoft,
                                     crate::settings::GlassWorkspaceAppearance::Clear => crate::native_glass::Treatment::Standard,
                                 };
-                                d.relative().child(crate::native_glass::concentric_treated_surface(9, treatment))
+                                d.border_color(gpui_kit::transparent_black())
+                                    .relative()
+                                    .child(crate::native_glass::concentric_treated_surface(9, treatment))
                             })
-                            .when(native && !workspace_has_material, |d| d.bg(crate::native_glass::workspace_fill(
-                                &p, workspace_appearance, workspace_has_material, black,
-                            )).border_1().border_color(p.border))
+                            .when(native && !workspace_has_material, |d| {
+                                d.bg(crate::native_glass::workspace_fill(
+                                    &p, workspace_appearance, workspace_has_material, black,
+                                ))
+                                .border_color(p.border)
+                            })
                             .overflow_hidden()
                             .flex()
                             .flex_col()

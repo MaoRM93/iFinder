@@ -195,7 +195,7 @@ fn facts(size: u64, is_dir: bool, time: Option<SystemTime>) -> String {
     if let Some(ms) = ms(time) {
         parts.push(rf_core::format::datetime_full(ms));
     }
-    parts.join(" · ")
+    parts.join("  ")
 }
 
 fn side(p: &Palette, title: &str, size: u64, is_dir: bool, time: Option<SystemTime>, newer: bool) -> Div {
@@ -319,7 +319,7 @@ impl ConflictView {
             );
         }
         if self.list.len() > SHOWN {
-            rows = rows.child(div().px_3().py_2().text_xs().text_color(p.text_secondary).child(format!("+{} · {}", self.list.len() - SHOWN, t!("diğerlerinde ikisi de tutulur"))));
+            rows = rows.child(div().px_3().py_2().text_xs().text_color(p.text_secondary).child(format!("+{}  {}", self.list.len() - SHOWN, t!("diğerlerinde ikisi de tutulur"))));
         }
         rows
     }

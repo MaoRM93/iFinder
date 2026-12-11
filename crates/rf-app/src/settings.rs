@@ -719,6 +719,7 @@ pub struct Settings {
     pub quick_search_recent: bool,
     // ---- MacEverything local engine integration
     pub mac_everything_enabled: bool,
+    pub mac_everything_mcp_enabled: bool,
     pub mac_everything_port: u16,
     pub mac_everything_trigram: bool,
     pub mac_everything_case_sensitive: bool,
@@ -949,6 +950,7 @@ impl Default for Settings {
             quick_search_bookmarks: true,
             quick_search_recent: true,
             mac_everything_enabled: true,
+            mac_everything_mcp_enabled: false,
             mac_everything_port: crate::maceverything::DEFAULT_PORT,
             mac_everything_trigram: false,
             mac_everything_case_sensitive: false,
@@ -1284,14 +1286,8 @@ impl Settings {
             rf_mac::finder_replace::set_enabled(self.finder_dock_redirect);
         }
         crate::maceverything::sync_config(self);
-        // (the system's own short date and time for the "System" style and older dates, issue 59; set once)
         rf_core::format::set_system_format(rf_mac::datefmt::short_date_time);
-        let chinese = match self.date_format {
-            DatePref::Chinese => true,
-            DatePref::English => false,
-            _ => crate::i18n::active().code().starts_with("zh"),
-        };
-        rf_mac::datefmt::set_chinese(chinese);
+        rf_mac::datefmt::set_year_first(self.date_format != DatePref::English);
         rf_core::format::set_date_style(rf_core::format::DateStyle::Local);
         rf_core::format::set_decimal_sizes(self.decimal_sizes);
         SOLID.store(self.backdrop == BackdropPref::Solid, Ordering::Relaxed);

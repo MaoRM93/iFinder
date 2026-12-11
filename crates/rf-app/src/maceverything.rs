@@ -89,6 +89,7 @@ pub struct Config {
     pub match_filename: bool,
     pub limit: u32,
     pub excluded_paths: Vec<String>,
+    pub mcp_enabled: bool,
 }
 
 impl Default for Config {
@@ -103,6 +104,7 @@ impl Default for Config {
             match_filename: false,
             limit: 60,
             excluded_paths: DEFAULT_EXCLUDED_PATHS.iter().map(|s| (*s).to_string()).collect(),
+            mcp_enabled: false,
         }
     }
 }
@@ -116,13 +118,16 @@ fn config_lock() -> &'static RwLock<Config> {
 pub fn sync_config(s: &Settings) {
     let excluded = s.mac_everything_excluded.clone();
     let enabled = s.mac_everything_enabled;
+    let mcp_enabled = s.mac_everything_mcp_enabled;
+    let port = if s.mac_everything_port == 0 { DEFAULT_PORT } else { s.mac_everything_port };
     let mut should_unload = false;
     let mut excl_changed = false;
     if let Ok(mut g) = config_lock().write() {
         should_unload = !enabled && rf_everything::is_running();
         excl_changed = g.excluded_paths != excluded;
         g.enabled = enabled;
-        g.port = if s.mac_everything_port == 0 { DEFAULT_PORT } else { s.mac_everything_port };
+        g.mcp_enabled = mcp_enabled;
+        g.port = port;
         g.trigram = s.mac_everything_trigram;
         g.case_sensitive = s.mac_everything_case_sensitive;
         g.regex = s.mac_everything_regex;
@@ -138,6 +143,10 @@ pub fn sync_config(s: &Settings) {
     if excl_changed || !rf_everything::is_running() {
         let effective = effective_excluded_paths(&excluded);
         rf_everything::set_excluded_paths(&effective);
+    }
+    let target_http_port = if enabled && mcp_enabled { port } else { 0 };
+    if rf_everything::http_port() != target_http_port {
+        rf_everything::set_http_port(target_http_port);
     }
     // Toggling search off immediately unloads the engine and returns its RAM to macOS.
     if should_unload {
@@ -155,7 +164,35 @@ pub fn start_background() {
         let cfg = current_config();
         let effective = effective_excluded_paths(&cfg.excluded_paths);
         rf_everything::set_excluded_paths(&effective);
+        if cfg.enabled && cfg.mcp_enabled {
+            rf_everything::set_http_port(cfg.port);
+        }
     }
+}
+
+pub fn mcp_port() -> u16 {
+    let port = current_config().port;
+    if port == 0 { DEFAULT_PORT } else { port }
+}
+
+pub fn mcp_binary_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("MacEverythingMCP");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("/Applications/iFinder.app/Contents/MacOS/MacEverythingMCP")
+}
+
+pub fn mcp_config_json() -> String {
+    let bin = mcp_binary_path().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let port = mcp_port();
+    format!(
+        "{{\n  \"mcpServers\": {{\n    \"maceverything\": {{\n      \"command\": \"{bin}\",\n      \"env\": {{\n        \"MACEVERYTHING_PORT\": \"{port}\"\n      }}\n    }}\n  }}\n}}"
+    )
 }
 
 pub fn shutdown() {

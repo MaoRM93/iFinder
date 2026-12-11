@@ -11,6 +11,8 @@ mod conflict_dialog;
 mod ctx_menu;
 mod disk_usage;
 mod dual_icons;
+mod command_icon_assets;
+mod material_icons;
 mod fluent_menu;
 mod flyout;
 mod glass;
