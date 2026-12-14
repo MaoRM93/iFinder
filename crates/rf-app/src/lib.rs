@@ -794,6 +794,11 @@ pub fn main() {
         background::init(cx);
         {
             cx.on_action(|_: &crate::actions::CheckForUpdates, cx| {
+                #[cfg(target_os = "macos")]
+                if let Some(handle) = cx.active_window() {
+                    let _ = handle.update(cx, |_, window, cx| installer::show_update(window, cx, true));
+                }
+                #[cfg(not(target_os = "macos"))]
                 installer::check();
                 cx.refresh_windows();
             });

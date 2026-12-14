@@ -2472,7 +2472,7 @@ impl Workspace {
                             .child(Icon::new(L::Download).size(px(13.)).flex_shrink_0())
                             .child(crate::i18n::tx("Güncelleme var", "Update available"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(|_, _, cx| { cx.stop_propagation(); crate::installer::check(); cx.refresh_windows(); })
+                            .on_click(|_, window, cx| { cx.stop_propagation(); #[cfg(target_os = "macos")] crate::installer::show_update(window, cx, false); #[cfg(not(target_os = "macos"))] crate::installer::check(); cx.refresh_windows(); })
                     )
                 )
             })

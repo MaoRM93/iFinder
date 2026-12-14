@@ -3061,7 +3061,7 @@ fn update_card(p: &Palette, _s: &Settings) -> AnyElement {
         div().into_any_element()
     } else {
         button("upd-check", p, if available { crate::i18n::tx("Güncellemeyi göster…", "View Update…") } else { crate::i18n::tx("Güncellemeleri Denetle…", "Check for Updates…") }, |window, cx| {
-            crate::installer::check();
+            crate::installer::show_update(window, cx, true);
             window.refresh();
             cx.refresh_windows();
         })
@@ -3188,23 +3188,25 @@ static BRYSK_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
     std::sync::LazyLock::new(|| credit_png(include_bytes!("../assets/brysk.png")));
 static MACEVERYTHING_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
     std::sync::LazyLock::new(|| credit_png(include_bytes!("../assets/maceverything.png")));
-static FINDER_REPLACE_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
+pub(crate) static FINDER_REPLACE_ICON: std::sync::LazyLock<Option<std::sync::Arc<RenderImage>>> =
     std::sync::LazyLock::new(|| rf_mac::thumbs::render_svg_rect_to_bgra(include_str!("../assets/finder-replace.svg"), 282, 101)
         .and_then(|image| crate::image_cache::to_render_image(&image)));
+
+pub(crate) fn finder_next_wordmark(dark: bool) -> Option<std::sync::Arc<RenderImage>> {
+        static BRAND_LIGHT: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
+        static BRAND_DARK: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
+        let cell = if dark { &BRAND_DARK } else { &BRAND_LIGHT };
+        cell.get_or_init(|| {
+            rf_mac::thumbs::brand_wordmark(dark).and_then(|b| crate::image_cache::to_render_image(&b))
+        })
+        .clone()
+}
 
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version_full();
     let pp = *p;
     let s = cx.global::<Settings>().clone();
-    let brand_img = {
-        static BRAND_LIGHT: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
-        static BRAND_DARK: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
-        let cell = if p.dark { &BRAND_DARK } else { &BRAND_LIGHT };
-        cell.get_or_init(|| {
-            rf_mac::thumbs::brand_wordmark(p.dark).and_then(|b| crate::image_cache::to_render_image(&b))
-        })
-        .clone()
-    };
+    let brand_img = finder_next_wordmark(p.dark);
     let header = v_flex()
         .pt_1()
         .pb_3()

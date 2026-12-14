@@ -54,6 +54,11 @@ pub struct Check {
 type ProgressBody = Rc<dyn Fn(&App, &Palette) -> Option<AnyElement>>;
 
 pub struct DialogView {
+    update_notes: Option<SharedString>,
+    #[cfg(target_os = "macos")]
+    update_start: Option<Rc<dyn Fn() -> std::sync::Arc<crate::installer::Download>>>,
+    #[cfg(target_os = "macos")]
+    download: Option<std::sync::Arc<crate::installer::Download>>,
     title: SharedString,
     message: Option<SharedString>,
     error: Option<SharedString>,
@@ -88,6 +93,18 @@ pub fn show(
     cx: &mut App,
 ) {
     show_with(title, message, input, Vec::new(), buttons, window, cx)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn show_update(title: &str, message: String, notes: &str, buttons: Vec<Button>, start: Option<Rc<dyn Fn() -> std::sync::Arc<crate::installer::Download>>>, window: &mut Window, cx: &mut App) {
+    show(title, Some(message), None, buttons, window, cx);
+    if let Some(view) = current(window, cx) {
+        view.update(cx, |dialog, cx| {
+            dialog.update_notes = Some(notes.to_owned().into());
+            dialog.update_start = start;
+            cx.notify();
+        });
+    }
 }
 
 /// `show` plus option rows under the text box.
@@ -183,6 +200,11 @@ fn show_inner(
         });
         let keyed = if input.is_some() { None } else { main_button(&buttons.iter().map(|b| b.kind).collect::<Vec<_>>()).or(Some(0)) };
         DialogView {
+            update_notes: None,
+            #[cfg(target_os = "macos")]
+            update_start: None,
+            #[cfg(target_os = "macos")]
+            download: None,
             title: title.into(),
             message: message.map(Into::into),
             error: None,
@@ -322,6 +344,40 @@ impl DialogView {
             cx.notify();
             return;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(start) = &self.update_start {
+            if self.download.is_some() { return; }
+            if self.buttons.get(ix).is_some_and(|b| b.kind == Kind::Primary) {
+                let job = start();
+                self.error = None;
+                self.download = Some(job.clone());
+                cx.spawn(async move |view, cx| {
+                    loop {
+                        cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                        let result = job.result.lock().unwrap().take();
+                        let finished = result.is_some();
+                        if view.update(cx, |dialog, cx| {
+                            if let Some(result) = result {
+                                dialog.download = None;
+                                if !job.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                                    match result {
+                                        Ok(()) => cx.quit(),
+                                        Err(error) => dialog.error = Some(error.into()),
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        }).is_err() {
+                            job.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                        if finished { break; }
+                    }
+                }).detach();
+                cx.notify();
+                return;
+            }
+        }
         let Some(b) = self.buttons.get(ix) else { return };
         let (run, value) = (b.run.clone(), self.value(cx));
         match run(value, window, cx) {
@@ -358,7 +414,7 @@ impl DialogView {
 impl Render for DialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        let mut buttons = h_flex().gap_2().justify_end();
+        let mut buttons = h_flex().gap_2().when(self.update_notes.is_none(), |row| row.justify_end());
         for (ix, b) in self.buttons.iter().enumerate() {
             let archive_liquid = p.liquid && self.archive_fields.is_some();
             let (bg, fg) = match b.kind {
@@ -371,7 +427,8 @@ impl Render for DialogView {
                 div()
                     .id(("dlg-btn", ix))
                     // the keyboard's button: a ring in the text's colour around it, outside its own fill
-                    .when(keyed, |d| d.border_2().border_color(p.text))
+                    .when(keyed && self.update_notes.is_none(), |d| d.border_2().border_color(p.text))
+                    .when(keyed && self.update_notes.is_some(), |d| d.border_1().border_color(p.accent))
                     .min_w(px(96.))
                     .h(px(32.))
                     .px_4()
@@ -388,6 +445,22 @@ impl Render for DialogView {
                     .child(b.label.clone())
                     .on_click(cx.listener(move |this, _, window, cx| this.press(ix, window, cx))),
             );
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(job) = &self.download {
+            use std::sync::atomic::Ordering::Relaxed;
+            let fraction = (job.bytes.load(Relaxed) as f32 / job.total.max(1) as f32).clamp(0., 1.);
+            let paused = job.paused.load(Relaxed);
+            let pause = job.clone();
+            let cancel = job.clone();
+            buttons = h_flex().gap_2().items_center()
+                .child(div().flex_1().h(px(6.)).rounded_full().bg(p.border).overflow_hidden()
+                    .child(div().h_full().w(relative(fraction)).bg(p.accent)))
+                .child(div().id("update-pause").px_3().py_1().cursor_pointer().rounded(theme::RADIUS_SM).bg(p.card_bg)
+                    .child(if paused { "继续" } else { "暂停" })
+                    .on_click(cx.listener(move |_, _, _, cx| { pause.paused.fetch_xor(true, Relaxed); cx.notify(); })))
+                .child(div().id("update-cancel").px_3().py_1().cursor_pointer().rounded(theme::RADIUS_SM).bg(p.card_bg)
+                    .child("取消").on_click(move |_, window, cx| { cancel.cancelled.store(true, Relaxed); close(window, cx); }));
         }
         let mut choice_rows = Vec::new();
         for (ci, c) in self.choices.iter().enumerate() {
@@ -529,6 +602,8 @@ impl Render for DialogView {
                 let in_box = this.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
                 match ev.keystroke.key.as_str() {
                     "escape" => {
+                        #[cfg(target_os = "macos")]
+                        if let Some(job) = &this.download { job.cancelled.store(true, std::sync::atomic::Ordering::Relaxed); }
                         if let Some(id) = this.progress_job {
                             crate::status_center::minimize_archive_progress(id, cx);
                         }
@@ -570,6 +645,7 @@ impl Render for DialogView {
                         v_flex()
                             .p_6()
                             .gap_3()
+                            .children(self.update_notes.as_ref().and_then(|_| crate::settings_view::finder_next_wordmark(p.dark)).map(|icon| img(icon).w(px(185.)).h(px(40.)).object_fit(ObjectFit::Contain)))
                             .child(h_flex().items_center().justify_between()
                                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
                                 .when_some(self.progress_job, |row, id| row.child(
@@ -584,7 +660,8 @@ impl Render for DialogView {
                                         })
                                 )))
                             .children(self.progress.as_ref().and_then(|render| render(cx, &p)))
-                            .children(self.message.clone().map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
+                            .children(self.message.clone().map(|m| div().max_h(px(300.)).id("dialog-message").overflow_y_scroll().text_sm().text_color(p.text_secondary).child(m)))
+                            .children(self.update_notes.clone().filter(|notes| !notes.is_empty()).map(|notes| div().id("update-notes").max_h(px(220.)).overflow_y_scroll().text_sm().child(gpui_kit::component::text::TextView::markdown("update-notes-text", notes))))
                             .children(self.archive_fields.as_ref().map(|(label, _)| {
                                 div().text_xs().text_color(p.text_secondary).child(label.clone())
                             }))

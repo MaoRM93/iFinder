@@ -1,4 +1,4 @@
-//! Checks public release channels and opens the selected release for manual installation.
+//! Checks public iFinder releases and presents update details on demand.
 
 use gpui_kit::App;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +93,170 @@ fn fetch(url: &str) -> Option<String> {
     response.status.success().then(|| String::from_utf8_lossy(&response.stdout).into_owned())
 }
 
+#[derive(Clone)]
+struct Release {
+    version: [u32; 4],
+    page: &'static str,
+    download: String,
+    date: String,
+    notes: String,
+    size: u64,
+}
+
+impl Release {
+    fn parse(r: &serde_json::Value, cnb: bool) -> Option<Self> {
+        let (tag, page, date) = if cnb {
+            if r["is_draft"].as_bool()? || r["is_prerelease"].as_bool()? { return None; }
+            (r["tag_ref"].as_str()?.strip_prefix("refs/tags/")?, CNB, r["published_at"].as_str()?)
+        } else {
+            if r["draft"].as_bool()? || r["prerelease"].as_bool()? { return None; }
+            (r["tag_name"].as_str()?, GITHUB, r["published_at"].as_str()?)
+        };
+        let v = version(tag)?;
+        let asset = r["assets"].as_array()?.iter().find(|a| a["name"].as_str().and_then(package_version) == Some(v))?;
+        let name = asset["name"].as_str()?;
+        Some(Self { version: v, page, download: format!("{page}/download/{tag}/{name}"),
+            date: chrono::DateTime::parse_from_rfc3339(date).ok()?.with_timezone(&chrono::Local).format("%Y/%m/%d %H:%M").to_string(),
+            notes: r["body"].as_str().unwrap_or_default().into(),
+            size: asset[if cnb { "size_in_byte" } else { "size" }].as_u64()?, })
+    }
+}
+
+fn releases() -> Option<Vec<Release>> {
+    let (cnb, github) = std::thread::scope(|scope| {
+        let cnb = scope.spawn(|| fetch(CNB));
+        let github = fetch("https://api.github.com/repos/MaoRM93/iFinder/releases?per_page=30");
+        (cnb.join().ok().flatten(), github)
+    });
+    let cnb = cnb.as_deref().and_then(|body| {
+        let (_, json) = body.split_once("\"releasesInfo\":")?;
+        serde_json::Deserializer::from_str(json).into_iter::<serde_json::Value>().next()?.ok()
+    });
+    let github = github.as_deref().and_then(|body| serde_json::from_str::<Vec<serde_json::Value>>(body).ok());
+    if cnb.is_none() && github.is_none() { return None; }
+    Some(github.into_iter().flatten().filter_map(|r| Release::parse(&r, false))
+        .chain(cnb.iter().filter_map(|r| r["releases"].as_array()).flatten().filter_map(|r| Release::parse(r, true))).collect())
+}
+
+fn preference(key: &str) -> String {
+    std::process::Command::new("/usr/bin/defaults").args(["read", "com.ifinder.app", key]).output().ok()
+        .filter(|r| r.status.success()).map(|r| String::from_utf8_lossy(&r.stdout).trim().into()).unwrap_or_default()
+}
+
+fn suppressed(v: [u32; 4]) -> bool {
+    if version(&preference("IgnoredUpdate")) == Some(v) { return true; }
+    let reminder = preference("DeferredUpdate");
+    reminder.split_once(' ').is_some_and(|(name, until)| version(name) == Some(v)
+        && until.parse::<i64>().is_ok_and(|t| t > chrono::Utc::now().timestamp()))
+}
+
+fn label(v: [u32; 4]) -> String { format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]) }
+
+fn remember(key: &str, value: String) -> Result<(), String> {
+    let status = std::process::Command::new("/usr/bin/defaults").args(["write", "com.ifinder.app", key, "-string", &value]).status().map_err(|e| e.to_string())?;
+    if !status.success() { return Err(String::new()); }
+    *STATE.lock().unwrap() = State::UpToDate;
+    Ok(())
+}
+
+pub(crate) struct Download {
+    pub bytes: std::sync::atomic::AtomicU64,
+    pub total: u64,
+    pub paused: AtomicBool,
+    pub cancelled: AtomicBool,
+    pub result: Mutex<Option<Result<(), String>>>,
+}
+
+fn begin_download(release: Release) -> std::sync::Arc<Download> {
+    let job = std::sync::Arc::new(Download { bytes: 0.into(), total: release.size, paused: false.into(), cancelled: false.into(), result: Mutex::new(None) });
+    let work = job.clone();
+    std::thread::spawn(move || {
+        let result = download(release, &work).map_err(|e| e.to_string());
+        *work.result.lock().unwrap() = Some(result);
+    });
+    job
+}
+
+fn download(release: Release, job: &Download) -> anyhow::Result<()> {
+    use std::process::Command;
+    let dir = dirs::cache_dir().ok_or_else(|| anyhow::anyhow!("missing cache"))?.join("iFinder/Updates");
+    std::fs::create_dir_all(&dir)?;
+    let name = format!("iFinder-{}.dmg", label(release.version));
+    let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let part = dir.join(format!(".{stamp}-{name}"));
+    let result = (|| {
+        let mut curl = Command::new("/usr/bin/curl").args(["-fsSL", "--connect-timeout", "10", "--proto", "=https", "--proto-redir", "=https", "-o"]).arg(&part).arg(&release.download).spawn()?;
+        let mut paused = false;
+        loop {
+            if job.cancelled.load(Ordering::Relaxed) {
+                let _ = curl.kill();
+                let _ = curl.wait();
+                anyhow::bail!("cancelled");
+            }
+            if let Some(status) = curl.try_wait()? {
+                anyhow::ensure!(status.success(), "下载失败");
+                break;
+            }
+            let pause = job.paused.load(Ordering::Relaxed);
+            if pause != paused {
+                unsafe { libc::kill(curl.id() as libc::pid_t, if pause { libc::SIGSTOP } else { libc::SIGCONT }); }
+                paused = pause;
+            }
+            job.bytes.store(std::fs::metadata(&part).map_or(0, |m| m.len()), Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        job.bytes.store(release.size, Ordering::Relaxed);
+        anyhow::ensure!(std::fs::metadata(&part)?.len() == release.size, "安装包大小不符");
+        anyhow::ensure!(Command::new("/usr/bin/codesign").arg("--verify").arg(&part).status()?.success(), "安装包签名验证失败");
+        if job.cancelled.load(Ordering::Relaxed) { anyhow::bail!("cancelled"); }
+        let dmg = dir.join(name);
+        std::fs::rename(&part, &dmg)?;
+        let mount = dir.join(format!("iFinder-{stamp}"));
+        std::fs::create_dir(&mount)?;
+        anyhow::ensure!(Command::new("/usr/bin/hdiutil").args(["attach", "-readonly", "-nobrowse", "-mountpoint"]).arg(&mount).arg(dmg).status()?.success(), "无法挂载安装包");
+        if job.cancelled.load(Ordering::Relaxed) {
+            let _ = Command::new("/usr/bin/hdiutil").arg("detach").arg(&mount).status();
+            anyhow::bail!("cancelled");
+        }
+        anyhow::ensure!(Command::new("/usr/bin/open").arg(&mount).status()?.success(), "无法打开安装包");
+        Ok(())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(part); }
+    result
+}
+
+pub fn show_update(window: &mut gpui_kit::Window, cx: &mut App, manual: bool) {
+    use crate::prompt::{Button, Kind};
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let found = cx.background_executor().spawn(async { releases() }).await;
+        let Some(found) = found else { return };
+        let current = version_full();
+        let Some(installed) = version(&current) else { return };
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Some(r) = found.iter().filter(|r| r.version > installed).max_by_key(|r| r.version).cloned() {
+                let v = label(r.version);
+                let message = format!("新版本：{v}\n更新日期：{}\n安装包大小：{:.1} MB", r.date, r.size as f64 / 1_000_000.);
+                let page = r.page;
+                let remind = v.clone();
+                let notes = r.notes.clone();
+                crate::prompt::show_update("检测到软件更新", message, &notes, vec![
+                    Button::new("打开发布页", Kind::Normal, move |_, _, _| {
+                        std::process::Command::new("/usr/bin/open").arg(page).spawn().map(|_| ()).map_err(|e| e.to_string())
+                    }),
+                    Button::new("忽略这个版本", Kind::Normal, move |_, _, _| remember("IgnoredUpdate", v.clone())),
+                    Button::new("稍后提醒", Kind::Normal, move |_, _, _| remember("DeferredUpdate", format!("{} {}", remind, chrono::Utc::now().timestamp()+86_400))),
+                    Button::new("下载并安装", Kind::Primary, |_, _, _| Ok(())),
+                ], Some(std::rc::Rc::new(move || begin_download(r.clone()))), window, cx);
+            } else if manual {
+                let notes = found.iter().rev().find(|r| r.version == installed).map(|r| r.notes.as_str()).unwrap_or_else(|| if current == "102.0.0.100" { include_str!("../../../docs/releases/102.0.0.100.md") } else { "" });
+                crate::prompt::show_update("当前已是最新版本", format!("版本号：{current}"), notes,
+                    vec![Button::new("好", Kind::Primary, |_, _, _| Ok(()))], None, window, cx);
+            }
+        });
+    }).detach();
+}
+
 pub fn check() {
     let mut state = STATE.lock().unwrap();
     match &*state {
@@ -121,7 +285,7 @@ pub fn check() {
         let best = [(github_versions, GITHUB), (cnb.as_deref().and_then(latest_package), CNB)]
             .into_iter().filter_map(|(v, source)| Some((v?, source))).max_by_key(|(v, _)| *v);
         let next = match best {
-            Some((v, source)) if version(&version_full()).is_some_and(|current| v > current) => {
+            Some((v, source)) if version(&version_full()).is_some_and(|current| v > current) && !suppressed(v) => {
                 *SOURCE.lock().unwrap() = source;
                 State::Available(format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]))
             }
