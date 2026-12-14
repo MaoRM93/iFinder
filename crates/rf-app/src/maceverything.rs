@@ -282,6 +282,24 @@ fn matches_root(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(root)
 }
 
+// A parent directory match alone is not a filename match.
+fn name_filter(raw: &str) -> impl Fn(&str) -> bool {
+    let literal = plain_text(raw) && !raw.contains(['\"', '!']);
+    let words: Vec<_> = raw.split_whitespace().map(str::to_lowercase).collect();
+    move |name| {
+        if !literal { return true; }
+        let folded = name.to_lowercase();
+        words.iter().all(|word| folded.contains(word))
+    }
+}
+
+#[test]
+fn search_rejects_parent_only_matches() {
+    let accepts = name_filter("马克思");
+    assert!(!accepts("图片"));
+    assert!(accepts("回忆马克思恩格斯.pdf"));
+}
+
 /// Queries the embedded MacEverything engine.
 /// Returns `None` when disabled or cancelled.
 pub fn search_with_cancel(raw_query: &str, is_cancelled: &dyn Fn() -> bool) -> Option<Vec<SearchHit>> {
@@ -300,7 +318,8 @@ pub fn search_with_cancel(raw_query: &str, is_cancelled: &dyn Fn() -> bool) -> O
     if is_cancelled() {
         return None;
     }
-    Some(hits.into_iter().map(SearchHit::from).collect())
+    let accepts = name_filter(raw_query);
+    Some(hits.into_iter().filter(|h| accepts(&h.name)).map(SearchHit::from).collect())
 }
 
 /// Queries the embedded MacEverything engine scoped to `root` for FolderView search.
@@ -332,8 +351,10 @@ pub fn search_in_root(
     if is_cancelled() {
         return None;
     }
+    let accepts = name_filter(raw_query);
     let out: Vec<SearchHit> = hits
         .into_iter()
+        .filter(|h| accepts(&h.name))
         .filter(|h| matches_root(&h.path, root))
         .filter(|h| include_hidden || !is_hidden_path(&h.path, Some(root)))
         .take(max_results as usize)
@@ -342,42 +363,40 @@ pub fn search_in_root(
     Some(out)
 }
 
-/// Queries MacEverything's full-text content index (`content:` prefix).
+/// Keep filename operators out of literal full-text searches.
+pub fn plain_text(query: &str) -> bool {
+    !query.trim().is_empty() && !query.contains(['*', '?', ':', '|', '/']) && !current_config().regex
+}
+
+/// Supplement the optional embedded text index with macOS Spotlight.
 pub fn search_content_in_root(
-    raw_query: &str,
-    root: &Path,
-    include_hidden: bool,
-    max_results: u32,
-    is_cancelled: &dyn Fn() -> bool,
+    query: &str, root: &Path, include_hidden: bool, limit: usize,
+    seen: &mut std::collections::HashSet<PathBuf>, cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<SearchHit>> {
-    if is_cancelled() {
-        return None;
-    }
+    let text = query.trim();
+    if text.is_empty() || limit == 0 || cancelled() || !root.is_dir() { return Some(Vec::new()); }
     let cfg = current_config();
-    if !cfg.enabled {
-        return None;
-    }
-    let trimmed = raw_query.trim();
-    if trimmed.is_empty() {
-        return Some(Vec::new());
-    }
-    let engine_limit = if root == Path::new("/") {
-        max_results.clamp(50, 5000)
-    } else {
-        max_results.max(2000).min(5000)
+    let excluded = effective_excluded_paths(&cfg.excluded_paths);
+    let mut out = Vec::new();
+    let mut accept = |hit: SearchHit| {
+        if out.len() < limit && !hit.is_dir && matches_root(&hit.path, root) && hit.path != root
+            && (include_hidden || !is_hidden_path(&hit.path, Some(root)))
+            && !excluded.iter().any(|p| !p.is_empty() && hit.path.starts_with(p))
+            && seen.insert(hit.path.clone()) { out.push(hit); }
     };
-    let hits = rf_everything::search_content(trimmed, engine_limit)?;
-    if is_cancelled() {
-        return None;
-    }
-    let out: Vec<SearchHit> = hits
-        .into_iter()
-        .filter(|h| matches_root(&h.path, root))
-        .filter(|h| include_hidden || !is_hidden_path(&h.path, Some(root)))
-        .take(max_results as usize)
-        .map(SearchHit::from)
-        .collect();
-    Some(out)
+    let embedded = if cfg.enabled { rf_everything::search_content(text, 5000) } else { None };
+    let available = embedded.is_some();
+    for hit in embedded.into_iter().flatten() { accept(hit.into()); }
+    if cancelled() { return None; }
+    let literal = text.replace('\\', "\\\\").replace('"', "\\\"").replace('*', "\\*");
+    let raw = format!(r#"kMDItemTextContent == "*{literal}*"cd"#);
+    let result = rf_mac::search::spotlight_search(&[root.to_owned()], &raw, limit.saturating_mul(4).min(50_000), cancelled, &mut |batch| {
+        for h in batch {
+            accept(SearchHit { name: h.entry.name.to_string(), path: h.path, is_dir: h.entry.is_dir(),
+                size: h.entry.size, modified_ms: h.entry.modified_ms, snippet: None });
+        }
+    });
+    (!cancelled() && (available || result.is_ok())).then_some(out)
 }
 
 /// Queries MacEverything's status ONLY if already running (never cold-starts the engine).

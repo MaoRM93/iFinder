@@ -278,20 +278,20 @@ struct View {
 }
 
 fn compute_view(entries: &[Entry], filter: &Filter, sort: SortSpec, group: GroupBy, extra: Extra) -> View {
-    compute_view_ranked(entries, filter, sort, group, extra, None)
+    compute_view_ranked(entries, filter, sort, group, extra, None, None)
 }
 
 /// [`compute_view`] for the sort keys that sort by a rank made beforehand (tag, path: see
 /// `sort_ext`). Without the ranks the view is sorted by name and says so in its `spec` (it is
 /// then not taken for the view of the wanted sort).
-fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, group: GroupBy, extra: Extra, ranks: Option<&[u32]>) -> View {
+fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, group: GroupBy, extra: Extra, ranks: Option<&[u32]>, split: Option<usize>) -> View {
     let mut all: Vec<u32> = (0..entries.len() as u32).collect();
     let sort = if sort.key.needs_ranks() && ranks.is_none() { SortSpec { key: SortKey::Name, ..sort } } else { sort };
     match ranks {
         Some(r) => sort.sort_indices_ranked(entries, r, &mut all),
         None => sort.sort_indices(entries, &mut all),
     }
-    view_from_sorted(entries, Arc::new(all), filter, sort, group, extra)
+    view_from_sorted(entries, Arc::new(all), filter, sort, group, extra, split)
 }
 
 /// The group of an entry (by its index) for the keys the entry alone can't give: its tag, its
@@ -300,11 +300,22 @@ type Extra<'a> = Option<&'a dyn Fn(u32) -> (u32, String)>;
 
 /// [`compute_view`] from entries already in sort order: filtering only (typing in the filter
 /// box of a 100,000-file folder costs a pass over the names, not a sort per keystroke).
-fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, group: GroupBy, extra: Extra) -> View {
+fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, sort: SortSpec, group: GroupBy, extra: Extra, split: Option<usize>) -> View {
     let mut v: Vec<u32> = sorted.iter().copied().filter(|&i| filter.accepts(&entries[i as usize])).collect();
     let mut rows = Vec::new();
     let mut row_of_vi = Vec::new();
-    if group != GroupBy::None {
+    if let Some(start) = split {
+        v.sort_by_key(|&i| i as usize >= start);
+        let names = v.partition_point(|&i| (i as usize) < start);
+        for (title, range) in [("按文件名匹配", 0..names), ("按文件内容匹配", names..v.len())] {
+            if range.is_empty() { continue; }
+            rows.push(Row::Header(title.into(), range.len()));
+            for vi in range {
+                row_of_vi.push(rows.len());
+                rows.push(Row::Item(vi));
+            }
+        }
+    } else if group != GroupBy::None {
         let now = chrono::Local::now();
         let keys: std::collections::HashMap<u32, (u32, String)> = v
             .iter()
@@ -336,6 +347,7 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
 }
 
 enum Msg {
+    SearchSource(bool),
     Redirect(PathBuf),
     Batch(Vec<Entry>),
     /// Final sorted view computed on the listing thread (keeps big sorts off the UI thread).
@@ -404,6 +416,7 @@ pub struct FolderView {
     row_size: u8,
     /// Column resize in progress: (column, mouse x at start, width at start), live relative ratios.
     col_drag: Option<(usize, f32, f32)>,
+    location_ratio: Option<f32>,
     col_live: Option<[f64; 11]>,
     /// The columns dragged since the last save, one bit each: only these get a stored width (the others stay automatic).
     col_dragged: u16,
@@ -415,6 +428,7 @@ pub struct FolderView {
     content_width: Pixels,
     pub(crate) entries: Vec<Entry>,
     /// Search mode only: parent folder of each entry (aligned with `entries`).
+    content_start: Option<usize>,
     parents: Vec<Arc<std::path::Path>>,
     /// Shell folders only: what the shell knows about each entry (aligned with `entries`).
     pub(crate) shell_items: Vec<rf_mac::shellfolder::ShellChild>,
@@ -614,6 +628,7 @@ impl FolderView {
             grid_size: DEFAULT_GRID_SIZE,
             row_size: DEFAULT_ROW_SIZE,
             col_drag: None,
+            location_ratio: None,
             col_live: None,
             col_dragged: 0,
             col_save_gen: 0,
@@ -625,6 +640,7 @@ impl FolderView {
             sorted_cache: None,
             entries_gen: 0,
             cloud_cache: Default::default(),
+            content_start: None,
             parents: Vec::new(),
             shell_items: Vec::new(),
             shell_title: None,
@@ -1324,6 +1340,7 @@ impl FolderView {
             self.entries.clear();
             self.entries_gen += 1;
             self.parents.clear();
+        self.content_start = matches!(self.location(), Location::Search { .. }).then_some(usize::MAX);
             self.shell_items.clear();
             self.shell_title = None;
             self.visible.clear();
@@ -1519,7 +1536,6 @@ impl FolderView {
                 .ok();
         } else if let Location::Search { root, query } = self.location().clone() {
             let include_hidden = self.filter.show_hidden;
-            let use_index = cx.global::<crate::settings::Settings>().search_index;
             // "tag:Kırmızı" / "etiket:kırmızı": tagged items under this folder (Files' tag: query)
             let tag_paths: Option<Vec<PathBuf>> = {
                 let lower = rf_core::entry::fold_case(&query);
@@ -1560,98 +1576,52 @@ impl FolderView {
                         let _ = tx.unbounded_send(Msg::Done(Ok(n)));
                         return;
                     }
-                    let glob = query.contains(['*', '?']);
-                    let seen: Option<std::collections::HashSet<String>> = None;
-                    let mut found = 0usize;
-                    // 2. Windows Search (names + contents + AQS) where the folder is indexed: with
-                    //    our index, only what it adds (matches inside files)
-                    if use_index && !glob && rf_mac::wsearch::is_indexed(&root) {
-                        let tx2 = tx.clone();
-                        let seen2 = seen.as_ref();
-                        let r = rf_mac::wsearch::search(&root, &query, 50_000, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
-                            let mut es = Vec::with_capacity(hits.len());
-                            let mut ps = Vec::with_capacity(hits.len());
-                            for h in hits {
-                                if !include_hidden && h.entry.is_hidden() {
-                                    continue;
-                                }
-                                if seen2.is_some_and(|s| s.contains(&h.path.to_string_lossy().to_lowercase())) {
-                                    continue;
-                                }
-                                let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
-                                ps.push(parent);
-                                es.push(h.entry);
-                            }
-                            let _ = tx2.unbounded_send(Msg::Hits(es, ps));
-                        });
-                        match r {
-                            Ok(n) => {
-                                let _ = tx.unbounded_send(Msg::Done(Ok(n + found)));
-                                return;
-                            }
-                            Err(e) if seen.is_none() => log::warn!("index search failed, walking instead: {e:#}"),
-                            Err(e) => log::warn!("Windows Search failed: {e:#}"),
-                        }
-                    }
-                    if seen.is_some() && found > 0 {
-                        let _ = tx.unbounded_send(Msg::Done(Ok(found)));
-                        return;
-                    }
-                    let tx2 = tx.clone();
+                    let cancelled = || cancel.load(Ordering::Relaxed);
+                    let mut seen = HashSet::new();
+                    let saved = root.extension().is_some_and(|e| e.eq_ignore_ascii_case("savedsearch"));
+                    let content = query.strip_prefix("content:");
+                    if !saved { let _ = tx.unbounded_send(Msg::SearchSource(false)); }
                     let mut on_hits = |hits: Vec<rf_mac::search::SearchHit>| {
-                        let mut es = Vec::with_capacity(hits.len());
-                        let mut ps = Vec::with_capacity(hits.len());
+                        let mut es = Vec::new();
+                        let mut ps = Vec::new();
                         for h in hits {
-                            let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
-                            ps.push(parent);
+                            if !seen.insert(h.path.clone()) { continue; }
+                            ps.push(h.path.parent().unwrap_or(&h.path).into());
                             es.push(h.entry);
                         }
-                        let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+                        let _ = tx.unbounded_send(Msg::Hits(es, ps));
                     };
-                    let r = if root.extension().is_some_and(|e| e.eq_ignore_ascii_case("savedsearch")) {
-                        rf_mac::search::run_saved_search(&root, 50_000, &|| cancel.load(Ordering::Relaxed), &mut on_hits)
-                    } else if let Some(spot) = query.strip_prefix("content:") {
-                        let trimmed = spot.trim();
-                        if let Some(me_hits) = crate::maceverything::search_content_in_root(
-                            trimmed,
-                            &root,
-                            include_hidden,
-                            50_000,
-                            &|| cancel.load(Ordering::Relaxed),
-                        ) {
-                            if !me_hits.is_empty() {
-                                let count = me_hits.len();
-                                let (es, ps) = maceverything_hits_to_entries(me_hits);
-                                let _ = tx2.unbounded_send(Msg::Hits(es, ps));
-                                let _ = tx.unbounded_send(Msg::Done(Ok(count)));
+                    if saved {
+                        let r = rf_mac::search::run_saved_search(&root, 50_000, &cancelled, &mut on_hits);
+                        let _ = tx.unbounded_send(Msg::Done(r.map(|s| s.hits).map_err(|e| e.to_string())));
+                        return;
+                    }
+                    if content.is_none() {
+                        let indexed = crate::maceverything::search_in_root(&query, &root, include_hidden, 50_000, &cancelled)
+                            .filter(|hits| !hits.is_empty() || !root.starts_with("/Volumes"));
+                        if let Some(mut hits) = indexed {
+                            hits.retain(|h| seen.insert(h.path.clone()));
+                            let (es, ps) = maceverything_hits_to_entries(hits);
+                            let _ = tx.unbounded_send(Msg::Hits(es, ps));
+                        } else {
+                            let q = rf_mac::search::SearchQuery { root: root.clone(), pattern: query.clone(), include_hidden, max_results: 50_000 };
+                            if let Err(e) = rf_mac::search::search(&q, &cancelled, &mut on_hits) {
+                                let _ = tx.unbounded_send(Msg::Done(Err(e.to_string())));
                                 return;
                             }
                         }
-                        let raw = format!("kMDItemTextContent == \"*{}*\"cd", trimmed.replace('"', "\\\""));
-                        rf_mac::search::spotlight_search(&[root], &raw, 50_000, &|| cancel.load(Ordering::Relaxed), &mut on_hits)
-                    } else {
-                        // 2. Embedded MacEverything instant index search (default)
-                        if let Some(me_hits) = crate::maceverything::search_in_root(
-                            &query,
-                            &root,
-                            include_hidden,
-                            50_000,
-                            &|| cancel.load(Ordering::Relaxed),
+                    }
+                    if content.is_some() || crate::maceverything::plain_text(&query) {
+                        let remaining = 50_000usize.saturating_sub(seen.len());
+                        if let Some(hits) = crate::maceverything::search_content_in_root(
+                            content.unwrap_or(&query), &root, include_hidden, remaining, &mut seen, &cancelled,
                         ) {
-                            let allow_empty = !root.starts_with("/Volumes");
-                            if !me_hits.is_empty() || allow_empty {
-                                let count = me_hits.len();
-                                let (es, ps) = maceverything_hits_to_entries(me_hits);
-                                let _ = tx2.unbounded_send(Msg::Hits(es, ps));
-                                let _ = tx.unbounded_send(Msg::Done(Ok(count)));
-                                return;
-                            }
+                            let _ = tx.unbounded_send(Msg::SearchSource(true));
+                            let (es, ps) = maceverything_hits_to_entries(hits);
+                            let _ = tx.unbounded_send(Msg::Hits(es, ps));
                         }
-                        // 3. Fallback: walking the disk
-                        let q = rf_mac::search::SearchQuery { root, pattern: query, include_hidden, max_results: 50_000 };
-                        rf_mac::search::search(&q, &|| cancel.load(Ordering::Relaxed), &mut on_hits)
-                    };
-                    let _ = tx.unbounded_send(Msg::Done(r.map(|s| s.hits as usize).map_err(|e| e.to_string())));
+                    }
+                    let _ = tx.unbounded_send(Msg::Done(Ok(seen.len())));
                 })
                 .ok();
         } else {
@@ -1740,6 +1710,7 @@ impl FolderView {
                     self.entries.extend(b);
                     self.entries_gen += 1;
                 }
+                Msg::SearchSource(content) => self.content_start = Some(if content { self.entries.len() } else { usize::MAX }),
                 Msg::Hits(es, ps) => {
                     self.entries.extend(es);
                     self.entries_gen += 1;
@@ -1853,7 +1824,7 @@ impl FolderView {
                         p.extend(b)
                     }
                 }
-                Msg::Hits(..) | Msg::Shell(..) | Msg::ShellName(_) | Msg::Redirect(_) => {}
+                Msg::SearchSource(_) | Msg::Hits(..) | Msg::Shell(..) | Msg::ShellName(_) | Msg::Redirect(_) => {}
                 Msg::Done(Err(e)) if e.contains("bulunamadı") => {
                     // The folder we are showing was deleted/renamed away: step up.
                     self.soft_pending = None;
@@ -2015,12 +1986,12 @@ impl FolderView {
             match &self.sorted_cache {
                 // the same entries in the same order: only the filter or grouping changed
                 Some((sort, generation, sorted)) if *sort == self.sort && *generation == self.entries_gen && sorted.len() == self.entries.len() => {
-                    view_from_sorted(&self.entries, sorted.clone(), &self.filter, self.sort, self.group, extra)
+                    view_from_sorted(&self.entries, sorted.clone(), &self.filter, self.sort, self.group, extra, self.content_start)
                 }
                 _ => {
                     // (ranks for a sort by tag or path; None for every other key)
                     let ranks = self.sortx_ranks();
-                    compute_view_ranked(&self.entries, &self.filter, self.sort, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
+                    compute_view_ranked(&self.entries, &self.filter, self.sort, self.group, extra, ranks.as_deref().map(|r| r.as_slice()), self.content_start)
                 }
             }
         };
@@ -2099,6 +2070,7 @@ impl FolderView {
     }
 
     pub fn set_group(&mut self, g: GroupBy, cx: &mut Context<Self>) {
+        if matches!(self.location(), Location::Search { .. }) { return; }
         self.props_drop_group();
         self.group = g;
         self.collapsed.clear();
@@ -2175,7 +2147,11 @@ impl FolderView {
         // Columns is a way of walking the tree, not a look of one folder: it stays on from folder to folder (issue 51: going up to
         // a shallow folder switched back to the details layout, the folder's own remembered one, and the arrow keys stopped walking).
         // Another layout chosen from the menu leaves it, and the remembered layouts are used again from there.
-        if was_columns {
+        if matches!(self.location(), Location::Search { .. }) {
+            self.view_mode = ViewMode::Details;
+            self.group = GroupBy::None;
+            self.adaptive_pending = false;
+        } else if was_columns {
             self.view_mode = ViewMode::Columns;
         }
     }
@@ -2351,6 +2327,7 @@ impl FolderView {
             self.grid_style = GridStyle::Tiles;
         }
     }
+
 
     fn grouped(&self) -> bool {
         self.view_mode == ViewMode::Details && !self.rows.is_empty()
@@ -2572,6 +2549,7 @@ impl FolderView {
 
     /// View + grid look (Cards and List are grid styles).
     pub fn set_layout(&mut self, m: ViewMode, style: GridStyle, cx: &mut Context<Self>) {
+        if matches!(self.location(), Location::Search { .. }) { return; }
         let style = if m == ViewMode::Grid { style } else { self.grid_style };
         if self.view_mode != m || self.grid_style != style {
             self.view_mode = m;
@@ -3236,6 +3214,7 @@ impl FolderView {
 
     fn type_col_w(&self, cx: &App) -> Pixels {
         if self.is_search() {
+            if let Some(r) = self.location_ratio { return px((r * self.table_width()).round().max(auto_cols::MIN_COL_PX)); }
             // location shares the remaining width proportionally with the name
             let c = &cx.global::<crate::settings::Settings>().columns;
             let w = self.col_widths(cx);
@@ -3636,10 +3615,45 @@ impl FolderView {
         (f32::from(self.content_width) - 180. - 24. - self.gutter() - used).max(0.)
     }
 
+    // Fixed columns in paint order. None denotes the first property column.
+    fn resize_boundary(&mut self, right: Option<usize>, prop_width: f32, wanted: f32, cx: &mut Context<Self>) -> f32 {
+        let v = self.visible_cols(cx);
+        let order = [(4,v.tags),(5,v.git),(6,v.sync),(7,v.commit[0]),(8,v.commit[1]),
+            (9,v.commit[2]),(10,v.commit[3]),(0,v.modified),(1,v.created),(2,v.kind),(3,v.size)];
+        let left = order.into_iter().take_while(|(i,_)| Some(*i) != right)
+            .filter_map(|(i,on)| on.then_some(i)).last();
+        let mut widths = self.col_widths(cx);
+        widths[2] = f32::from(self.type_col_w(cx));
+        let current = match right {
+            Some(i) => widths[i],
+            None => prop_width,
+        };
+        let table = self.table_width();
+        let delta = auto_cols::boundary_delta(current, left.map(|i| widths[i]), self.spare_width(cx), wanted, table);
+        if delta == 0. { return 0.; }
+        let mut ratios = self.col_ratios(cx);
+        if self.is_search() && v.kind { self.location_ratio = Some(widths[2] / table); }
+        for (i, change) in [(left, -delta), (right, delta)] {
+            let Some(i) = i else { continue };
+            if i == 2 && self.is_search() {
+                self.location_ratio = Some((widths[i] + change) / table);
+            } else {
+                ratios[i] = auto_cols::kept_ratio(i, widths[i] + change, table);
+                self.col_dragged |= 1 << i;
+            }
+        }
+        if self.col_dragged != 0 {
+            self.col_live = Some(ratios);
+            self.schedule_col_save(cx);
+        }
+        cx.notify();
+        delta
+    }
+
     fn render_header(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let w = self.col_widths(cx);
         let search = self.is_search();
-        // drag handle on a column's left edge: dragging left widens it (the name column gives way)
+        // Each handle transfers width across one visible boundary.
         let handle = |ix: usize, cx: &mut Context<Self>| {
             div()
                 .id(("col-resize", ix))
@@ -3659,7 +3673,7 @@ impl FolderView {
                             this.reset_col_width(ix, cx);
                             return;
                         }
-                        let cur = this.col_widths(cx)[ix];
+                        let cur = if ix == 2 { f32::from(this.type_col_w(cx)) } else { this.col_widths(cx)[ix] };
                         this.col_drag = Some((ix, f32::from(ev.position.x), cur));
                     }),
                 )
@@ -3716,23 +3730,7 @@ impl FolderView {
             .border_color(p.divider)
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColumnResize>, _, cx| {
                 let Some((ix, sx, sw)) = this.col_drag else { return };
-                let table_w = this.table_width();
-                let w = this.col_widths(cx);
-                // no wider than the room left: a column that no longer fits is hidden, so
-                // widening one would make it (or its neighbour) vanish under the pointer
-                let cap = (table_w * auto_cols::MAX_RATIO as f32).round();
-                let most = (w[ix] + this.spare_width(cx)).min(cap).max(auto_cols::MIN_COL_PX);
-                let new_px = (sw - (f32::from(e.event.position.x) - sx)).clamp(auto_cols::MIN_COL_PX, most).round();
-                let new_ratio = auto_cols::kept_ratio(ix, new_px, table_w);
-                let mut ratios = this.col_ratios(cx);
-                if (ratios[ix] - new_ratio).abs() < 1e-6 {
-                    return;
-                }
-                ratios[ix] = new_ratio;
-                this.col_live = Some(ratios);
-                this.col_dragged |= 1 << ix;
-                this.schedule_col_save(cx);
-                cx.notify();
+                this.resize_boundary(Some(ix), 0., sw - (f32::from(e.event.position.x) - sx), cx);
             }))
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<prop_cols::PropResize>, _, cx| this.props_drag_move(e, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| this.show_header_menu(ev.position, window, cx)))
@@ -3753,7 +3751,7 @@ impl FolderView {
             .children(vis.kind.then(|| {
                 // (in results from several folders this column is the folder, and it sorts by it)
                 let c = col("h-type", if search { t!("Konum") } else { t!("Tür") }, if search { SortKey::Path } else { SortKey::Type }, Some(self.type_col_w(cx)), false, cx).relative();
-                if search { c } else { c.child(handle(2, cx)) }
+                c.child(handle(2, cx))
             }))
             .children(vis.size.then(|| col("h-size", t!("Boyut"), SortKey::Size, Some(px(w[3])), true, cx).relative().child(handle(3, cx))))
             .children(self.props_header_cells(p, cx))
@@ -3770,6 +3768,7 @@ impl FolderView {
     /// The column at `ix` gets its default proportional ratio again (`auto_cols.rs`).
     fn reset_col_width(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.col_drag = None;
+        if ix == 2 && self.is_search() { self.location_ratio = None; cx.notify(); return; }
         self.col_live = None;
         self.col_dragged = 0;
         self.col_save_gen += 1;
@@ -3795,7 +3794,7 @@ impl FolderView {
                     return;
                 }
                 if let Some(ratios) = v.col_live.take() {
-                    v.col_drag = None;
+                    // Keep the pointer anchor across pauses until the next mouse-down.
                     // only the columns that were dragged: the others keep their stock ratios
                     let dragged = std::mem::take(&mut v.col_dragged);
                     crate::settings::update(cx, |s| {
@@ -5114,6 +5113,24 @@ mod tile_tests {
         assert_eq!(GroupBy::from_index(200), GroupBy::None);
     }
 
+    #[test]
+    fn search_names_stay_first_after_sorting() {
+        use super::{GroupBy, compute_view_ranked};
+        use rf_core::{Entry, EntryKind, entry::Filter, sort::{SortKey, SortSpec}};
+        let entries = ["z.txt", "y.txt", "a.txt"].iter().enumerate()
+            .map(|(i, name)| Entry::new(name, EntryKind::File, 3 - i as u64, 3 - i as i64, 0, 0))
+            .collect::<Vec<_>>();
+        for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
+            let sort = SortSpec { key, ..Default::default() };
+            let view = compute_view_ranked(&entries, &Filter::default(), sort, GroupBy::None, None, None, Some(2));
+            assert_eq!(view.visible.len(), 3);
+            assert_eq!(view.visible[2], 2);
+            assert_eq!(view.row_of_vi, [1, 2, 4]);
+            assert!(matches!(&view.rows[0], super::Row::Header(label, 2) if label.as_ref() == "按文件名匹配"));
+            assert!(matches!(&view.rows[3], super::Row::Header(label, 1) if label.as_ref() == "按文件内容匹配"));
+        }
+    }
+
     /// Filtering the cached sort order gives exactly what sorting the filtered entries gives.
     #[test]
     fn filtering_the_sorted_order_matches_a_full_sort() {
@@ -5132,7 +5149,7 @@ mod tile_tests {
                 for dot_hidden in [false, true] {
                     let f = Filter { query: q.into(), dot_hidden, ..Default::default() };
                     let full = compute_view(&entries, &f, sort, GroupBy::None, None);
-                    let fast = view_from_sorted(&entries, base.sorted.clone(), &f, sort, GroupBy::None, None);
+                    let fast = view_from_sorted(&entries, base.sorted.clone(), &f, sort, GroupBy::None, None, None);
                     assert_eq!(full.visible, fast.visible, "{key:?} {q:?}");
                 }
             }
@@ -5448,14 +5465,7 @@ impl Render for FolderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.initial_load_pending { self.load(cx); }
         if std::mem::take(&mut self.pending_rename) {
-            // Create the editor now, but focus it on the next frame: a focus target that is not
-            // part of the frame being drawn gets dropped by GPUI.
             self.begin_rename(window, cx);
-            cx.on_next_frame(window, |this, window, cx| {
-                if let Some((_, inp)) = this.renaming.clone() {
-                    inp.update(cx, |s, cx| s.focus(window, cx));
-                }
-            });
         }
         let mut p = Palette::for_window(window);
         if crate::native_glass::attached(window) {

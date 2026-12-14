@@ -635,11 +635,17 @@ impl FolderView {
             InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
             _ => {}
         });
-        input.update(cx, |s, cx| {
-            s.focus(window, cx);
-            s.set_selected_range(0..sel_end, cx);
-        });
+        input.update(cx, |s, cx| s.set_selected_range(0..sel_end, cx));
+        // GPUI can drop focus before the editor joins the frame. Ignore stale rename requests.
+        let editor_id = input.entity_id();
         self.set_renaming(Some((ei, input)), Some(sub));
+        cx.on_next_frame(window, move |this, window, cx| {
+            if let Some((_, editor)) = &this.renaming {
+                if editor.entity_id() == editor_id {
+                    editor.update(cx, |s, cx| s.focus(window, cx));
+                }
+            }
+        });
         cx.notify();
     }
 

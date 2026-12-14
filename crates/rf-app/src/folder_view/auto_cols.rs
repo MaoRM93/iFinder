@@ -35,6 +35,29 @@ pub(super) const STOCK_RATIOS: [f64; 7] = [0.21, 0.21, 0.13, 0.11, 0.15, 0.14, 0
 pub(super) const MIN_RATIO: f64 = 0.04;
 pub(super) const MAX_RATIO: f64 = 0.70;
 pub(super) const MIN_COL_PX: f32 = 70.;
+
+/// Positive motion grows the right column by exactly what the left loses.
+pub(super) fn boundary_delta(right: f32, left: Option<f32>, spare: f32, wanted: f32, table: f32) -> f32 {
+    let min = MIN_COL_PX.max((table * MIN_RATIO as f32).round());
+    let max = (table * MAX_RATIO as f32).round();
+    let give = left.map_or(spare.floor(), |w| w - min);
+    let take = left.map_or(right - min, |w| max - w);
+    (wanted.round() - right).clamp(-(right - min).min(take).max(0.), (max - right).min(give).max(0.))
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::boundary_delta;
+    #[test]
+    fn boundary_stops_at_each_neighbor() {
+        let drag = |x| boundary_delta(100., Some(180.), 0., x, 1000.);
+        assert_eq!(drag(145.), 45.);
+        assert_eq!(drag(500.), 110.);
+        assert_eq!(drag(-100.), -30.);
+        assert_eq!(boundary_delta(100., None, 25., 200., 1000.), 25.);
+    }
+}
+
 /// The columns measured here. The sync column (an icon and a state that few folders have) keeps its stored ratio.
 const MEASURED: [bool; 7] = [true, true, true, true, true, true, false];
 

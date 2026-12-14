@@ -1590,12 +1590,16 @@ impl Workspace {
 
     /// Space: opens the focused item in macOS system Preview / Quick Look.
     fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         if let Some((path, _)) = self.active_tab().read(cx).preview_target() {
-            std::thread::spawn(move || {
-                if let Err(e) = rf_mac::quick_actions::quick_look(&[path]) {
-                    log::warn!("quick_look: {e:#}");
-                }
-            });
+            use std::os::unix::ffi::OsStrExt;
+            unsafe extern "C" {
+                fn ifinder_toggle_preview(path: *const std::ffi::c_char);
+            }
+            if let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+                // Swift copies the file URL before dispatching to AppKit.
+                unsafe { ifinder_toggle_preview(path.as_ptr()) };
+            }
         }
     }
 
@@ -3397,6 +3401,8 @@ impl Workspace {
                         });
                         let custom = if matches!(target3, Location::Home) {
                             crate::folder_view::win11_icon("explorer-home")
+                        } else if matches!(target3, Location::RecycleBin) {
+                            crate::folder_view::win11_icon("recycle-empty")
                         } else if icon == L::Settings {
                             crate::material_icons::image_for(L::Settings, icon_color)
                         } else if cfg!(target_os = "macos") && icon == L::Usb && target3.path().is_some() {

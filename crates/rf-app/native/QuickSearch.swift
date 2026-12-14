@@ -1,6 +1,45 @@
 import AppKit
 import Combine
 import SwiftUI
+import Quartz
+
+private final class FilePreview: NSResponder, QLPreviewPanelDataSource {
+    var item: NSURL?
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { item != nil }
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) { panel.dataSource = self }
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) { panel.dataSource = nil }
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { item == nil ? 0 : 1 }
+    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! { item }
+}
+
+@_cdecl("ifinder_toggle_preview")
+public func toggleFilePreview(_ path: UnsafePointer<CChar>) {
+    let url = NSURL(fileURLWithFileSystemRepresentation: path, isDirectory: false, relativeTo: nil)
+    DispatchQueue.main.async {
+        guard let panel = QLPreviewPanel.shared() else { return }
+        if panel.isVisible {
+            panel.orderOut(nil)
+            return
+        }
+        guard let owner = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        let controller: FilePreview
+        if let existing = owner.nextResponder as? FilePreview {
+            controller = existing
+        } else {
+            controller = FilePreview()
+            controller.nextResponder = owner.nextResponder
+            owner.nextResponder = controller
+            objc_setAssociatedObject(owner, &previewKey, controller, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        }
+        controller.item = url
+        panel.updateController()
+        panel.reloadData()
+        panel.makeKeyAndOrderFront(nil)
+    }
+}
+
+private var previewKey: UInt8 = 0
 
 private let fieldHeight: CGFloat = 64
 private let shadowMargin: CGFloat = 26
@@ -174,7 +213,7 @@ private final class SearchController: NSObject, ObservableObject, NSWindowDelega
         guard visible, expanded, revision == requestedRevision,
               let decoded = try? JSONDecoder().decode([Hit].self, from: Data(data.utf8)) else { return }
         hits = decoded
-        selected = 0
+        selected = min(selected, max(0, hits.count - 1))
         self.status = status
         resize()
     }

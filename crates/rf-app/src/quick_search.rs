@@ -569,12 +569,33 @@ pub fn sync_from_settings(s: &Settings) {
     }
 }
 
+fn publish_results(revision: u64, hits: Vec<SearchHit>, names: usize, status: String, cx: &mut App) {
+    let rows: Vec<_> = hits.iter().enumerate().map(|(id, hit)| {
+        serde_json::json!({
+            "id": id,
+            "name": hit.name,
+            "detail": format!("{} · {}", if id < names { "文件名" } else { "文件内容" }, hit.snippet.as_deref().unwrap_or(&hit.path.to_string_lossy())),
+            "directory": hit.is_dir,
+            "icon": if hit.is_dir { None } else {
+                rf_mac::file_icons::icon_for_extension(
+                    hit.path.extension().and_then(|ext| ext.to_str()).unwrap_or(""), 64
+                ).map(|icon| icon.data)
+            },
+        })
+    }).collect();
+    let data = CString::new(serde_json::to_vec(&rows).expect("serialize search results"))
+        .expect("JSON escapes embedded NULs");
+    let status = CString::new(status).expect("search status contains no NUL");
+    *cx.global_mut::<PanelResults>() = PanelResults { revision, hits };
+    unsafe { ifinder_search_update(revision, data.as_ptr(), status.as_ptr()) };
+}
+
 fn run_search(revision: u64, generation: u64, query: String, cx: &mut App) {
     cx.spawn(async move |cx| {
         let cancelled = move || SEARCH_GEN.load(Ordering::Relaxed) != generation;
         let executor = cx.background_executor().clone();
         executor.timer(Duration::from_millis(70)).await;
-        let query = query.trim().to_owned();
+        let query_text = query.trim().to_owned();
         // The engine loads its snapshot asynchronously. Refresh an empty result
         // while that snapshot (or the first scan) is still being built.
         let mut attempt = 0u32;
@@ -582,20 +603,28 @@ fn run_search(revision: u64, generation: u64, query: String, cx: &mut App) {
             if cancelled() {
                 return;
             }
-            let query = query.clone();
-            let (hits, status, retry) = executor.spawn(async move {
+            let query = query_text.clone();
+            let (hits, status, retry, names) = executor.spawn(async move {
                 if cancelled() {
-                    return (Vec::new(), String::new(), false);
+                    return (Vec::new(), String::new(), false, 0);
                 }
                 let content_query = query.strip_prefix("content:");
                 if content_query.is_some_and(|text| text.trim().is_empty()) {
-                    return (Vec::new(), "请输入要搜索的文件内容".to_owned(), false);
+                    return (Vec::new(), "请输入要搜索的文件内容".to_owned(), false, 0);
                 }
-                let result = if let Some(text) = content_query {
-                    maceverything::search_content_in_root(text, Path::new("/"), true, RESULT_LIMIT as u32, &cancelled)
+                let mut seen = std::collections::HashSet::new();
+                let mut result = if let Some(text) = content_query {
+                    maceverything::is_enabled().then(|| maceverything::search_content_in_root(
+                        text, Path::new("/"), true, RESULT_LIMIT, &mut seen, &cancelled,
+                    )).flatten()
                 } else {
                     maceverything::search_with_cancel(&query, &cancelled)
                 };
+                let mut names = 0;
+                if content_query.is_none() && let Some(hits) = &mut result {
+                    hits.retain(|h| seen.insert(h.path.clone()));
+                    names = hits.len().min(RESULT_LIMIT);
+                }
                 let index = maceverything::status();
                 let indexing = index.as_ref().is_some_and(|status| status.indexing);
                 let retry = result.as_ref().is_none_or(Vec::is_empty)
@@ -610,9 +639,7 @@ fn run_search(revision: u64, generation: u64, query: String, cx: &mut App) {
                     }
                     _ if retry && indexing => (Vec::new(), "正在更新搜索索引…".into()),
                     _ if retry => (Vec::new(), "正在加载搜索…".into()),
-                    Some(_) if content_query.is_some()
-                        && index.as_ref().is_some_and(|status| status.content_indexed == 0) =>
-                            (Vec::new(), "全文索引中暂无文件".into()),
+
                     Some(_) if index.as_ref().is_some_and(|status| status.live_records == 0 && !status.monitoring) =>
                         (Vec::new(), "搜索索引暂不可用".into()),
                     Some(_) => (Vec::new(), "未找到相关项".into()),
@@ -621,31 +648,31 @@ fn run_search(revision: u64, generation: u64, query: String, cx: &mut App) {
                     None => (Vec::new(), "搜索索引暂不可用".into()),
                 };
                 hits.truncate(RESULT_LIMIT);
-                (hits, status, retry)
+                (hits, status, retry, names)
             }).await;
             if cancelled() {
                 return;
             }
-            cx.update(|cx| {
-                let rows: Vec<_> = hits.iter().enumerate().map(|(id, hit)| {
-                    serde_json::json!({
-                        "id": id,
-                        "name": hit.name,
-                        "detail": hit.snippet.clone().unwrap_or_else(|| hit.path.to_string_lossy().into_owned()),
-                        "directory": hit.is_dir,
-                        "icon": if hit.is_dir { None } else {
-                            rf_mac::file_icons::icon_for_extension(
-                                hit.path.extension().and_then(|ext| ext.to_str()).unwrap_or(""), 64
-                            ).map(|icon| icon.data)
-                        },
-                    })
-                }).collect();
-                let data = CString::new(serde_json::to_vec(&rows).expect("serialize search results"))
-                    .expect("JSON escapes embedded NULs");
-                let status = CString::new(status).expect("search status contains no NUL");
-                *cx.global_mut::<PanelResults>() = PanelResults { revision, hits };
-                unsafe { ifinder_search_update(revision, data.as_ptr(), status.as_ptr()) };
-            });
+            let mut hits = hits;
+            let mut status = status;
+            if !query_text.starts_with("content:") && maceverything::is_enabled() && maceverything::plain_text(&query_text) {
+                if !hits.is_empty() {
+                    cx.update(|cx| publish_results(revision, hits.clone(), names, "正在搜索文件内容…".into(), cx));
+                }
+                let mut seen = hits.iter().map(|h| h.path.clone()).collect();
+                let text = query_text.clone();
+                let content = executor.spawn(async move {
+                    maceverything::search_content_in_root(&text, Path::new("/"), true, RESULT_LIMIT, &mut seen, &cancelled)
+                }).await;
+                if cancelled() { return; }
+                if let Some(content) = content {
+                    if !content.is_empty() {
+                        status = format!("文件名 {names} 项 · 文件内容 {} 项", content.len());
+                        hits.extend(content);
+                    }
+                }
+            }
+            cx.update(|cx| publish_results(revision, hits, names, status, cx));
             if !retry {
                 return;
             }

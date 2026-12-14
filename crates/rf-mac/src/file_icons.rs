@@ -127,14 +127,14 @@ pub fn icon_for_extension(ext: &str, size: u32) -> Option<Bgra> {
     render_svg_to_bgra(svg_for_extension(ext), size.max(1))
 }
 
-/// Decodes a bundled Windows 11 Quick Access PNG icon (`desktop`, `downloads`, `documents`,
-/// `pictures`, `music`, `videos`, `home`, `explorer-home`, `computer`, `icloud`, `apps`, `folder`)
-/// into straight-alpha BGRA.
+/// Decodes a bundled Windows 11 sidebar icon into straight-alpha BGRA.
 pub fn win11_quick_icon(kind: &str) -> Option<Bgra> {
+
     if kind == "apps" {
         return render_svg_to_bgra(include_str!("../assets/win11-icons/applications.svg"), 64);
     }
     let bytes: &[u8] = match kind {
+        "recycle-empty" => include_bytes!("../assets/win11-icons/recycle-empty.png"),
         "desktop" => include_bytes!("../assets/win11-icons/desktop.png"),
         "downloads" => include_bytes!("../assets/win11-icons/downloads.png"),
         "documents" => include_bytes!("../assets/win11-icons/documents.png"),

@@ -339,15 +339,17 @@ impl FolderView {
         let mut ratios: Vec<f64> = chosen.iter().map(|c| c.ratio).collect();
         let Some(col) = chosen.get(ix) else { return };
         let cur_px = col.pixel_width(table_w);
-        // no wider than the room left: a column that no longer fits is hidden
-        let cap = (table_w * pc::MAX_RATIO as f32).round();
-        let most = (cur_px + self.spare_width(cx)).min(cap).max(f32::from(pc::MIN_WIDTH));
-        let new_px = (sw - (f32::from(e.event.position.x) - sx)).clamp(f32::from(pc::MIN_WIDTH), most).round();
-        let new_ratio = pc::round_ratio(f64::from(new_px) / f64::from(table_w));
-        if (ratios[ix] - new_ratio).abs() < 1e-6 {
-            return;
-        }
-        ratios[ix] = new_ratio;
+        let wanted = sw - (f32::from(e.event.position.x) - sx);
+        let delta = if ix == 0 {
+            self.resize_boundary(None, cur_px, wanted, cx)
+        } else {
+            let left = chosen.get(ix - 1).unwrap().pixel_width(table_w);
+            let d = super::auto_cols::boundary_delta(cur_px, Some(left), 0., wanted, table_w);
+            ratios[ix - 1] = pc::round_ratio(f64::from((left - d) / table_w));
+            d
+        };
+        if delta == 0. { return; }
+        ratios[ix] = pc::round_ratio(f64::from((cur_px + delta) / table_w));
         self.props.live = Some(ratios);
         self.props.save_gen += 1;
         let generation = self.props.save_gen;
@@ -357,7 +359,6 @@ impl FolderView {
                 if v.props.save_gen != generation {
                     return;
                 }
-                v.props.drag = None;
                 if let Some(ratios) = v.props.live.take() {
                     crate::settings::update(cx, move |s| {
                         let mut c = ChosenColumns::from_setting(&s.columns.properties);

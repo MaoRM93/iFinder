@@ -581,9 +581,11 @@ impl FolderView {
         let mut v: Vec<Item> = Vec::new();
         v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style)));
         v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(me, sort, self.sort_offers(cx))));
-        let mut group_menu = group_items(me, group);
-        group_menu.extend(self.property_group_items(me, cx));
-        v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
+        if !matches!(self.location(), Location::Search { .. }) {
+            let mut group_menu = group_items(me, group);
+            group_menu.extend(self.property_group_items(me, cx));
+            v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
+        }
         // The folder's current view/sort/group can become the default for folders that have no
         // remembered layout of their own (Files' "Set as default" in the layout menu).
         if matches!(self.location(), rf_core::Location::Path(_)) {
@@ -843,16 +845,13 @@ impl FolderView {
             BarMenu::Sort => {
                 // Files' layout: Sort ▸ / Group ▸, then the folder/file order; these apply to
                 // this folder only (each folder remembers its own) unless "sync" is on
-                let mut v = vec![
-                    Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx))),
-                    Item::sub(t!("Gruplandır"), icon(L::ListTree), {
-                        // (the chosen property columns follow the fixed keys; none chosen: nothing is added)
-                        let mut g = group_items(&me, self.group);
-                        g.extend(self.property_group_items(&me, cx));
-                        g
-                    }),
-                    Item::Separator,
-                ];
+                let mut v = vec![Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx)))];
+                if !matches!(self.location(), Location::Search { .. }) {
+                    let mut g = group_items(&me, self.group);
+                    g.extend(self.property_group_items(&me, cx));
+                    v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), g));
+                }
+                v.push(Item::Separator);
                 v.extend(order_items(&me, self.sort));
                 if matches!(self.location(), Location::Path(_)) {
                     v.push(Item::Separator);
