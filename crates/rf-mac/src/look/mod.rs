@@ -1,4 +1,4 @@
-//! DirectLook's platform pieces on macOS, mirroring `rf-win::look`.
+//! DirectLook's platform pieces on macOS, mirroring `rf_mac::look`.
 //!
 //! The viewers are the same Rust code on both platforms; what differs is how the selection to
 //! preview is found (Explorer vs Finder) and how the window is placed. Finder integration and

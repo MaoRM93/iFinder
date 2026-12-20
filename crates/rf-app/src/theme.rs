@@ -309,6 +309,14 @@ pub fn selection_pill_fluent(p: &Palette, id: (&'static str, u64), delta_y: f32)
 
 pub const RADIUS: Pixels = px(8.);
 pub const RADIUS_SM: Pixels = px(6.);
+pub const PANEL_INSET: f32 = 8.;
+pub const RADIUS_THUMB: Pixels = px(4.);
+pub const RADIUS_BADGE: Pixels = px(2.);
+pub const RADIUS_CHART: Pixels = px(1.5);
+
+pub fn card_radius(panel: Pixels) -> Pixels {
+    px((f32::from(panel) - 6.).clamp(8., 14.))
+}
 pub const ROW_H: Pixels = px(30.);
 pub const TITLEBAR_H: Pixels = px(48.);
 

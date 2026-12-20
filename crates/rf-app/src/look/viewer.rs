@@ -164,16 +164,6 @@ mod tests {
     fn picks_by_priority() {
         assert_eq!(pick(&probe("a.svg", b"<svg")).name(), "image");
         assert_eq!(pick(&probe("a.zip", b"PK\x03\x04")).name(), "archive");
-        // The document reader is supplied by the Windows platform layer.
-        #[cfg(windows)]
-        {
-        // office files are zips, a database is known by its first bytes; HTML is drawn, not listed
-        assert_eq!(pick(&probe("rapor.docx", b"PK\x03\x04")).name(), "document");
-        assert_eq!(pick(&probe("tablo.xlsx", b"PK\x03\x04")).name(), "document");
-        assert_eq!(pick(&probe("veri.db", b"SQLite format 3\0")).name(), "document");
-        assert_eq!(pick(&probe("sayfa.html", b"<!doctype html>")).name(), "document");
-        assert_eq!(pick(&probe("cokme.dmp", b"MDMP\x93\xa7")).name(), "document");
-        }
         #[cfg(target_os = "macos")]
         {
             assert_eq!(pick(&probe("rapor.docx", b"PK\x03\x04")).name(), "hex");

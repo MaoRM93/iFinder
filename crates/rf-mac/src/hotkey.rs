@@ -1,4 +1,4 @@
-//! The system-wide quick-search shortcut, the macOS half of `rf-win::hotkey`.
+//! The system-wide quick-search shortcut.
 //!
 //! Carbon's `RegisterEventHotKey` is the supported way for an app to own a global key
 //! combination; it needs no Accessibility permission (unlike an event tap) and delivers the

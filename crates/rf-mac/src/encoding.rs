@@ -1,4 +1,4 @@
-//! Legacy text encodings and the user's locale, the macOS half of `rf-win::encoding`.
+//! Legacy text encodings and the user's locale.
 //!
 //! Old Turkish text is Windows-1254, not UTF-8. macOS has no "system ANSI code page": the
 //! file manager decodes as UTF-8 when valid, otherwise tries the user's legacy page

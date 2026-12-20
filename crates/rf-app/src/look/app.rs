@@ -99,11 +99,7 @@ fn handle(msg: Msg, cx: &mut App) {
 
 /// directlook.exe
 pub fn main() {
-    // (not in the installation folder: see `rf_mac::ownfolder`)
-    rf_mac::ownfolder::leave();
     crate::install_panic_log();
-    rf_mac::shell::suppress_critical_error_dialogs();
-    rf_mac::thumbs::keep_gdiplus_alive();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).target(env_logger::Target::Stderr).init();
     crate::background::DIRECTLOOK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
 
@@ -127,8 +123,6 @@ pub fn main() {
         let _ = tray_tx.unbounded_send(e);
     });
 
-    // (DirectLook opens on the card: the fast start is for the file manager's own window only, see `fast_start::before_app`)
-    crate::fast_start::before_app(false);
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     // macOS: a preview helper, not a program of its own — Accessory policy keeps it out of the
     // Dock and the app switcher (GPUI otherwise starts every app as Regular). Its preview

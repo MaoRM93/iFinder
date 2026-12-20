@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import AppKit
 import Combine
 import SwiftUI
@@ -22,7 +23,7 @@ public func toggleFilePreview(_ path: UnsafePointer<CChar>) {
             panel.orderOut(nil)
             return
         }
-        guard let owner = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        guard let owner = (NSApp.keyWindow === panel ? NSApp.mainWindow : NSApp.keyWindow) ?? NSApp.mainWindow else { return }
         let controller: FilePreview
         if let existing = owner.nextResponder as? FilePreview {
             controller = existing
@@ -90,6 +91,9 @@ private final class SearchController: NSObject, ObservableObject, NSWindowDelega
     private var revision: UInt64 = 0
     private var hiding = false
     private var pendingPresentation = false
+    private var isDismissing = false
+    private var presentationToken: UInt64 = 0
+    private var animateTransitions = true
 
     override init() {
         super.init()
@@ -121,11 +125,14 @@ private final class SearchController: NSObject, ObservableObject, NSWindowDelega
                                                name: NSApplication.didBecomeActiveNotification, object: NSApp)
     }
 
-    var visible: Bool { panel.isVisible }
+    var visible: Bool { panel.isVisible && !isDismissing }
     var presented: Bool { visible || pendingPresentation }
 
-    func show(_ callback: @escaping SearchEvent) {
+    func show(_ callback: @escaping SearchEvent, animate: Bool) {
         event = callback
+        animateTransitions = animate
+        presentationToken &+= 1
+        isDismissing = false
         pendingPresentation = true
         if NSApp.isActive {
             presentIfPending()
@@ -140,16 +147,35 @@ private final class SearchController: NSObject, ObservableObject, NSWindowDelega
     @objc private func presentIfPending() {
         guard pendingPresentation else { return }
         pendingPresentation = false
+        presentationToken &+= 1
+        isDismissing = false
         let point = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main else { return }
         let area = screen.visibleFrame
         let width = min(720, area.width - shadowMargin * 2)
         let size = NSSize(width: width + shadowMargin * 2, height: fieldHeight + shadowMargin * 2)
-        panel.setFrame(NSRect(x: area.midX - size.width / 2,
-                              y: area.maxY - area.height * 0.18 - size.height,
-                              width: size.width, height: size.height), display: true)
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(field)
+        let targetFrame = NSRect(x: area.midX - size.width / 2,
+                                 y: area.maxY - area.height * 0.18 - size.height,
+                                 width: size.width, height: size.height)
+        if animateTransitions {
+            var startFrame = targetFrame
+            startFrame.origin.y += 6
+            panel.alphaValue = 0
+            panel.setFrame(startFrame, display: true)
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(field)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+                panel.animator().alphaValue = 1
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            panel.alphaValue = 1
+            panel.setFrame(targetFrame, display: true)
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(field)
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.visible, self.panel.isKeyWindow,
                   self.field.currentEditor() == nil else { return }
@@ -157,12 +183,7 @@ private final class SearchController: NSObject, ObservableObject, NSWindowDelega
         }
     }
 
-    func hide() {
-        pendingPresentation = false
-        guard visible, !hiding else { return }
-        hiding = true
-        defer { hiding = false }
-        event?(2, revision, nil, 0)
+    private func finishHide() {
         panel.orderOut(nil)
         panel.makeFirstResponder(nil)
         field.stringValue = ""
@@ -171,6 +192,37 @@ private final class SearchController: NSObject, ObservableObject, NSWindowDelega
         status = ""
         expanded = false
         height = fieldHeight
+    }
+
+    func hide(animate: Bool? = nil) {
+        pendingPresentation = false
+        guard visible, !hiding else { return }
+        hiding = true
+        defer { hiding = false }
+        let shouldAnimate = animate ?? animateTransitions
+        event?(2, revision, nil, 0)
+        presentationToken &+= 1
+        let token = presentationToken
+        if !shouldAnimate {
+            isDismissing = false
+            finishHide()
+            panel.alphaValue = 1
+            return
+        }
+        isDismissing = true
+        panel.makeFirstResponder(nil)
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.09
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.42, 0, 1, 1)
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.presentationToken == token else { return }
+                self.isDismissing = false
+                self.finishHide()
+                self.panel.alphaValue = 1
+            }
+        })
     }
 
     func windowDidResignKey(_ notification: Notification) { hide() }
@@ -227,7 +279,11 @@ private final class SearchController: NSObject, ObservableObject, NSWindowDelega
         let target = NSRect(x: frame.minX, y: frame.maxY - next - shadowMargin * 2,
                             width: frame.width, height: next + shadowMargin * 2)
         if target.height > frame.height { panel.setFrame(target, display: true) }
-        withAnimation(.easeInOut(duration: 0.18)) { height = next }
+        if animateTransitions {
+            withAnimation(.easeInOut(duration: 0.18)) { height = next }
+        } else {
+            height = next
+        }
         if target.height < frame.height {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) { [weak self] in
                 guard let self, self.visible, self.height == next else { return }
@@ -344,20 +400,28 @@ private struct SearchSurface: View {
 private var controller: SearchController?
 
 @_cdecl("ifinder_search_toggle")
-func toggleSearch(_ event: @escaping @convention(c) (Int32, UInt64, UnsafePointer<CChar>?, Int32) -> Void) {
+func toggleSearch(_ event: @escaping @convention(c) (Int32, UInt64, UnsafePointer<CChar>?, Int32) -> Void, _ animate: UInt8) {
     if controller == nil { controller = SearchController() }
     guard let controller else { return }
-    if controller.presented { controller.hide() } else { controller.show(event) }
+    let animated = animate != 0
+    if controller.presented { controller.hide(animate: animated) } else { controller.show(event, animate: animated) }
 }
 
 @_cdecl("ifinder_search_hide")
-func hideSearch() { controller?.hide() }
+func hideSearch(_ animate: UInt8) { controller?.hide(animate: animate != 0) }
 
 @_cdecl("ifinder_search_update")
 func updateSearch(_ revision: UInt64, _ data: UnsafePointer<CChar>, _ status: UnsafePointer<CChar>) {
     controller?.update(revision, data: String(cString: data), status: String(cString: status))
 }
 
+
+@available(macOS 27.2, *)
+private func panelCornerRadius(_ window: NSWindow?) -> CGFloat? {
+    guard let radii = window?.contentView?.effectiveCornerRadii else { return nil }
+    let outer = max(radii.topLeft, radii.topRight, radii.bottomLeft, radii.bottomRight)
+    return max(0, outer - 8)
+}
 
 @available(macOS 27.2, *)
 private final class ConcentricGlassView: NSGlassEffectView {
@@ -409,7 +473,7 @@ private final class ConcentricGlassView: NSGlassEffectView {
                 switch cornerMode {
                 case .fixed(let r): resolved = min(r, bounds.width / 2, bounds.height / 2)
                 case .capsule: resolved = min(bounds.width, bounds.height) / 2
-                case .concentric: resolved = 8
+                case .concentric: resolved = panelCornerRadius(window) ?? 8
                 }
             }
             if content.layer?.cornerRadius != resolved {
@@ -426,7 +490,9 @@ private final class ConcentricGlassView: NSGlassEffectView {
 private final class WorkspaceGlass: NSView {
     var menuOpenCount = 0
     var keepsActiveAppearance: Bool {
-        window?.isKeyWindow == true || (menuOpenCount > 0 && NSApp.isActive)
+        window?.isKeyWindow == true
+            || (window?.isMainWindow == true && NSApp.isActive)
+            || (menuOpenCount > 0 && NSApp.isActive)
     }
     let backdrop = NSVisualEffectView()
     let effects = NSGlassEffectContainerView()
@@ -435,6 +501,8 @@ private final class WorkspaceGlass: NSView {
     let cardSurfaces = NSView()
     var panels: [UInt32: ConcentricGlassView] = [:]
     var visible: Set<UInt32> = []
+    var frameGeneration: UInt64 = 0
+    private var lastBackdropState: (blurred: Bool, dark: Bool)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -472,6 +540,10 @@ private final class WorkspaceGlass: NSView {
             center.addObserver(self, selector: #selector(displayStateChanged(_:)),
                                name: NSWindow.didResignKeyNotification, object: window)
             center.addObserver(self, selector: #selector(displayStateChanged(_:)),
+                               name: NSWindow.didBecomeMainNotification, object: window)
+            center.addObserver(self, selector: #selector(displayStateChanged(_:)),
+                               name: NSWindow.didResignMainNotification, object: window)
+            center.addObserver(self, selector: #selector(displayStateChanged(_:)),
                                name: NSApplication.didResignActiveNotification, object: NSApp)
             center.addObserver(self, selector: #selector(displayStateChanged(_:)),
                                name: NSApplication.didBecomeActiveNotification, object: NSApp)
@@ -487,12 +559,15 @@ private final class WorkspaceGlass: NSView {
 
     func updateBackdrop() {
         let workspace = NSWorkspace.shared
-        let blurred = keepsActiveAppearance
-            && !workspace.accessibilityDisplayShouldReduceTransparency
+        let blurred = !workspace.accessibilityDisplayShouldReduceTransparency
             && !workspace.accessibilityDisplayShouldIncreaseContrast
+        let dark = appearance?.name == .darkAqua
+        if let last = lastBackdropState, last.blurred == blurred, last.dark == dark {
+            return
+        }
+        lastBackdropState = (blurred, dark)
         backdrop.isHidden = !blurred
         backdrop.state = blurred ? .active : .inactive
-        let dark = appearance?.name == .darkAqua
         let color = NSColor(white: dark ? (blurred ? 0.145 : 0.11) : (blurred ? 0.88 : 0.94),
                             alpha: blurred ? 0.36 : 1)
         layer?.backgroundColor = color.cgColor
@@ -537,14 +612,30 @@ func ifinderGlassBegin(_ ptr: UnsafeMutableRawPointer, _ enabled: UInt8, _ dark:
         return
     }
     let glass = existing ?? WorkspaceGlass(frame: view.frame)
-    if existing == nil { parent.addSubview(glass, positioned: .below, relativeTo: view) }
+    if existing == nil {
+        parent.addSubview(glass, positioned: .below, relativeTo: view)
+    } else if glass.frame != view.frame {
+        glass.frame = view.frame
+    }
+    if let window = view.window {
+        if window.isOpaque { window.isOpaque = false }
+        if window.backgroundColor != .clear { window.backgroundColor = .clear }
+    }
+    if let layer = view.layer, layer.isOpaque {
+        layer.isOpaque = false
+    }
     let appearance: NSAppearance.Name = dark != 0 ? .darkAqua : .aqua
     if glass.appearance?.name != appearance {
         glass.appearance = NSAppearance(named: appearance)
-        glass.updateBackdrop()
     }
+    glass.updateBackdrop()
+    glass.frameGeneration &+= 1
+    let gen = glass.frameGeneration
     glass.visible.removeAll(keepingCapacity: true)
-    DispatchQueue.main.async { [weak glass] in glass?.finishFrame() }
+    DispatchQueue.main.async { [weak glass] in
+        guard let glass, glass.frameGeneration == gen else { return }
+        glass.finishFrame()
+    }
 }
 
 @_cdecl("ifinder_glass_window_corner")
@@ -560,10 +651,7 @@ func ifinderGlassWindowCorner(_ ptr: UnsafeMutableRawPointer, _ fallback: Double
             }
         }
     }
-    if let radii = view.window?.contentView?.effectiveCornerRadii {
-        let outer = max(radii.topLeft, radii.topRight, radii.bottomLeft, radii.bottomRight)
-        return Double(max(0, outer - 8))
-    }
+    if let radius = panelCornerRadius(view.window) { return Double(radius) }
     return fallback
 }
 
@@ -631,6 +719,14 @@ func ifinderGlassSurface(_ ptr: UnsafeMutableRawPointer, _ id: UInt32, _ x: Doub
 func ifinderMenuBlur(_ ptr: UnsafeMutableRawPointer, _ radius: Double, _ dark: UInt8) {
     let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
     guard let parent = view.superview else { return }
+    // Clip the popup's content as well as the independent blur sibling.
+    if let root = view.window?.contentView {
+        root.wantsLayer = true
+        root.layer?.cornerCurve = .circular
+        root.layer?.cornerRadius = radius
+        root.layer?.masksToBounds = true
+        view.window?.invalidateShadow()
+    }
     let backdrop = NSVisualEffectView(frame: view.frame)
     backdrop.autoresizingMask = [.width, .height]
     backdrop.appearance = NSAppearance(named: dark == 0 ? .aqua : .darkAqua)
@@ -638,7 +734,7 @@ func ifinderMenuBlur(_ ptr: UnsafeMutableRawPointer, _ radius: Double, _ dark: U
     backdrop.blendingMode = .behindWindow
     backdrop.state = .active
     backdrop.wantsLayer = true
-    backdrop.layer?.cornerCurve = .continuous
+    backdrop.layer?.cornerCurve = .circular
     backdrop.layer?.cornerRadius = radius
     backdrop.layer?.masksToBounds = true
     parent.addSubview(backdrop, positioned: .below, relativeTo: view)
@@ -664,4 +760,171 @@ func ifinderGlassActiveAppearance(_ ptr: UnsafeMutableRawPointer) -> UInt8 {
     let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
     let glass = view.superview?.subviews.first(where: { $0 is WorkspaceGlass }) as? WorkspaceGlass
     return glass?.keepsActiveAppearance == true ? 1 : 0
+}
+
+// Called by the transfer worker, outside GPUI's event dispatch.
+@_cdecl("ifinder_copy_conflict")
+func ifinderCopyConflict(_ path: UnsafePointer<CChar>) -> UInt8 {
+    let url = URL(fileURLWithPath: String(cString: path))
+    return DispatchQueue.main.sync {
+        let zh = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+        let alert = NSAlert()
+        alert.messageText = zh ? "“\(url.lastPathComponent)”已存在，要替换它吗？" : "Replace “\(url.lastPathComponent)”?"
+        alert.informativeText = zh ? "替换会覆盖“\(url.deletingLastPathComponent().path)”中的原文件，无法撤销。" : "Replacing the file in \(url.deletingLastPathComponent().path) cannot be undone."
+        alert.addButton(withTitle: zh ? "保留两者" : "Keep Both")
+        alert.addButton(withTitle: zh ? "取消" : "Cancel").keyEquivalent = "\u{1b}"
+        alert.addButton(withTitle: zh ? "替换" : "Replace").hasDestructiveAction = true
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return 1
+        case .alertThirdButtonReturn: return 2
+        default: return 0
+        }
+    }
+}
+
+// AppKit owns the floating image, hit testing, and cancellation animation.
+// Reuse GPUI's lazy type icons without opening files or fetching cloud data.
+private func fileDragPreview(_ icons: [NSImage], count: Int) -> NSImage {
+    let label = String(count) as NSString
+    let attributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold),
+        .foregroundColor: NSColor.white
+    ]
+    let text = label.size(withAttributes: attributes)
+    let badgeWidth = max(21, ceil(text.width) + 12)
+    let size = count == 1 ? NSSize(width: 52, height: 52)
+                          : NSSize(width: 44 + badgeWidth, height: 68)
+    return NSImage(size: size, flipped: false) { _ in
+        for (index, icon) in icons.prefix(3).enumerated().reversed() {
+            let offset = CGFloat(index) * 6
+            icon.draw(in: NSRect(x: offset, y: offset, width: 52, height: 52),
+                      from: .zero, operation: .sourceOver, fraction: index == 0 ? 0.96 : 0.78)
+        }
+        if count > 1 {
+            let rect = NSRect(x: 43, y: 46, width: badgeWidth, height: 21)
+            let badge = NSBezierPath(roundedRect: rect, xRadius: 10.5, yRadius: 10.5)
+            NSColor.systemRed.setFill()
+            badge.fill()
+            NSColor.white.setStroke()
+            badge.lineWidth = 1.5
+            badge.stroke()
+            label.draw(at: NSPoint(x: rect.midX - text.width / 2, y: rect.midY - text.height / 2),
+                       withAttributes: attributes)
+        }
+        return true
+    }
+}
+
+private func styleFileDrag(_ session: NSDraggingSession) {
+    guard let items = session.draggingPasteboard.pasteboardItems, !items.isEmpty,
+          items.first?.types.contains(.fileURL) == true else { return }
+    var icons: [NSImage] = []
+    session.enumerateDraggingItems(options: [], for: nil, classes: [NSPasteboardItem.self],
+                                   searchOptions: [:]) { item, index, stop in
+        if let icon = item.imageComponents?.first?.contents as? NSImage { icons.append(icon) }
+        if index >= 2 { stop.pointee = true }
+    }
+    // Some AppKit versions do not expose the original image provider yet
+    // during willBegin. Use a generic file icon in that case.
+    if icons.isEmpty { icons = [NSWorkspace.shared.icon(for: .data)] }
+    let preview = fileDragPreview(icons, count: items.count)
+    session.draggingFormation = .none
+    session.draggingLeaderIndex = 0
+    session.enumerateDraggingItems(options: [], for: nil, classes: [NSPasteboardItem.self],
+                                   searchOptions: [:]) { item, index, _ in
+        if index == 0 {
+            // GPUI centers its original 32 pt image on the mouse-down point.
+            let anchor = item.draggingFrame
+            let origin = NSPoint(x: anchor.midX + 7, y: anchor.midY - preview.size.height - 5)
+            item.setDraggingFrame(NSRect(origin: origin, size: preview.size), contents: preview)
+        } else {
+            // Hide only the redundant images. All pasteboard writers remain intact.
+            item.setDraggingFrame(item.draggingFrame, contents: nil)
+        }
+    }
+}
+
+// GPUI uses its NSWindow subclass as the NSDraggingSource. Supply just the
+// optional start callback, leaving its operation masks and end callback intact.
+private func installFileDragPreview(on window: NSWindow) {
+    let cls: AnyClass = type(of: window)
+    let selector = NSSelectorFromString("draggingSession:willBeginAtPoint:")
+    guard cls != NSWindow.self, class_getInstanceMethod(cls, selector) == nil,
+          let types = protocol_getMethodDescription(NSDraggingSource.self, selector, false, true).types else { return }
+    let begin: @convention(block) (NSWindow, NSDraggingSession, NSPoint) -> Void = { source, session, _ in
+        guard fileViews.allObjects.contains(where: { $0.window === source }) else { return }
+        if let pendingClick { NSEvent.removeMonitor(pendingClick) }
+        pendingClick = nil
+        styleFileDrag(session)
+    }
+    let imp = imp_implementationWithBlock(begin)
+    if !class_addMethod(cls, selector, imp, types) { imp_removeBlock(imp) }
+}
+
+// GPUI handles drags asynchronously. Defer ordering a background file window
+// until mouse-up, and discard the pending click once a drag starts.
+private let fileViews = NSHashTable<NSView>.weakObjects()
+private var pendingClick: Any?
+@_cdecl("ifinder_delay_ordering")
+func ifinderDelayOrdering(_ ptr: UnsafeMutableRawPointer) {
+    let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
+    fileViews.add(view)
+    if let window = view.window { installFileDragPreview(on: window) }
+    let selector = NSSelectorFromString("shouldDelayWindowOrderingForEvent:")
+    let cls: AnyClass = type(of: view)
+    guard let method = class_getInstanceMethod(NSView.self, selector),
+          class_getInstanceMethod(cls, selector) == method else { return }
+    let delay: @convention(block) (NSView, NSEvent) -> Bool = { v, event in
+        fileViews.contains(v) && event.type == .leftMouseDown
+    }
+    class_addMethod(cls, selector, imp_implementationWithBlock(delay), method_getTypeEncoding(method))
+}
+
+@_cdecl("ifinder_file_mouse_down")
+func ifinderFileMouseDown(_ ptr: UnsafeMutableRawPointer) {
+    let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
+    guard let window = view.window else { return }
+    // A newly created GPUI view can be detached during workspace setup.
+    installFileDragPreview(on: window)
+    guard !window.isKeyWindow, let down = NSApp.currentEvent, down.type == .leftMouseDown else { return }
+    NSApp.preventWindowOrdering()
+    if let pendingClick { NSEvent.removeMonitor(pendingClick) }
+    pendingClick = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak window] event in
+        if event.type == .leftMouseDragged {
+            let p = event.locationInWindow, q = down.locationInWindow
+            if hypot(p.x - q.x, p.y - q.y) < 2 { return event }
+        }
+        if let pendingClick { NSEvent.removeMonitor(pendingClick) }
+        pendingClick = nil
+        if event.type == .leftMouseUp, let window, event.window === window {
+            window.makeKeyAndOrderFront(nil)
+        }
+        return event
+    }
+}
+
+@_cdecl("ifinder_background_drag")
+func ifinderBackgroundDrag(_ ptr: UnsafeMutableRawPointer,
+                           _ paths: UnsafePointer<UnsafePointer<CChar>>, _ directories: UnsafePointer<UInt8>, _ count: Int) -> UInt8 {
+    let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
+    guard let window = view.window, !window.isKeyWindow,
+          let source = window as? NSDraggingSource,
+          let event = NSApp.currentEvent, event.type == .leftMouseDragged,
+          event.window === window, count > 0 else { return 0 }
+    let point = view.convert(event.locationInWindow, from: nil)
+    let frame = NSRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32)
+    let fallback = NSWorkspace.shared.icon(for: .data)
+    let items = (0..<count).map { index in
+        let url = NSURL(fileURLWithFileSystemRepresentation: paths[index], isDirectory: directories[index] != 0, relativeTo: nil)
+        let item = NSDraggingItem(pasteboardWriter: url)
+        var icon = fallback
+        if index < 3 {
+            let type = directories[index] != 0 ? UTType.folder : (UTType(filenameExtension: url.pathExtension ?? "") ?? .data)
+            icon = NSWorkspace.shared.icon(for: type)
+        }
+        item.setDraggingFrame(frame, contents: icon)
+        return item
+    }
+    view.beginDraggingSession(with: items, event: event, source: source)
+    return 1
 }

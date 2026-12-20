@@ -2,10 +2,29 @@ use gpui_kit::{IntoElement, Styled, canvas, px};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::c_void;
 
-pub const SIDEBAR_RADIUS: f64 = 8.;
-pub const SIDEBAR_ITEM_RADIUS: gpui_kit::Pixels = px(12.);
+pub const PANEL_RADIUS_FALLBACK: f64 = 8.;
+
+pub fn delay_ordering(window: &gpui_kit::Window) {
+    if let Some(v) = view(window) { unsafe { ifinder_delay_ordering(v) } }
+}
+
+pub fn file_mouse_down(window: &gpui_kit::Window) {
+    if let Some(v) = view(window) { unsafe { ifinder_file_mouse_down(v) } }
+}
+
+pub fn begin_background_drag(window: &gpui_kit::Window, paths: &[std::path::PathBuf], directories: &[u8]) -> bool {
+    let Some(v) = view(window) else { return false };
+    if paths.len() != directories.len() || paths.is_empty() || window.is_window_active() { return false; }
+    let Ok(names) = paths.iter().map(|p| std::ffi::CString::new(p.as_os_str().as_encoded_bytes()))
+        .collect::<Result<Vec<_>, _>>() else { return false };
+    let pointers: Vec<_> = names.iter().map(|p| p.as_ptr()).collect();
+    unsafe { ifinder_background_drag(v, pointers.as_ptr(), directories.as_ptr(), pointers.len()) != 0 }
+}
 
 unsafe extern "C" {
+    fn ifinder_background_drag(view: *mut c_void, paths: *const *const std::ffi::c_char, directories: *const u8, count: usize) -> u8;
+    fn ifinder_delay_ordering(view: *mut c_void);
+    fn ifinder_file_mouse_down(view: *mut c_void);
     fn ifinder_glass_menu_open(view: *mut c_void, open: u8);
     fn ifinder_glass_active_appearance(view: *mut c_void) -> u8;
     fn ifinder_menu_blur(view: *mut c_void, radius: f64, dark: u8);
@@ -55,8 +74,8 @@ fn view(window: &gpui_kit::Window) -> Option<*mut c_void> {
 }
 
 pub fn window_corner(window: &gpui_kit::Window) -> gpui_kit::Pixels {
-    let radius = view(window).map_or(SIDEBAR_RADIUS, |view| unsafe {
-        ifinder_glass_window_corner(view, SIDEBAR_RADIUS)
+    let radius = view(window).map_or(PANEL_RADIUS_FALLBACK, |view| unsafe {
+        ifinder_glass_window_corner(view, PANEL_RADIUS_FALLBACK)
     });
     px(radius as f32)
 }
@@ -89,11 +108,11 @@ pub fn surface(id: u32, radius: f64) -> impl IntoElement {
 }
 
 pub fn concentric_surface(id: u32) -> impl IntoElement {
-    styled_surface(id, SIDEBAR_RADIUS, Treatment::Standard, CornerMode::Concentric)
+    styled_surface(id, PANEL_RADIUS_FALLBACK, Treatment::Standard, CornerMode::Concentric)
 }
 
 pub fn concentric_treated_surface(id: u32, treatment: Treatment) -> impl IntoElement {
-    styled_surface(id, SIDEBAR_RADIUS, treatment, CornerMode::Concentric)
+    styled_surface(id, PANEL_RADIUS_FALLBACK, treatment, CornerMode::Concentric)
 }
 
 pub fn capsule_surface(id: u32) -> impl IntoElement {

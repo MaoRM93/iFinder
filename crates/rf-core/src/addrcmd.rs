@@ -2,7 +2,7 @@
 //!
 //! Explorer takes the text of its address bar as a place first; only when it names no place that exists is it tried as a program
 //! (`cmd`, `powershell`, `wt`, `"C:\Tools\a b\x.exe" /s`), started in the folder that is open. Nothing here touches the disk, the
-//! registry or a process: the app passes in what exists, and the Windows side (`rf_win::runcmd`) looks for the program and starts
+//! registry or a process: the app passes in what exists, and the Windows side (`rf_mac::runcmd`) looks for the program and starts
 //! it. That keeps the decision testable and keeps the text -> place path (`parse_location` and friends) unable to start anything.
 
 use std::path::{Path, PathBuf};

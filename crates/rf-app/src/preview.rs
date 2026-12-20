@@ -61,6 +61,22 @@ pub struct Preview {
     _archive_task: Option<Task<()>>,
     changed_at: std::time::Instant,
     _hold_task: Option<Task<()>>,
+    /// Motion (T11): bumped whenever the focused item actually changes. The reveal fade is keyed
+    /// on it, so it plays once for new content and not on ordinary redraws.
+    target_gen: u64,
+    /// Motion (T11): the target generation whose readiness was already judged, the generation
+    /// whose reveal fade is running (if any), and when a fade last started. A new fade only starts
+    /// once the previous one had time to finish: stepping quickly (or holding an arrow key) lets
+    /// the content swap at full strength instead of staying half transparent.
+    reveal_decided: u64,
+    reveal_run: Option<u64>,
+    reveal_at: Option<std::time::Instant>,
+    /// Scratch for one render pass: whether the target's own content is in hand (cleared by
+    /// `thumb_or_hold` while the previous picture stands in or nothing is ready yet).
+    content_ready: bool,
+    /// The target whose text is still being read on a background thread (motion, T11: its content
+    /// is not ready until the read settles, whether it brought text or not).
+    text_pending: Option<PathBuf>,
     /// The pane sits at the bottom of the window: the size of its box (width, height), set by the window every frame.
     /// None = at the right (the tall and narrow layout, which is all that was there before).
     wide: Option<(f32, f32)>,
@@ -70,6 +86,10 @@ pub struct Preview {
 
 /// How long the previous thumbnail may stand in for one that is still loading.
 const HOLD: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Motion (T11): minimum time between two reveal fades (however short the fade itself is chosen,
+/// at rest this is the full short token). A new target arriving sooner is shown at once.
+const REVEAL_GAP: std::time::Duration = crate::motion::SHORT;
 
 struct PlayerUi {
     path: PathBuf,
@@ -134,8 +154,53 @@ impl Preview {
             _archive_task: None,
             changed_at: std::time::Instant::now(),
             _hold_task: None,
+            target_gen: 0,
+            reveal_decided: 0,
+            reveal_run: None,
+            reveal_at: None,
+            content_ready: true,
+            text_pending: None,
             wide: None,
             trace: Default::default(),
+        }
+    }
+
+    /// Motion (T11): the reveal run for the current target, decided once per target generation when
+    /// its own content is in hand. A fade is only started if the previous one had at least
+    /// `REVEAL_GAP` to finish (or none ran): arrow-keying through files swaps them at full
+    /// strength instead of leaving the pane half transparent the whole way.
+    fn reveal_now(&mut self, path: &Path) -> Option<u64> {
+        if !crate::motion::on() {
+            return None;
+        }
+        // text that is still being read is part of the target's content: wait for it
+        let ready = self.content_ready && self.text_pending.as_deref() != Some(path);
+        if !ready {
+            return None;
+        }
+        let target = self.target_gen;
+        if self.reveal_decided != target {
+            self.reveal_decided = target;
+            self.reveal_run = None;
+            let rested = self.reveal_at.is_none_or(|at| at.elapsed() >= REVEAL_GAP);
+            if rested {
+                self.reveal_run = Some(target);
+                self.reveal_at = Some(std::time::Instant::now());
+            }
+        }
+        self.reveal_run
+    }
+
+    /// Motion (T11): the pane's content area, drawn at once, or — the first time a target's own
+    /// content is complete — gently brought up from 60% to full opacity (no movement).
+    fn revealed(&mut self, path: &Path, el: AnyElement) -> AnyElement {
+        match self.reveal_now(path) {
+            Some(target) => div()
+                .size_full()
+                .child(el)
+                .with_animation(("pv-in", target), crate::motion::enter(crate::motion::SHORT), |el, t| el.opacity(0.6 + 0.4 * t))
+                .into_any_element(),
+            None => el,
         }
     }
 
@@ -164,12 +229,23 @@ impl Preview {
                 self.last_thumb = Some(im.clone());
                 Some(im)
             }
-            None if wants && self.changed_at.elapsed() < HOLD => self.last_thumb.clone(),
-            None => None,
+            None if wants && self.changed_at.elapsed() < HOLD => {
+                // the previous file's picture stands in for this one: the target's own content is
+                // not in hand yet, so its reveal fade has to wait (motion, T11)
+                self.content_ready = false;
+                self.last_thumb.clone()
+            }
+            None => {
+                // still being made (or the type icon is): nothing of this target's own to show yet
+                self.content_ready = false;
+                None
+            }
         }
     }
 
     fn render_large(&mut self, path: PathBuf, e: Entry, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Motion (T11): this pass draws the target's own content unless a branch below says otherwise
+        self.content_ready = true;
         let p = Palette::for_window(window);
         let cat = icons::category(&e);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -180,6 +256,8 @@ impl Preview {
         let video = matches!(cat, Category::Video);
         let video_on = playable && video && !self.occluded && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
         let visual: AnyElement = if video_on {
+            // the video is painted by its own player window, not by this element tree (no fade)
+            self.content_ready = false;
             let me = cx.entity().downgrade();
             let hp = path.clone();
             div()
@@ -196,6 +274,8 @@ impl Preview {
                 )
                 .into_any_element()
         } else if handler {
+            // a hosted (out-of-tree) preview window draws the picture: no fade
+            self.content_ready = false;
             let me = cx.entity().downgrade();
             let hp = path.clone();
             div()
@@ -279,7 +359,7 @@ impl Preview {
             }
         }
         facts.push(crate::i18n::modified_time(e.modified_ms));
-        v_flex()
+        let large: AnyElement = v_flex()
             .size_full()
             .gap_3()
             // absolute child = a definite box, so `contain` fits instead of overflowing
@@ -293,7 +373,8 @@ impl Preview {
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(crate::rtl::display_text(&e.name)))
                     .child(div().text_sm().text_color(p.text_secondary).child(facts.join("  "))),
             )
-            .into_any_element()
+            .into_any_element();
+        self.revealed(&path, large)
     }
 
     /// The workspace reports each frame whether the pane is shown and uncovered.
@@ -509,6 +590,9 @@ impl Preview {
         }
         self.target = target;
         self.changed_at = std::time::Instant::now();
+        // Motion (T11): a different item is a new target generation; its reveal fade is decided
+        // once its own content is in hand (see `reveal_now`).
+        self.target_gen = self.target_gen.wrapping_add(1);
         if let Some((_, e)) = &self.target {
             self.trace.selected(&e.ext, e.size);
         }
@@ -531,6 +615,7 @@ impl Preview {
         // (the old file's text is not drawn once the target changes — it is filtered by path —
         // so let the buffer go now rather than keeping up to TEXT_LIMIT of it resident)
         self.text = None;
+        self.text_pending = None;
         if let Some((path, e)) = &self.target {
             let p = path.clone();
             let work: Option<Task<Option<Extra>>> = if e.is_dir() || e.is_cloud_placeholder() {
@@ -653,6 +738,9 @@ impl Preview {
                     let real = if p2.exists() { Some(p2) } else { crate::archive_view::real_copy(&p2) };
                     real.and_then(|r| read_text_head(&r))
                 });
+                // Motion (T11): the target's text is being read — its content is not settled
+                // until the read returns (with text or without), so the reveal fade waits for it.
+                self.text_pending = Some(path.clone());
                 self._task = Some(cx.spawn(async move |this, cx| {
                     let text = read.await;
                     let _ = this.update(cx, |v, cx| {
@@ -660,6 +748,7 @@ impl Preview {
                         // file's buffer back: the pane shows only the current target's text)
                         if v.target.as_ref().is_some_and(|(tp, _)| *tp == path) {
                             v.text = text.map(|t| (path, t.into()));
+                            v.text_pending = None;
                             cx.notify();
                         }
                     });
@@ -757,6 +846,8 @@ impl Render for Preview {
                 .child(div().text_sm().text_color(p.text_secondary).child(t!("Önizleme için bir öğe seçin")))
                 .into_any_element();
         };
+        // Motion (T11): this pass draws the target's own content unless a branch below says otherwise
+        self.content_ready = true;
         if self.large {
             return self.render_large(path, e, window, cx);
         }
@@ -770,7 +861,8 @@ impl Render for Preview {
         let video = matches!(cat, Category::Video);
         let video_on = playable && video && !self.occluded && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
         let visual_box: AnyElement = if video_on {
-            // our player draws the video here (its own window, kept over this box)
+            // our player draws the video here (its own window, kept over this box): no fade
+            self.content_ready = false;
             let me = cx.entity().downgrade();
             let hp = path.clone();
             div()
@@ -790,7 +882,8 @@ impl Render for Preview {
                 )
                 .into_any_element()
         } else if handler {
-            // a Windows preview handler draws here (in its own window, kept over this box)
+            // a Windows preview handler draws here (in its own window, kept over this box): no fade
+            self.content_ready = false;
             let me = cx.entity().downgrade();
             let hp = path.clone();
             div()
@@ -894,7 +987,8 @@ impl Render for Preview {
                     .into_any_element(),
             )
         };
-        col.child(div().w_full().h(px(1.)).bg(p.divider)).child(props).children(hash_section).into_any_element()
+        let pane: AnyElement = col.child(div().w_full().h(px(1.)).bg(p.divider)).child(props).children(hash_section).into_any_element();
+        self.revealed(&path, pane)
     }
 }
 

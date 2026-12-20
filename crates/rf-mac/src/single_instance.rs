@@ -1,4 +1,4 @@
-//! Single instance and the small message pipe, the macOS half of `rf-win::single_instance`.
+//! Single instance and the small message pipe.
 //!
 //! Windows uses a named mutex plus a named pipe. macOS has no named objects; a Unix-domain
 //! socket in the user's temporary directory gives the same contract: one instance binds it,

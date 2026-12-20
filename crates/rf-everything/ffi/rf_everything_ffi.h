@@ -39,6 +39,7 @@ RfEverythingEngine* rf_me_create(
     uint16_t http_port
 );
 
+void rf_me_serve(RfEverythingEngine* handle, int fd);
 void rf_me_destroy(RfEverythingEngine* handle);
 
 void rf_me_set_excluded_paths(
@@ -58,6 +59,9 @@ int32_t rf_me_search(
     const char* query,
     uint32_t limit,
     bool use_trigram,
+    bool (*cancelled)(const void*),
+    bool (*accept)(const void*, const char*, const char*),
+    const void* filter_ctx,
     RfMeHitCb cb,
     void* ctx
 );

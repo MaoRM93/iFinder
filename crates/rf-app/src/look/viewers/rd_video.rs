@@ -63,7 +63,7 @@ pub struct RdVideo {
 }
 
 impl RdVideo {
-    /// Opens `path` into a popup owned by `owner` (an HWND) at `rect` (left, top, right, bottom,
+    /// Opens `path` into a popup owned by `owner` (an WindowHandle) at `rect` (left, top, right, bottom,
     /// screen pixels). Blocks while the decoder and the audio device start: run it off the UI
     /// thread. Fails when rustdecoder cannot play the file.
     pub fn open(path: &Path, owner: isize, rect: [i32; 4], s: &Settings) -> Result<RdVideo, String> {

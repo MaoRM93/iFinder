@@ -5,7 +5,7 @@
 //!
 //! Nothing here draws a path. The ring is a small set of pictures of arcs made once (a 64 px
 //! square is 16 KB; the window never allocates the toolkit's window-sized path textures for it),
-//! the chart of the last minute is boxes, the bars are boxes.
+//! the progress bars are boxes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -20,18 +20,13 @@ use rf_core::transfer::{self as xfer, Outcome, Ring, Stage, Strip};
 use rf_mac::fastcopy::Resolve;
 
 use crate::settings::TransferProgress;
-use crate::status_center::{OpPhase, OpView, Ops, RingState, fmt_duration};
+use crate::status_center::{OpPhase, OpView, Ops, RingState, eta_text};
 use crate::t;
 use crate::theme::{self, Palette};
 
 /// "45,3 MB/sn" in the app's own size formatting.
 pub(crate) fn speed_text(bytes_per_sec: f64) -> String {
     format!("{}/{}", format::size(bytes_per_sec as u64), t!("sn"))
-}
-
-/// "~34 sn kaldı".
-fn eta_text(secs: f64) -> String {
-    format!("{} {}", fmt_duration(secs as f32), t!("kaldı"))
 }
 
 /// "3,2 GB / 8,1 GB".
@@ -464,6 +459,7 @@ const CARD_W: f32 = 340.0;
 pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, show_center: bool, show_regular: bool, progress_job: Option<u64>, cx: &App) -> Option<AnyElement> {
     let state = ops.read(cx);
     let mut views = state.views();
+    // (the job shown in the modal progress dialog is not repeated as a card)
     views.retain(|v| Some(v.id) != progress_job && (show_regular || state.progress_minimized(v.id)));
     let stages: Vec<(u64, Stage)> = views.iter().map(|v| (v.id, v.stage)).collect();
     let stack = xfer::stack(&stages);
@@ -487,6 +483,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, show_center: bo
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
+                .occlude()
                 .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Durum Merkezi")).build(w, cx))
                 .child(format!("+{}", stack.more))
                 .on_click(move |_, window, cx| open_center(&ops, window, cx)),
@@ -497,7 +494,7 @@ pub(crate) fn cards(ops: &Entity<Ops>, p: &Palette, bottom: f32, show_center: bo
         let card = card(ops, p, v, show_center);
         col = col.child(if animate {
             // slides up and fades in once (the id is the operation's, so a redraw does not restart it)
-            card.with_animation(("card-in", v.id as usize), Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
+            card.with_animation(("card-in", v.id as usize), crate::motion::enter(crate::motion::LONG), |el, t| el.opacity(t).mb(px(-10. * (1. - t)))).into_any_element()
         } else {
             card.into_any_element()
         });
@@ -517,9 +514,11 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, show_center: bool) -> Statef
         .border_1()
         .border_color(p.border)
         .shadow_lg()
-        // the list behind must not take a click that lands on the card
+        .occlude()
+        // the list behind must not take a click or scroll that lands on the card
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .text_color(p.text);
     let title = |icon: L, color: Hsla, text: String| {
         h_flex()
@@ -610,7 +609,7 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(Icon::new(L::LoaderCircle).size(px(14.)).text_color(accent))
+                    .child(spinner_icon(("card-spin-mini", id), px(14.), accent, !v.paused))
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().text_color(p.text_secondary).child(pace))
                     .child(bar(p, v.frac, accent, Some(56.)))
                     .child(fold)
@@ -621,17 +620,12 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
     let current = v.current.clone().map(|c| xfer::middle_truncate(&c, 44));
     let totals = v.bytes.map(bytes_text);
     let pace = [speed, eta].into_iter().flatten().collect::<Vec<_>>().join("  ");
-    let bars = (!v.bars.is_empty()).then(|| {
-        h_flex().h(px(20.)).gap(px(2.)).items_end().children(v.bars.iter().map(|b| {
-            div().w(px(5.)).h(px(20. * b.max(0.07))).rounded(px(1.5)).bg(accent).opacity(0.35 + 0.65 * b)
-        }))
-    });
     shell
         .child(
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(L::LoaderCircle).size(px(14.)).text_color(accent))
+                .child(spinner_icon(("card-spin", id), px(14.), accent, !v.paused))
                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().font_weight(FontWeight::SEMIBOLD).child(v.title.clone()))
                 .child(fold),
         )
@@ -645,7 +639,21 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
                 .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(totals.unwrap_or_default()))
                 .child(div().flex_shrink_0().child(if v.paused { t!("Duraklatıldı").to_string() } else { pace })),
         )
-        .child(h_flex().gap_2().items_end().child(div().flex_1().children(bars)).child(pause).child(cancel))
+        .child(h_flex().gap_2().items_center().justify_end().child(pause).child(cancel))
+}
+
+pub(crate) fn spinner_icon(id: (&'static str, usize), size: Pixels, color: Hsla, spinning: bool) -> AnyElement {
+    let icon = Icon::new(L::LoaderCircle).size(size).text_color(color);
+    if spinning && crate::motion::on() {
+        icon.with_animation(
+            id,
+            Animation::new(Duration::from_millis(xfer::SPIN_MS)).repeat().with_max_fps(30.),
+            |i, t| i.rotate(radians(t * std::f32::consts::TAU)),
+        )
+        .into_any_element()
+    } else {
+        icon.into_any_element()
+    }
 }
 
 #[cfg(test)]

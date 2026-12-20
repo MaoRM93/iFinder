@@ -11,6 +11,8 @@
 //! highlight is one capsule that glides from row to row.
 
 use std::cell::RefCell;
+
+pub(crate) const MENU_CORNER: Pixels = px(3.);
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -33,6 +35,7 @@ pub enum MenuIcon {
     Lucide(L),
     Tinted(L, Hsla),
     Image(Arc<RenderImage>),
+    Format(&'static str),
     /// A colored dot (tags).
     Dot(Hsla),
 }
@@ -174,7 +177,7 @@ struct PopupState {
     area: Bounds<Pixels>,
     /// That display, named to every level window (`theme::popup_display`, issue 47).
     display: Option<DisplayId>,
-    /// Corner radius inherited from the main window's concentric corner configuration.
+    /// Fixed independently of the main window.
     corner: Pixels,
     /// Open level windows with the layout key they were built for (shared with `Host`, so
     /// closing never has to read the view, which may be the one being updated).
@@ -271,14 +274,11 @@ pub fn show(mut menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut Ap
         let anchor = window.bounds().origin + pos;
         let area = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
         let display = crate::theme::popup_display(window, cx);
-        let corner = {
-            let r = crate::native_glass::window_corner(window);
-            if f32::from(r) > 0. { r } else { theme::RADIUS }
-        };
+        let corner = MENU_CORNER;
         let wins: Wins = Default::default();
         view.update(cx, |m, _| m.popup = Some(PopupState { anchor, area, display, corner, wins: wins.clone() }));
         cx.set_global(Host(Some(HostState { main, view: view.clone(), restore: restore.clone(), popup: true, wins })));
-        crate::gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::gpui_compat::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
         if sync_popups(&view, cx) {
             // follow level changes (submenus opening, shell items arriving)
             cx.observe(&view, |view, cx| {
@@ -292,7 +292,7 @@ pub fn show(mut menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut Ap
         }
         crate::native_glass::set_menu_open(window, false);
         log::warn!("menu: popup window failed, drawing in-window");
-        crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::gpui_compat::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
         view.update(cx, |m, _| m.popup = None);
     }
     window.focus(&view.read(cx).focus.clone(), cx);
@@ -390,7 +390,7 @@ fn dismiss(window: &mut Window, cx: &mut App, replacing: bool) {
         return;
     }
     if !replacing {
-        crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::gpui_compat::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     let wins: Vec<AnyWindowHandle> = h.wins.borrow().iter().map(|w| w.0).collect();
     // after the current update: a window can't be removed while it is the one being updated
@@ -499,13 +499,6 @@ fn open_level(
         ..Default::default()
     };
     let r = cx.open_window(opts, move |w, cx| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(h) = w.window_handle() {
-            if let RawWindowHandle::Win32(h) = h.as_raw() {
-                rf_mac::window::set_dark_mode(h.hwnd.get(), dark);
-                crate::glass::keep_out_of_capture(h.hwnd.get());
-            }
-        }
         crate::native_glass::menu_blur(w, corner, dark);
         cx.new(|cx| LevelView::new(view, level, liquid.then_some(dark), corner, w, cx))
     });
@@ -577,7 +570,7 @@ impl Render for LevelView {
         // over glass a wash, or the plain fill until the glass runs (never a see-through panel with nothing behind it)
         // macOS composites the native blur; only the tint follows the existing settings.
         let (reduce_transparency, increase_contrast) = crate::native_glass::accessibility();
-        let fill = Hsla { a: if reduce_transparency || increase_contrast { 1. } else if p.dark { 0.66 } else { 0.56 }, ..p.card_bg };
+        let fill = Hsla { a: if reduce_transparency || increase_contrast { 1. } else if p.dark { 0.58 } else { 0.48 }, ..p.card_bg };
         div()
             .size_full()
             .rounded(self.corner)
@@ -624,6 +617,19 @@ pub fn shell_icon(icon: &rf_mac::ctxmenu::ShellIcon, cx: &mut App) -> Option<Arc
     }
     cx.global_mut::<IconCache>().0.insert(key, img.clone());
     Some(img)
+}
+
+/// Motion (T10): the edge a menu level is hung from — the direction its entrance slides in from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuEdge {
+    /// The root opened below its anchor: it drops down from the anchor.
+    Below,
+    /// The root was flipped above its anchor: it rises from the anchor.
+    Above,
+    /// A cascade opened to the right of its parent: it slides out of the parent's side.
+    Right,
+    /// A cascade was flipped to the left of its parent: it slides out of that side.
+    Left,
 }
 
 /// What the highlight capsule of one level does.
@@ -865,7 +871,7 @@ impl MenuView {
                     .items_center()
                     .justify_center()
                     .gap(px(3.))
-                    .rounded(px(6.))
+                    .rounded(crate::theme::RADIUS_SM)
                     .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
                     .text_color(if q.enabled { p.text } else { p.text_tertiary })
                     .when(q.enabled, |d| {
@@ -949,7 +955,7 @@ impl MenuView {
                     .id(("mr", level * 1000 + ix))
                     .h(px(m.row_h))
                     // (the liquid highlight is the capsule behind the rows, not a fill of the row)
-                    .when(!self.liquid, |d| d.rounded(px(4.)).when(highlighted && enabled, |d| d.bg(p.hover)).when(enabled, |d| d.active(|s| s.bg(p.pressed))))
+                    .when(!self.liquid, |d| d.rounded(crate::theme::RADIUS_SM).when(highlighted && enabled, |d| d.bg(p.hover)).when(enabled, |d| d.active(|s| s.bg(p.pressed))))
                     .on_hover(cx.listener(move |m, on: &bool, _, cx| {
                         if *on {
                             m.hover_row(level, ix, false, cx)
@@ -971,7 +977,7 @@ impl MenuView {
             Item::Sub { label, icon, .. } => div()
                 .id(("mr", level * 1000 + ix))
                 .h(px(m.row_h))
-                .when(!self.liquid, |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.hover)))
+                .when(!self.liquid, |d| d.rounded(crate::theme::RADIUS_SM).when(highlighted, |d| d.bg(p.hover)))
                 .on_hover(cx.listener(move |m, on: &bool, _, cx| {
                     if *on {
                         m.hover_row(level, ix, true, cx)
@@ -992,11 +998,29 @@ fn row_content(label: SharedString, icon: MenuIcon, hint: Option<SharedString>, 
     // Menus are written with the Explorer keys; on macOS the same rows show Command/Option.
     let label = SharedString::from(crate::shortcuts::hint(&label));
     let hint = hint.map(|h| SharedString::from(crate::shortcuts::hint(&h)));
+    let icon_width = if matches!(&icon, MenuIcon::Format(_)) { 40. } else { 16. };
     let icon_el: AnyElement = match icon {
+        MenuIcon::Format(ext) => {
+            let (fill, ink) = match ext {
+                "doc" | "docx" => (0x2064B6, 0xFFFFFF),
+                "ppt" | "pptx" => (0xC43E24, 0xFFFFFF),
+                "pdf" => (0xD32630, 0xFFFFFF),
+                "xls" | "xlsx" | "csv" => (0x167344, 0xFFFFFF),
+                "html" => (0xBC461B, 0xFFFFFF),
+                _ => (0xFFFFFF, 0x25282D),
+            };
+            div().w(px(icon_width)).h(px(18.)).rounded(px(4.)).flex_shrink_0()
+                .flex().items_center().justify_center().bg(rgb(fill)).text_color(rgb(ink))
+                .border_1().border_color(rgba(0x00000020)).text_size(px(10.)).line_height(px(12.))
+                .font_weight(FontWeight::BOLD).whitespace_nowrap().child(ext.to_ascii_uppercase()).into_any_element()
+        },
         MenuIcon::None => div().into_any_element(),
+        MenuIcon::Lucide(L::Save) => crate::material_icons::render(
+            L::Save, px(15.), if enabled { p.text_secondary } else { p.text_tertiary },
+        ),
         MenuIcon::Lucide(l) => crate::dual_icons::render_menu(l, px(15.), enabled, p.dark, None),
         MenuIcon::Tinted(l, c) => Icon::new(l).size(px(15.)).text_color(c).into_any_element(),
-        MenuIcon::Image(img) => gpui_kit::img(img).size(px(16.)).rounded(px(3.)).into_any_element(),
+        MenuIcon::Image(img) => gpui_kit::img(img).size(px(16.)).rounded(crate::theme::RADIUS_THUMB).into_any_element(),
         MenuIcon::Dot(c) => div().size(px(10.)).rounded_full().bg(c).into_any_element(),
     };
     h_flex()
@@ -1008,7 +1032,7 @@ fn row_content(label: SharedString, icon: MenuIcon, hint: Option<SharedString>, 
         .font_weight(FontWeight::NORMAL)
         .text_color(if enabled { p.text } else { p.text_tertiary })
         .children(liquid::tick_cell(tick, if enabled { p.text } else { p.text_tertiary }))
-        .child(div().w(px(16.)).flex_shrink_0().flex().items_center().justify_center().child(icon_el))
+        .child(div().w(px(icon_width)).flex_shrink_0().flex().items_center().justify_center().child(icon_el))
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
         .children(hint.map(|h| div().flex_shrink_0().text_xs().font_weight(FontWeight::NORMAL).text_color(p.text_secondary).child(h)))
         .when(sub, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(p.text_secondary)))
@@ -1021,45 +1045,55 @@ impl MenuView {
     /// mean positions are computed, not measured, so cascading submenus flip left / move up
     /// before the first frame.
     fn layout(&self, area: Bounds<Pixels>, anchor: Point<Pixels>) -> Vec<Bounds<Pixels>> {
+        self.layout_edges(area, anchor).into_iter().map(|(r, _)| r).collect()
+    }
+
+    /// Same as `layout`, and for every level the edge it was hung from (T10): the root panel leaves
+    /// the anchor downward or, when flipped, upward; a cascade enters from the parent's side or,
+    /// when flipped, from the other one. The entrance animation slides in along that edge.
+    fn layout_edges(&self, area: Bounds<Pixels>, anchor: Point<Pixels>) -> Vec<(Bounds<Pixels>, MenuEdge)> {
         let levels = self.levels();
         let m = menu_metrics(self.liquid);
         let (ax, ay) = (f32::from(area.origin.x), f32::from(area.origin.y));
         let (right, bottom) = (ax + f32::from(area.size.width), ay + f32::from(area.size.height));
         let max_h = (bottom - ay - 2. * EDGE).max(m.row_h);
-        let mut out: Vec<Bounds<Pixels>> = Vec::new();
+        let mut out: Vec<(Bounds<Pixels>, MenuEdge)> = Vec::new();
         for (lv, items) in levels.iter().enumerate() {
             let quick = lv == 0 && !self.quick.is_empty();
             let h = level_height(items, quick, &m).min(max_h);
-            let (x, y) = match out.last() {
+            let (x, y, edge) = match out.last() {
                 None => {
                     let (px_, py_) = (f32::from(anchor.x), f32::from(anchor.y));
                     let mut x = if px_ + W > right - EDGE { px_ - W } else { px_ };
                     x = x.clamp(ax + EDGE, (right - EDGE - W).max(ax + EDGE));
-                    let mut y = if py_ + h > bottom - EDGE { py_ - h } else { py_ };
+                    let above = py_ + h > bottom - EDGE;
+                    let mut y = if above { py_ - h } else { py_ };
                     if y < ay + EDGE {
                         y = (bottom - EDGE - h).max(ay + EDGE);
                     }
-                    (x, y)
+                    (x, y, if above { MenuEdge::Above } else { MenuEdge::Below })
                 }
-                Some(prev) => {
+                Some((prev, _)) => {
                     let (px0, py0) = (f32::from(prev.origin.x), f32::from(prev.origin.y));
                     let parent = &levels[lv - 1];
                     let ix = self.open[lv - 1];
                     let parent_quick = lv == 1 && !self.quick.is_empty();
                     let row_y = py0 + m.pad_y + if parent_quick { QUICK_H } else { 0. } + parent[..ix].iter().map(|i| i.height(&m)).sum::<f32>();
                     let mut x = px0 + W - 2.;
+                    let mut edge = MenuEdge::Right;
                     if x + W > right - EDGE {
                         x = px0 - W + 2.;
+                        edge = MenuEdge::Left;
                     }
                     x = x.max(ax + EDGE);
                     let mut y = row_y - m.pad_y;
                     if y + h > bottom - EDGE {
                         y = (bottom - EDGE - h).max(ay + EDGE);
                     }
-                    (x, y)
+                    (x, y, edge)
                 }
             };
-            out.push(Bounds::new(point(px(x), px(y)), size(px(W), px(h))));
+            out.push((Bounds::new(point(px(x), px(y)), size(px(W), px(h))), edge));
         }
         out
     }
@@ -1110,46 +1144,54 @@ impl Render for MenuView {
         } else {
             p.card_bg
         };
-        let corner = if glass {
-            let r = crate::native_glass::window_corner(window);
-            if f32::from(r) > 0. { r } else { theme::RADIUS }
-        } else {
-            theme::RADIUS
-        };
+        let corner = MENU_CORNER;
         let vp = window.viewport_size();
         let area = Bounds::new(point(px(0.), px(0.)), vp);
         let levels = self.levels();
-        let rects = self.layout(area, self.pos);
+        let rects = self.layout_edges(area, self.pos);
+        let animate = crate::motion::on();
         let mut panels: Vec<AnyElement> = Vec::new();
-        for (lv, (items, r)) in levels.iter().zip(&rects).enumerate() {
+        for (lv, (items, (r, edge))) in levels.iter().zip(&rects).enumerate() {
             let (x, y) = (f32::from(r.origin.x), f32::from(r.origin.y));
             let content = self.render_level(lv, items, &p, Some(f32::from(r.size.height)), cx);
             let replacing = self.replacing;
-            panels.push(
-                div()
-                    .id(("menu", lv))
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(W))
-                    .rounded(corner)
-                    .overflow_hidden()
-                    .bg(fill)
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow_lg()
-                    .text_color(p.text)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .child(content)
-                    // Fluent flyout entrance: a short fade with a few pixels of drop
-                    .with_animation(("menu-in", lv), Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()), move |el, t| {
+            let edge = *edge;
+            let panel = div()
+                .id(("menu", lv))
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(W))
+                .rounded(corner)
+                .overflow_hidden()
+                .bg(fill)
+                .border_1()
+                .border_color(p.border)
+                .shadow_lg()
+                .text_color(p.text)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(content);
+            // Fluent flyout entrance (T10): a short fade and 4 px that come from where the menu was hung:
+            // down from the anchor, up when flipped above it, out of the parent's side for a cascade.
+            panels.push(if !animate {
+                panel.into_any_element()
+            } else {
+                panel
+                    .with_animation(("menu-in", lv), crate::motion::enter(crate::motion::SHORT), move |el, t| {
                         let t = if replacing && lv == 0 { 1. } else { t };
-                        el.opacity(if glass { 1. } else { t }).top(px(y - 6. * (1. - t)))
+                        let away = 4. * (1. - t);
+                        let el = el.opacity(if glass { 1. } else { t });
+                        match edge {
+                            MenuEdge::Below => el.top(px(y - away)),
+                            MenuEdge::Above => el.top(px(y + away)),
+                            MenuEdge::Right => el.left(px(x - away)),
+                            MenuEdge::Left => el.left(px(x + away)),
+                        }
                     })
-                    .into_any_element(),
-            );
+                    .into_any_element()
+            });
         }
 
         // a highlight capsule still on its way: draw again next frame (and only then)

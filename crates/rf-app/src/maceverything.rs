@@ -302,7 +302,7 @@ fn search_rejects_parent_only_matches() {
 
 /// Queries the embedded MacEverything engine.
 /// Returns `None` when disabled or cancelled.
-pub fn search_with_cancel(raw_query: &str, is_cancelled: &dyn Fn() -> bool) -> Option<Vec<SearchHit>> {
+pub fn search_with_cancel(raw_query: &str, is_cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<SearchHit>> {
     if is_cancelled() {
         return None;
     }
@@ -314,12 +314,10 @@ pub fn search_with_cancel(raw_query: &str, is_cancelled: &dyn Fn() -> bool) -> O
     if query.is_empty() {
         return Some(Vec::new());
     }
-    let hits = rf_everything::search(&query, cfg.limit, cfg.trigram)?;
-    if is_cancelled() {
-        return None;
-    }
     let accepts = name_filter(raw_query);
-    Some(hits.into_iter().filter(|h| accepts(&h.name)).map(SearchHit::from).collect())
+    let hits = rf_everything::search_filtered(&query, cfg.limit, cfg.trigram, is_cancelled, &|name, _| accepts(name))?;
+    if is_cancelled() { return None; }
+    Some(hits.into_iter().map(SearchHit::from).collect())
 }
 
 /// Queries the embedded MacEverything engine scoped to `root` for FolderView search.
@@ -328,7 +326,7 @@ pub fn search_in_root(
     root: &Path,
     include_hidden: bool,
     max_results: u32,
-    is_cancelled: &dyn Fn() -> bool,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<SearchHit>> {
     if is_cancelled() {
         return None;
@@ -341,26 +339,12 @@ pub fn search_in_root(
     if query.is_empty() {
         return Some(Vec::new());
     }
-    let is_root_slash = root == Path::new("/");
-    let engine_limit = if is_root_slash {
-        max_results.clamp(50, 10000)
-    } else {
-        max_results.max(4000).min(10000)
-    };
-    let hits = rf_everything::search(&query, engine_limit, cfg.trigram)?;
-    if is_cancelled() {
-        return None;
-    }
     let accepts = name_filter(raw_query);
-    let out: Vec<SearchHit> = hits
-        .into_iter()
-        .filter(|h| accepts(&h.name))
-        .filter(|h| matches_root(&h.path, root))
-        .filter(|h| include_hidden || !is_hidden_path(&h.path, Some(root)))
-        .take(max_results as usize)
-        .map(SearchHit::from)
-        .collect();
-    Some(out)
+    let hits = rf_everything::search_filtered(&query, max_results, cfg.trigram, is_cancelled, &|name, path| {
+        matches_root(path, root) && (include_hidden || !is_hidden_path(path, Some(root))) && accepts(name)
+    })?;
+    if is_cancelled() { return None; }
+    Some(hits.into_iter().take(max_results as usize).map(SearchHit::from).collect())
 }
 
 /// Keep filename operators out of literal full-text searches.

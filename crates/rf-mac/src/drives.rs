@@ -1,4 +1,4 @@
-//! Mounted volumes, the macOS counterpart of `rf-win::drives`.
+//! Mounted volumes, the macOS counterpart of `rf_mac::drives`.
 //!
 //! Volumes can be mounted anywhere, including Mountain Duck's application support folder.
 //! The macOS interface uses volume names and mount paths; letters only serve the shared API.
@@ -316,6 +316,17 @@ pub fn eject_cancellable(path: &Path, cancel: &std::sync::atomic::AtomicBool) ->
             return Ok(());
         }
     }
+    let status = std::process::Command::new("/usr/sbin/diskutil")
+        .arg("eject")
+        .arg(&drive.root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    if let Ok(out) = status {
+        if out.status.success() {
+            return Ok(());
+        }
+    }
     let mount_path = std::ffi::CString::new(drive.root.as_os_str().as_bytes())?;
     objc2::rc::autoreleasepool(|_| {
         let url = unsafe {
@@ -566,16 +577,21 @@ pub fn clean_macos_junk_tree(root: &Path, cancel: &std::sync::atomic::AtomicBool
         "System Volume Information",
     ];
 
+    const MAX_DIRS: usize = 256;
+    const MAX_DURATION: std::time::Duration = std::time::Duration::from_millis(350);
+    let started = std::time::Instant::now();
+    let mut visited_dirs = 0usize;
     let mut removed = 0usize;
     let mut stack = vec![root.to_path_buf()];
     let mut trash_dirs = Vec::new();
     while let Some(dir) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || visited_dirs >= MAX_DIRS || started.elapsed() >= MAX_DURATION {
             break;
         }
+        visited_dirs += 1;
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) || started.elapsed() >= MAX_DURATION {
                 break;
             }
             let Ok(ft) = entry.file_type() else { continue };

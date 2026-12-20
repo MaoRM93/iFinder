@@ -1,4 +1,4 @@
-//! Permanent deletion, the macOS half of `rf-win::fastdelete`: `unlinkat`/`remove_dir_all`
+//! Permanent deletion: `unlinkat`/`remove_dir_all`
 //! over a worker pool, with the same cancellation and progress contract.
 
 use std::path::PathBuf;

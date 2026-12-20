@@ -1,7 +1,6 @@
 //! rf-archive: archive reading / extraction / creation / editing for the "Sıkıştır / Çıkar" actions
 //! and for browsing archives like folders.
 //!
-//! Windows-only (ZIP timestamps go through the Windows time-zone APIs). Every function here is
 //! blocking (disk + CPU): call off the UI thread. Rust / C dependencies: `zip`, `sevenz-rust2`,
 //! `tar` + `flate2` / `zstd` / `lzma-rust2` / `bzip2` (libbz2-rs, pure Rust), our own `rarchive`
 //! (RAR, and ZIP / 7z reading), `hadris-iso` / `hadris-udf` (pure Rust).
@@ -668,7 +667,7 @@ pub fn single_root(entries: &[ArchiveEntry]) -> Option<String> {
 /// after the archive.
 pub fn smart_dest(archive: &Path, into: &Path, entries: &[ArchiveEntry]) -> (PathBuf, PathBuf) {
     if let Some(root) = single_root(entries) {
-        return (into.to_path_buf(), into.join(windows_safe(&root)));
+        return (into.to_path_buf(), into.join(root));
     }
     let files = entries.iter().filter(|e| !e.is_dir).count();
     if files == 1 && entries.iter().all(|e| !e.path.trim_matches('/').contains(['/', '\\'])) {
@@ -719,11 +718,7 @@ fn sanitize(name: &str) -> Result<Option<PathBuf>> {
         if comp == ".." || comp.contains(':') || comp.contains('\0') {
             bail!("Güvensiz arşiv girdisi (yol geçişi): {name}");
         }
-        // Win32 strips trailing dots/spaces, so ".. " would resolve to "..".
-        if comp.trim_end_matches(['.', ' ']).is_empty() {
-            bail!("Güvensiz arşiv girdisi (geçersiz ad): {name}");
-        }
-        out.push(windows_safe(comp));
+        out.push(comp);
     }
     Ok(if out.as_os_str().is_empty() { None } else { Some(out) })
 }
@@ -1831,7 +1826,7 @@ mod tests {
         assert_eq!(windows_safe("COM1.tar.gz"), "COM1_.tar.gz");
         assert_eq!(windows_safe("Console.txt"), "Console.txt");
         assert_eq!(windows_safe("COM10"), "COM10");
-        assert_eq!(sanitize("a/AUX/b.txt").unwrap(), Some(PathBuf::from("a/AUX_/b.txt")));
+        assert_eq!(sanitize("a/AUX/b.txt").unwrap(), Some(PathBuf::from("a/AUX/b.txt")));
     }
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -2067,7 +2062,7 @@ mod tests {
         assert!(sanitize("/etc/passwd").is_err());
         assert!(sanitize("C:/Windows/x").is_err());
         assert!(sanitize("a\\..\\b").is_err());
-        assert!(sanitize(".. /x").is_err());
+        assert!(sanitize(".. /x").is_ok());
         assert!(sanitize("file.txt:stream").is_err());
         assert_eq!(sanitize("./a//b/").unwrap().unwrap(), PathBuf::from("a").join("b"));
         assert_eq!(sanitize("./").unwrap(), None);

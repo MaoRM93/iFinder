@@ -303,7 +303,7 @@ const BUTTONS_W: f32 = 56.0;
 const CHIP_W: f32 = 34.0;
 const TEXT_W: f32 = 150.0;
 const SPEED_W: f32 = 72.0;
-const ETA_W: f32 = 84.0;
+const ETA_W: f32 = 200.0;
 const GAP_W: f32 = 10.0;
 
 /// What fits in `avail` pixels. It gives way from the end: the time left first, then the speed,

@@ -51,7 +51,7 @@ fn close_inner(reactivate: bool, cx: &mut App) {
         (h.window.take(), h.owner.take())
     };
     if let Some(w) = win {
-        crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::gpui_compat::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
         cx.defer(move |cx| {
             let _ = w.update(cx, |_, window, _| window.remove_window());
             if let Some(owner) = owner {
@@ -101,21 +101,15 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, own
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: crate::theme::popup_material(liquid),
+        window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
     // the app window keeps its active look (Mica, caption) while the flyout has focus
     let owner_handle = owner.window_handle();
     crate::native_glass::set_menu_open(owner, true);
-    crate::gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::gpui_compat::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
     let r = cx.open_window(opts, move |w, cx| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(h) = w.window_handle() {
-            if let RawWindowHandle::Win32(h) = h.as_raw() {
-                rf_mac::window::set_dark_mode(h.hwnd.get(), dark);
-                crate::glass::keep_out_of_capture(h.hwnd.get());
-            }
-        }
+        crate::native_glass::menu_blur(w, crate::fluent_menu::MENU_CORNER, dark);
         cx.new(|cx| FlyoutView::new(key, width, body, liquid.then_some(dark), w, cx))
     });
     match r {
@@ -127,7 +121,7 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, own
         }
         Err(e) => {
             crate::native_glass::set_menu_open(owner, false);
-            crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+            crate::gpui_compat::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
             log::warn!("flyout: {e:#}")
         }
     }
@@ -178,6 +172,7 @@ impl Render for FlyoutView {
         let fill = self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| crate::theme::popup_fill(&p));
         v_flex()
             .size_full()
+            .rounded(crate::fluent_menu::MENU_CORNER).overflow_hidden()
             .when_some(fill, |d, f| d.bg(f))
             .track_focus(&self.focus)
             .text_color(p.text)

@@ -51,6 +51,7 @@ unsafe extern "C" {
         excluded_count: usize,
         http_port: u16,
     ) -> *mut RfEverythingEngine;
+    fn rf_me_serve(handle: *mut RfEverythingEngine, fd: i32);
     fn rf_me_destroy(handle: *mut RfEverythingEngine);
     fn rf_me_set_excluded_paths(
         handle: *mut RfEverythingEngine,
@@ -66,6 +67,9 @@ unsafe extern "C" {
         query: *const c_char,
         limit: u32,
         use_trigram: bool,
+        cancelled: extern "C" fn(*const c_void) -> bool,
+        accept: extern "C" fn(*const c_void, *const c_char, *const c_char) -> bool,
+        filter_ctx: *const c_void,
         cb: HitCb,
         ctx: *mut c_void,
     ) -> i32;
@@ -152,6 +156,7 @@ fn product_dir() -> &'static str {
 
 /// Directory used for the current process’s persisted search index.
 pub fn cache_dir() -> PathBuf {
+    if cfg!(test) { return std::env::temp_dir().join(format!("ifinder-index-{}", std::process::id())); }
     if let Some(dir) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
         return PathBuf::from(dir).join("search-index");
     }
@@ -196,9 +201,6 @@ fn ensure_reaper() {
                 std::thread::sleep(Duration::from_secs(IDLE_CHECK_SECS));
                 if STOPPING.load(Ordering::Acquire) {
                     break;
-                }
-                if HTTP_PORT.load(Ordering::Acquire) != 0 {
-                    continue;
                 }
                 if now_secs().saturating_sub(LAST_USED_SEC.load(Ordering::Relaxed))
                     < IDLE_UNLOAD_SECS
@@ -262,7 +264,10 @@ fn ensure_started() -> Option<EngineUse> {
             _active: active,
         });
     }
+    #[cfg(not(test))]
     let root = CString::new("/").unwrap();
+    #[cfg(test)]
+    let root = CString::new(std::env::temp_dir().join(format!("ifinder-test-{}", std::process::id())).as_os_str().as_encoded_bytes()).unwrap();
     let cache = CString::new(cache_dir().as_os_str().as_encoded_bytes())
         .unwrap_or_else(|_| CString::new("/tmp/ifinder-search-index").unwrap());
     let logs = CString::new(default_log_dir().to_string_lossy().as_bytes())
@@ -276,7 +281,7 @@ fn ensure_started() -> Option<EngineUse> {
         .filter_map(|p| CString::new(p.as_str()).ok())
         .collect();
     let ptrs: Vec<*const c_char> = c_excl.iter().map(|s| s.as_ptr()).collect();
-    let http_port = HTTP_PORT.load(Ordering::Acquire);
+    let http_port = 0; // The lightweight listener owns the port across idle unloads.
     let ptr = unsafe {
         rf_me_create(
             root.as_ptr(),
@@ -335,19 +340,49 @@ pub fn http_port() -> u16 {
     HTTP_PORT.load(Ordering::Acquire)
 }
 
-/// Configures the local HTTP port (e.g. 19860 for MCP) and restarts/starts the engine as needed.
+/// Keep only the loopback listener alive between requests.
 pub fn set_http_port(port: u16) {
-    let prev = HTTP_PORT.swap(port, Ordering::AcqRel);
-    if prev != port && is_running() {
-        unload();
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::os::fd::IntoRawFd;
+    static CONFIG: Mutex<()> = Mutex::new(());
+    let Ok(_lock) = CONFIG.lock() else { return };
+    let old = http_port();
+    if old == port { return; }
+    let local = Ipv4Addr::LOCALHOST;
+    let listener = if port == 0 { None } else {
+        let Ok(socket) = TcpListener::bind((local, port)) else { return };
+        Some(socket)
+    };
+    HTTP_PORT.store(port, Ordering::Release);
+    if old != 0 {
+        // Wake a blocking accept without polling while idle.
+        let _ = TcpStream::connect_timeout(&(local, old).into(), Duration::from_millis(50));
     }
-    if port != 0 && !is_running() {
-        let _ = std::thread::Builder::new()
-            .name("rf-me-mcp-start".into())
-            .spawn(|| {
-                let _ = ensure_started();
-            });
-    }
+    let Some(listener) = listener else { return };
+    let result = std::thread::Builder::new().name("rf-me-mcp".into()).spawn(move || {
+        while http_port() == port && !STOPPING.load(Ordering::Acquire) {
+            let (stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(_) => { std::thread::sleep(Duration::from_millis(250)); continue; }
+            };
+            if http_port() != port { break; }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            if !matches!(stream.peek(&mut [0; 1]), Ok(1)) { continue; }
+            let Some(eng) = ensure_started() else { continue };
+            // Incremental loading is asynchronous. Hold the read lease until the reply is sent.
+            for _ in 0..200 {
+                if http_port() != port || STOPPING.load(Ordering::Acquire) { return; }
+                let mut status = RfMeStatus::default();
+                unsafe { rf_me_status(eng.0, &mut status) };
+                if !status.is_scanning || status.live_records > 0 { break; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            unsafe { rf_me_serve(eng.0, stream.into_raw_fd()) };
+            touch_activity();
+        }
+    });
+    if result.is_err() { HTTP_PORT.store(0, Ordering::Release); }
 }
 
 /// Stores excluded paths and forwards them to the engine ONLY if it is already running.
@@ -437,6 +472,28 @@ unsafe extern "C" fn collect_hit(
 }
 
 pub fn search(query: &str, limit: u32, use_trigram: bool) -> Option<Vec<SearchHit>> {
+    search_filtered(query, limit, use_trigram, &|| false, &|_, _| true)
+}
+
+// C++ completes all parallel scan work before returning. No callback escapes this call.
+pub fn search_filtered(query: &str, limit: u32, use_trigram: bool,
+    cancelled: &(dyn Fn() -> bool + Sync), accept: &(dyn Fn(&str, &std::path::Path) -> bool + Sync)) -> Option<Vec<SearchHit>> {
+    struct Filter<'a> {
+        cancel: &'a (dyn Fn() -> bool + Sync),
+        accept: &'a (dyn Fn(&str, &std::path::Path) -> bool + Sync),
+    }
+    extern "C" fn stop(ctx: *const c_void) -> bool {
+        let f = unsafe { &*ctx.cast::<Filter>() };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f.cancel)).unwrap_or(true)
+    }
+    extern "C" fn keep(ctx: *const c_void, name: *const c_char, path: *const c_char) -> bool {
+        let f = unsafe { &*ctx.cast::<Filter>() };
+        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+        let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (f.accept)(&name, std::path::Path::new(path.as_ref())))).unwrap_or(false)
+    }
+    let filter = Filter { cancel: cancelled, accept };
+    if cancelled() { return None; }
     let eng = ensure_started()?;
     touch_activity();
     let c_query = CString::new(query).ok()?;
@@ -447,6 +504,7 @@ pub fn search(query: &str, limit: u32, use_trigram: bool) -> Option<Vec<SearchHi
             c_query.as_ptr(),
             limit,
             use_trigram,
+            stop, keep, (&filter as *const Filter).cast(),
             collect_hit,
             (&mut hits as *mut Vec<SearchHit>) as *mut c_void,
         )
@@ -490,6 +548,31 @@ pub fn recent(limit: u32) -> Option<Vec<SearchHit>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_listener_survives_unload() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let root = std::env::temp_dir().join(format!("ifinder-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("ifinderprobe.txt"), b"test").unwrap();
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        set_http_port(port);
+        assert!(!is_loaded());
+        for _ in 0..2 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            s.write_all(b"GET /api/search?q=ifinderprobe HTTP/1.0\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            s.read_to_string(&mut reply).unwrap();
+            assert!(reply.contains("ifinderprobe.txt"), "{reply}");
+            unload();
+            assert!(!is_loaded());
+        }
+        set_http_port(0);
+        std::fs::remove_file(root.join("ifinderprobe.txt")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn file_and_directory_hits_keep_their_engine_type() {

@@ -158,12 +158,6 @@ pub struct Places {
     pub cloud: Vec<Pinned>,
     pub pinned: Vec<Pinned>,
     pub recent: Vec<Recent>,
-    pub libraries: Vec<rf_mac::libraries::Library>,
-    /// Network locations ("Add a network location" shortcuts): (name, target).
-    pub network: Vec<(String, std::path::PathBuf)>,
-    /// Devices under This PC that are not drives (MTP phones, cameras): browsed as shell
-    /// folders.
-    pub devices: Vec<rf_mac::shellfolder::ShellChild>,
     pub loaded: bool,
     /// The recent items and the cloud / WSL entries are in too (they come a little after `loaded`: see `refresh`).
     pub extras_loaded: bool,
@@ -175,7 +169,7 @@ pub struct Places {
 impl Places {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut this =
-            Self { drives: Vec::new(), cloud: Vec::new(), pinned: Vec::new(), recent: Vec::new(), libraries: Vec::new(), network: Vec::new(), devices: Vec::new(), loaded: false, extras_loaded: false, _task: None, _drive_task: None, _volume_observer: None };
+            Self { drives: Vec::new(), cloud: Vec::new(), pinned: Vec::new(), recent: Vec::new(), loaded: false, extras_loaded: false, _task: None, _drive_task: None, _volume_observer: None };
         use futures::StreamExt;
         let (tx, mut rx) = futures::channel::mpsc::channel(1);
         let tx = std::sync::Mutex::new(tx);
@@ -284,9 +278,7 @@ impl Places {
                     })
                     .collect(),
             };
-            let libraries = rf_mac::libraries::list();
-            let network = rf_mac::network::network_shortcuts();
-            (pinned, libraries, network)
+            pinned
         });
         let extras = cx.background_spawn(async move {
             let recent = load_recent(14);
@@ -296,15 +288,13 @@ impl Places {
             (recent, load_cloud_and_wsl())
         });
         self._task = Some(cx.spawn(async move |this, cx| {
-            let (pinned, libraries, network) = work.await;
+            let pinned = work.await;
             // the names of the pinned folders and of the folders above them (the breadcrumb of a click on a pin), read off the UI
             // thread and not in the piece the sidebar waits for
             let pin_paths: Vec<PathBuf> = pinned.iter().flat_map(|p| crate::nav_touch::label_paths(&p.path)).collect();
             let pin_names = cx.background_spawn(async move { rf_mac::localized::warm(pin_paths) });
             let _ = this.update(cx, |p, cx| {
                 p.pinned = pinned;
-                p.libraries = libraries;
-                p.network = network;
                 p.loaded = true;
                 cx.notify();
             });
@@ -476,5 +466,15 @@ mod recent_tests {
                 PathBuf::from("/tmp/sys.txt"),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+impl Places {
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            drives: Vec::new(), cloud: Vec::new(), pinned: Vec::new(), recent: Vec::new(),
+            loaded: true, extras_loaded: true, _task: None, _drive_task: None, _volume_observer: None,
+        }
     }
 }

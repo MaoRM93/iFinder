@@ -449,7 +449,7 @@ impl Render for DiskUsageView {
                 .top(px(r.y))
                 .w(px(r.w))
                 .h(px(r.h))
-                .rounded(px(if r.w > 14. && r.h > 14. { 4. } else { 1.5 }))
+                .rounded(if r.w > 14. && r.h > 14. { crate::theme::RADIUS_THUMB } else { crate::theme::RADIUS_CHART })
                 .overflow_hidden()
                 .bg(base)
                 .when(is_dir && !head && !nested, |d| d.border_1().border_color(p.border))

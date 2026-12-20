@@ -1,4 +1,4 @@
-//! Window helpers GPUI does not expose, the macOS half of `rf-win::window`.
+//! Window helpers GPUI does not expose.
 //!
 //! GPUI owns its `NSWindow`s; the interface passes the address of the window's `NSView`
 //! (`raw_window_handle::AppKitWindowHandle`), and these functions reach the owning window
@@ -12,9 +12,9 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen, NSView, NSWindow};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
-use crate::HWND;
+use crate::WindowHandle;
 
-fn window(hwnd: HWND) -> Option<Retained<NSWindow>> {
+fn window(hwnd: WindowHandle) -> Option<Retained<NSWindow>> {
     if hwnd == 0 {
         return None;
     }
@@ -35,7 +35,7 @@ fn scale(window: &NSWindow) -> f64 {
 }
 
 /// The overlay toolbar uses client coordinates even when AppKit owns its mouse events.
-pub(crate) fn pointer_in_top_strip(hwnd: HWND, strip: i32) -> bool {
+pub(crate) fn pointer_in_top_strip(hwnd: WindowHandle, strip: i32) -> bool {
     let Some(window) = window(hwnd) else { return false };
     let Some(view) = window.contentView() else { return false };
     let at = view.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
@@ -56,7 +56,7 @@ fn is_maximized(window: &NSWindow) -> bool {
 
 /// The frame as `[left, top, right, bottom]` physical pixels (top-left origin), and whether
 /// the window fills the screen's visible frame.
-pub fn rect(hwnd: HWND) -> Option<([i32; 4], bool)> {
+pub fn rect(hwnd: WindowHandle) -> Option<([i32; 4], bool)> {
     let w = window(hwnd)?;
     let frame = w.frame();
     let s = scale(&w);
@@ -68,7 +68,7 @@ pub fn rect(hwnd: HWND) -> Option<([i32; 4], bool)> {
     Some(([l, t, r, b], is_maximized(&w)))
 }
 
-pub fn place(hwnd: HWND, r: [i32; 4]) {
+pub fn place(hwnd: WindowHandle, r: [i32; 4]) {
     let Some(w) = window(hwnd) else { return };
     let s = scale(&w);
     let Some(ph) = primary_height() else { return };
@@ -79,14 +79,14 @@ pub fn place(hwnd: HWND, r: [i32; 4]) {
 }
 
 /// Fills the screen's visible frame (the menu bar and Dock stay clear).
-pub fn maximize(hwnd: HWND) {
+pub fn maximize(hwnd: WindowHandle) {
     let Some(w) = window(hwnd) else { return };
     let Some(screen) = w.screen() else { return };
     w.setFrame_display(screen.visibleFrame(), true);
 }
 
-pub fn set_min_size(hwnd: HWND, size: Option<(u16, u16)>) {
-    static SAVED: OnceLock<Mutex<Vec<(HWND, NSSize)>>> = OnceLock::new();
+pub fn set_min_size(hwnd: WindowHandle, size: Option<(u16, u16)>) {
+    static SAVED: OnceLock<Mutex<Vec<(WindowHandle, NSSize)>>> = OnceLock::new();
     let saved = SAVED.get_or_init(|| Mutex::new(Vec::new()));
     let Some(w) = window(hwnd) else { return };
     let s = scale(&w);
@@ -108,13 +108,13 @@ pub fn set_min_size(hwnd: HWND, size: Option<(u16, u16)>) {
     }
 }
 
-pub fn set_topmost(hwnd: HWND, on: bool) -> anyhow::Result<()> {
+pub fn set_topmost(hwnd: WindowHandle, on: bool) -> anyhow::Result<()> {
     let Some(w) = window(hwnd) else { return Ok(()) };
     w.setLevel(if on { NSFloatingWindowLevel } else { NSNormalWindowLevel });
     Ok(())
 }
 
-pub fn is_topmost(hwnd: HWND) -> bool {
+pub fn is_topmost(hwnd: WindowHandle) -> bool {
     window(hwnd).map(|w| w.level() >= NSFloatingWindowLevel).unwrap_or(false)
 }
 
@@ -124,29 +124,25 @@ pub fn app_in_front() -> bool {
     MainThreadMarker::new().map(|mtm| NSApplication::sharedApplication(mtm).isActive()).unwrap_or(false)
 }
 
-pub fn set_app_id(_id: &str) {}
 
-pub fn set_dark_mode(_hwnd: HWND, _dark: bool) {}
 
-pub fn set_small_corners(_hwnd: HWND) {}
 
-pub fn set_round_corners(_hwnd: HWND) {}
 
-pub fn set_owner(_hwnd: HWND, _owner: HWND) {}
+pub fn set_owner(_hwnd: WindowHandle, _owner: WindowHandle) {}
 
-pub fn raise_above_owner(_hwnd: HWND) {}
+pub fn raise_above_owner(_hwnd: WindowHandle) {}
 
-pub fn enable(_hwnd: HWND) {}
+pub fn enable(_hwnd: WindowHandle) {}
 
-pub fn hand_foreground(_owner: HWND) {}
+pub fn hand_foreground(_owner: WindowHandle) {}
 
-pub fn bring_to_front(hwnd: HWND) {
+pub fn bring_to_front(hwnd: WindowHandle) {
     if let Some(w) = window(hwnd) {
         w.makeKeyAndOrderFront(None);
     }
 }
 
-pub fn bring_to_front_quietly(hwnd: HWND) {
+pub fn bring_to_front_quietly(hwnd: WindowHandle) {
     // `orderFrontRegardless` is the one ordering that also works for a window of an app that
     // is not active (DirectLook's preview over Brysk): it comes forward without taking the
     // keyboard, which stays in the file list so the arrow keys keep stepping the selection.
@@ -155,31 +151,31 @@ pub fn bring_to_front_quietly(hwnd: HWND) {
     }
 }
 
-pub fn is_foreground(_hwnd: HWND) -> bool {
+pub fn is_foreground(_hwnd: WindowHandle) -> bool {
     app_in_front()
 }
 
-pub fn screen_color(_hwnd: HWND, _x: i32, _y0: i32, _y1: i32) -> Option<[u8; 3]> {
+pub fn screen_color(_hwnd: WindowHandle, _x: i32, _y0: i32, _y1: i32) -> Option<[u8; 3]> {
     None
 }
 
-pub fn describe(hwnd: HWND) -> String {
+pub fn describe(hwnd: WindowHandle) -> String {
     window(hwnd).map(|w| w.title().to_string()).unwrap_or_default()
 }
 
-pub fn owner_of(_hwnd: HWND) -> HWND {
+pub fn owner_of(_hwnd: WindowHandle) -> WindowHandle {
     0
 }
 
-pub fn is_above(_a: HWND, _b: HWND) -> Option<bool> {
+pub fn is_above(_a: WindowHandle, _b: WindowHandle) -> Option<bool> {
     None
 }
 
-pub fn exists(hwnd: HWND) -> bool {
+pub fn exists(hwnd: WindowHandle) -> bool {
     window(hwnd).is_some()
 }
 
-pub fn foreground() -> HWND {
+pub fn foreground() -> WindowHandle {
     0
 }
 /// Developer aid: prints every NSWindow (frame, visibility, alpha, class) to stderr.

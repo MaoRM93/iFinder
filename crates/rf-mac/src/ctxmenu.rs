@@ -1,4 +1,4 @@
-//! Context menus, the macOS half of `rf-win::ctxmenu`.
+//! Context menus.
 //!
 //! The Windows version asks the shell for its menu and renders it with the app's own Fluent
 //! menu. macOS has no shell menu to ask: the app's own menu is shown (the same `ExtraItem`s the
@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::HWND;
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuOutcome {
@@ -51,34 +51,34 @@ pub struct ShellItem {
 }
 
 /// No shell menu on macOS: the app builds its own from the selection.
-pub fn build(_owner: HWND, _target: &ShellTarget, _extended: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
+pub fn build(_target: &ShellTarget, _extended: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
     Ok((0, Vec::new()))
 }
 
-pub fn invoke(_owner: HWND, _session: u64, _id: u32, _screen: (i32, i32)) -> anyhow::Result<MenuOutcome> {
+pub fn invoke(_session: u64, _id: u32, _screen: (i32, i32)) -> anyhow::Result<MenuOutcome> {
     Ok(MenuOutcome::Dismissed)
 }
 
 pub fn release(_session: u64) {}
 
-pub fn invoke_verb(_owner: HWND, _target: &ShellTarget, _verb: &str, _screen: (i32, i32)) -> anyhow::Result<()> {
+pub fn invoke_verb(_target: &ShellTarget, _verb: &str, _screen: (i32, i32)) -> anyhow::Result<()> {
     Ok(())
 }
 
 /// The app's own menu, drawn by the caller; nothing is shown from here.
-pub fn show_for_items(_owner: HWND, _items: &[PathBuf], _screen: (i32, i32), _extended: bool, _extra: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+pub fn show_for_items(_items: &[PathBuf], _screen: (i32, i32), _extended: bool, _extra: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
     Ok(MenuOutcome::Dismissed)
 }
 
-pub fn show_for_one(_owner: HWND, _item: &Path, _screen: (i32, i32), _extended: bool, _extra: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+pub fn show_for_one(_item: &Path, _screen: (i32, i32), _extended: bool, _extra: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
     Ok(MenuOutcome::Dismissed)
 }
 
-pub fn show_for_background(_owner: HWND, _dir: &Path, _screen: (i32, i32), _extended: bool, _extra: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+pub fn show_for_background(_dir: &Path, _screen: (i32, i32), _extended: bool, _extra: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
     Ok(MenuOutcome::Dismissed)
 }
 
-pub fn show_simple(_owner: HWND, _screen: (i32, i32), _items: &[ExtraItem]) -> Option<u32> {
+pub fn show_simple(_screen: (i32, i32), _items: &[ExtraItem]) -> Option<u32> {
     None
 }
 

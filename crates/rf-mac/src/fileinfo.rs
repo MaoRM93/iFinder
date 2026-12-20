@@ -1,4 +1,4 @@
-//! Facts for the Properties window, the macOS half of `rf-win::fileinfo`: times, size on disk,
+//! Facts for the Properties window: times, size on disk,
 //! xattrs (macOS' equivalent of alternate data streams) and the quarantine flag.
 
 use std::os::unix::fs::MetadataExt;

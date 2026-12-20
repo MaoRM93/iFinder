@@ -506,7 +506,7 @@ impl Glide {
 
 /// The capsule itself, `top` px from the top of the list's content, as wide as the content.
 pub fn highlight_capsule(top: f32, m: &Metrics, dark: bool) -> AnyElement {
-    div().absolute().left_0().right_0().top(px(top)).h(px(m.hl_h)).rounded_full().bg(highlight_fill(dark)).into_any_element()
+    div().absolute().left_0().right_0().top(px(top)).h(px(m.hl_h)).rounded(px(2.)).bg(highlight_fill(dark)).into_any_element()
 }
 
 #[cfg(test)]

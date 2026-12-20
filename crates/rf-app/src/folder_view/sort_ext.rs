@@ -106,13 +106,6 @@ pub(super) fn tag_table_in(store: &rf_core::tags::TagStore, folder: &Path) -> Ha
         .collect()
 }
 
-/// Whether the ranks of the key in force order the list now. A sort by a property column leaves
-/// the fixed key (`Tag`, `Path`) underneath unchanged and keeps its own order in the same place
-/// (the view's sort cache): while it is in force the ranks must not install theirs.
-pub(super) fn ranks_order_the_list(key: SortKey, property_sort_active: bool) -> bool {
-    key.needs_ranks() && !property_sort_active
-}
-
 /// The key a view keeps after it goes to another folder: a sort by path only means something where
 /// results from several folders are listed, so it ends in a plain folder.
 pub(super) fn key_after_reset(key: SortKey, results_from_many_folders: bool) -> SortKey {
@@ -187,7 +180,7 @@ impl FolderView {
 
     /// The key in force is a ranked one and nothing else (a property column) orders the list.
     fn sortx_wants(&self) -> bool {
-        ranks_order_the_list(self.sort.key, self.props.sort_active())
+        self.sort.key.needs_ranks()
     }
 
     /// The ranks made for exactly the entries now in the list, if there are such: what a patch of
@@ -211,7 +204,6 @@ impl FolderView {
             }
             return;
         }
-        // (a sort by a property column orders the list: the ranks are made when that ends)
         if !self.sortx_wants() {
             return;
         }
@@ -272,7 +264,6 @@ impl FolderView {
         }
         self.sortx.ranks = Some(Ranks { key, entries_gen, ranks: Arc::new(ranks) });
         self.sortx.carry = None;
-        // a property sort took over while the job ran: its order stays, the ranks wait for its end
         if !self.sortx_wants() {
             return;
         }
@@ -342,7 +333,7 @@ impl FolderView {
 
     /// A details header cell that sorts by `key` (the columns that did not sort before: tags, sync).
     pub(super) fn sortx_header(&self, id: &'static str, label: &'static str, width: f32, key: SortKey, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let active = self.sort.key == key && !self.props.sort_active();
+        let active = self.sort.key == key;
         let arrow = if self.sort.dir == SortDir::Asc { L::ChevronUp } else { L::ChevronDown };
         h_flex()
             .id(id)
@@ -358,7 +349,7 @@ impl FolderView {
             .hover(|s| s.bg(p.hover))
             .text_color(if active { p.text } else { p.text_secondary })
             .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label))
-            .when(active, |d| d.child(Icon::new(arrow).size(px(12.)).flex_shrink_0().text_color(p.text_secondary)))
+            .when(active, |d| d.child(self.sort_arrow(key, arrow, p)))
             .on_click(cx.listener(move |this, _, _, cx| this.set_sort(key, cx)))
             .relative()
     }
@@ -374,7 +365,7 @@ mod tests {
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
 
     // (not `use super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
-    use super::{Folders, SortOffers, key_after_reset, make_ranks, offers_for, ranks_order_the_list, tag_table, tag_table_in};
+    use super::{Folders, SortOffers, key_after_reset, make_ranks, offers_for, tag_table, tag_table_in};
 
     fn file(name: &str) -> Entry {
         Entry::new(name, EntryKind::File, 1, 1, 1, 0)
@@ -404,19 +395,6 @@ mod tests {
         assert_eq!(t.len(), 2);
     }
 
-    #[test]
-    fn a_property_sort_in_force_keeps_the_ranks_from_ordering_the_list() {
-        // a sort by a property column leaves Tag or Path as the fixed key underneath and keeps its own
-        // order in the view's sort cache: a finished tag or path job must not install its order then
-        assert!(ranks_order_the_list(SortKey::Tag, false));
-        assert!(ranks_order_the_list(SortKey::Path, false));
-        assert!(!ranks_order_the_list(SortKey::Tag, true));
-        assert!(!ranks_order_the_list(SortKey::Path, true));
-        // keys that need no ranks never do, property sort or not
-        for k in [SortKey::Name, SortKey::Modified, SortKey::Created, SortKey::Size, SortKey::Type, SortKey::Sync] {
-            assert!(!ranks_order_the_list(k, false) && !ranks_order_the_list(k, true), "{k:?}");
-        }
-    }
 
     #[test]
     fn a_sort_by_path_ends_in_a_plain_folder_and_nothing_else_changes() {

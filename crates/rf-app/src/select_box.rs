@@ -94,7 +94,7 @@ fn field(id: impl Into<SharedString>, p: &Palette, label: impl Into<SharedString
     } else if p.liquid {
         let dark = p.dark;
         (
-            base.px(px(14.)).rounded(px(height / 2.)).bg(liquid::dropdown_fill(dark, false)).hover(move |s| s.bg(liquid::dropdown_fill(dark, true))),
+            base.px(px(14.)).rounded_full().bg(liquid::dropdown_fill(dark, false)).hover(move |s| s.bg(liquid::dropdown_fill(dark, true))),
             L::ChevronDown,
         )
     } else {
@@ -164,7 +164,7 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, settings
     close_open(false, cx);
     let search = choices.len() > SEARCH_FROM;
     // opened from a window that shows glass (or from a popup that does): the liquid list on real glass
-    let settings_radius = settings_style.then(|| crate::native_glass::window_corner(window).max(theme::RADIUS));
+    let settings_radius = settings_style.then_some(crate::fluent_menu::MENU_CORNER);
     let liquid = !settings_style && crate::glass::liquid(crate::look::window::hwnd_of(window));
     let m = liquid::metrics(liquid);
     // wide enough for the longest label (estimated: the popup is sized before it is drawn); the leading tick column adds its width
@@ -202,24 +202,18 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, settings
         is_resizable: false,
         is_minimizable: false,
         // over glass the window is see-through and the glass engine draws behind it (the view paints its own fill until it does)
-        window_background: if settings_style { WindowBackgroundAppearance::Transparent } else { theme::popup_material(liquid) },
+        window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
     crate::native_glass::set_menu_open(window, true);
     let opened = cx.open_window(opts, move |w, cx| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(h) = w.window_handle() {
-            if let RawWindowHandle::Win32(h) = h.as_raw() {
-                rf_mac::window::set_dark_mode(h.hwnd.get(), dark);
-                crate::glass::keep_out_of_capture(h.hwnd.get());
-            }
-        }
+        crate::native_glass::menu_blur(w, crate::fluent_menu::MENU_CORNER, dark);
         cx.new(|cx| SelectView::new(key, choices, search, main, liquid.then_some(dark), settings_radius, w, cx))
     });
     match opened {
         Ok(h) => {
             // the app window keeps its active look while the popup has the keyboard
-            crate::gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::gpui_compat::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
             cx.default_global::<Host>().open = Some((h.into(), main));
         }
         Err(e) => {
@@ -232,7 +226,7 @@ fn open(key: SharedString, field: Bounds<Pixels>, choices: Vec<Choice>, settings
 /// Closes the open popup (if any), after the current update.
 fn close_open(reactivate: bool, cx: &mut App) {
     let Some((w, main)) = cx.default_global::<Host>().open.take() else { return };
-    crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+    crate::gpui_compat::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
     cx.defer(move |cx| {
         let _ = w.update(cx, |_, window, _| window.remove_window());
         let _ = main.update(cx, |_, window, _| {
@@ -437,7 +431,7 @@ impl Render for SelectView {
                 row.px(px(12.)).children(liquid::tick_cell(liquid::tick_slot(column, c.selected), p.text)).child(label)
             } else {
                 row.px_3()
-                    .rounded(self.settings_radius.map_or(px(4.), |radius| (radius - px(m.pad_x)).max(theme::RADIUS)))
+                    .rounded(px(2.))
                     .when(self.settings_radius.is_some() && c.selected, |d| d.bg(p.selection))
                     .when(pos == self.hl && (self.settings_radius.is_none() || !c.selected), |d| d.bg(p.hover))
                     .active(|s| s.bg(p.pressed))
@@ -456,7 +450,7 @@ impl Render for SelectView {
             .px(px(m.pad_x))
             .py(px(m.pad_y))
             .when_some(fill, |d, f| d.bg(f))
-            .when_some(self.settings_radius, |d, radius| d.rounded(radius).overflow_hidden())
+            .rounded(crate::fluent_menu::MENU_CORNER).overflow_hidden()
             .text_color(p.text)
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))

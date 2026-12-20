@@ -1,5 +1,5 @@
 //! Opening files and folders with the system's default application (or a named program), the
-//! macOS half of `rf-win::shell`.
+//! macOS half of `rf_mac::shell`.
 
 use std::path::{Path, PathBuf};
 
@@ -208,8 +208,6 @@ pub fn run_program(program: &Path, args: &str, cwd: Option<&Path>) -> Result<()>
     Ok(())
 }
 
-/// Windows-only: stops the OS from putting up a "this program stopped working" dialog.
-pub fn suppress_critical_error_dialogs() {}
 
 /// Shows `path` in the Finder with the item selected (`reveal in Finder`).
 pub fn reveal(path: &Path) -> Result<()> {

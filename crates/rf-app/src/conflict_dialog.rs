@@ -38,6 +38,11 @@ pub struct ConflictView {
 struct Host(Option<(AnyWindowHandle, Entity<ConflictView>, Option<FocusHandle>)>);
 impl Global for Host {}
 
+struct LeavingHost(Option<(AnyWindowHandle, Entity<ConflictView>, u64)>);
+impl Global for LeavingHost {}
+
+static EXIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Shows the dialog in `window` (or the active window, or any). No window: both are kept. The
 /// reply can be answered by something else too (the strip or card of the Status Center):
 /// whoever takes it first answers, and the other finds it gone.
@@ -60,6 +65,7 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
         let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl: 0, reply: r2, focus: cx.focus_handle() });
         window.focus(&view.read(cx).focus.clone(), cx);
         window.activate_window();
+        cx.set_global(LeavingHost(None));
         cx.set_global(Host(Some((window.window_handle(), view, restore))));
         window.refresh();
     });
@@ -87,11 +93,36 @@ pub fn current(window: &Window, cx: &App) -> Option<Entity<ConflictView>> {
     (*handle == window.window_handle()).then(|| view.clone())
 }
 
+pub fn leaving(window: &Window, cx: &App) -> Option<Entity<ConflictView>> {
+    let (handle, view, _) = cx.try_global::<LeavingHost>()?.0.as_ref()?;
+    (*handle == window.window_handle()).then(|| view.clone())
+}
+
 fn close(window: &mut Window, cx: &mut App) {
-    let Some(Some((_, _, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    let Some(Some((handle, view, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
     cx.set_global(Host(None));
     if let Some(f) = restore {
         window.focus(&f, cx);
+    }
+    if crate::motion::on() {
+        let serial = EXIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        cx.set_global(LeavingHost(Some((handle, view, serial))));
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(crate::motion::EXIT_MEDIUM).await;
+            let _ = cx.update(|cx| {
+                let clear = cx
+                    .try_global::<LeavingHost>()
+                    .and_then(|h| h.0.as_ref())
+                    .is_some_and(|(_, _, s)| *s == serial);
+                if clear {
+                    cx.set_global(LeavingHost(None));
+                    let _ = handle.update(cx, |_, w, _| w.refresh());
+                }
+            });
+        })
+        .detach();
+    } else {
+        cx.set_global(LeavingHost(None));
     }
     window.refresh();
 }
@@ -205,7 +236,7 @@ fn side(p: &Palette, title: &str, size: u64, is_dir: bool, time: Option<SystemTi
         .text_color(p.text_secondary)
         .child(div().w(px(56.)).flex_shrink_0().child(title.to_string()))
         .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(facts(size, is_dir, time)))
-        .when(newer, |d| d.child(div().flex_shrink_0().px_1().rounded(px(3.)).bg(p.hover).text_color(p.accent).child(t!("daha yeni"))))
+        .when(newer, |d| d.child(div().flex_shrink_0().px_1().rounded(crate::theme::RADIUS_THUMB).bg(p.hover).text_color(p.accent).child(t!("daha yeni"))))
 }
 
 fn newer_flags(c: &Conflict) -> (bool, bool) {
@@ -415,17 +446,35 @@ impl Render for ConflictView {
                 .child(button(&p, "cf-cancel", t!("İptal"), false).on_click(cx.listener(|v, _, window, cx| v.answer(None, window, cx))))
         };
 
-        div()
-            .id("conflict-layer")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
-            .track_focus(&self.focus)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.on_key(ev, window, cx)))
+        let me = cx.entity();
+        let leaving = cx
+            .try_global::<LeavingHost>()
+            .and_then(|h| h.0.as_ref())
+            .filter(|(_, v, _)| v == &me)
+            .map(|(_, _, serial)| *serial);
+        let backdrop = if leaving.is_some() {
+            div()
+                .id("conflict-layer-leaving")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(0., 0., 0., 0.35))
+        } else {
+            div()
+                .id("conflict-layer")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(0., 0., 0., 0.35))
+                .track_focus(&self.focus)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.on_key(ev, window, cx)))
+        };
+        backdrop
             .child(
                 v_flex()
                     .w(px(if self.each { 640. } else { 480. }))
@@ -449,9 +498,27 @@ impl Render for ConflictView {
                     .children(single)
                     .child(v_flex().min_h_0().flex_1().child(body))
                     .child(div().px_6().py_4().mt_3().bg(p.hover).border_t_1().border_color(p.divider).child(footer))
-                    .with_animation("conflict-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| {
-                        el.opacity(t).mt(px(10. * (1. - t)))
+                    .map(|card| {
+                        if leaving.is_some() || !crate::motion::on() {
+                            card.into_any_element()
+                        } else {
+                            card.with_animation("conflict-in", crate::motion::enter(crate::motion::MEDIUM), |el, t| {
+                                el.opacity(t).mt(px(10. * (1. - t)))
+                            })
+                            .into_any_element()
+                        }
                     }),
             )
+            .map(|layer| {
+                if let Some(serial) = leaving {
+                    layer
+                        .with_animation(("conflict-out", serial as usize), crate::motion::exit(crate::motion::EXIT_MEDIUM), |el, t| {
+                            el.opacity(1. - t).mt(px(4. * t))
+                        })
+                        .into_any_element()
+                } else {
+                    layer.into_any_element()
+                }
+            })
     }
 }

@@ -207,7 +207,7 @@ impl LookManager {
 
     pub fn run_and_close(cx: &mut App) {
         if let Some(p) = Self::current_path(cx) {
-            rf_mac::sta::run(move |_| {
+            rf_mac::platform::spawn_blocking(move || {
                 if let Err(e) = rf_mac::shell::open(&p) {
                     log::warn!("look run: {e:#}");
                 }

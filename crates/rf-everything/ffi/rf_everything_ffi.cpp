@@ -7,6 +7,10 @@
 #include "SearchEngine.h"
 #include "ServiceEngine.h"
 
+#include <unistd.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#endif
 #include <algorithm>
 #include <filesystem>
 #include <memory>
@@ -91,12 +95,29 @@ RfEverythingEngine* rf_me_create(
     return wrapper.release();
 }
 
+void rf_me_serve(RfEverythingEngine* handle, int fd) {
+    try {
+        auto* service = handle->service.get();
+        HttpServer server;
+        server.setPathExcluded([service](const std::string& p) { return service->isExcludedPath(p); });
+        server.setHasExcludedPaths([service] { return service->hasExcludedPaths(); });
+        server.serveOnce(fd, [service] { return service->safeEngine(); },
+                         [service] { return service->safeContentIndex(); });
+    } catch (...) {
+        ::close(fd);
+    }
+}
+
 void rf_me_destroy(RfEverythingEngine* handle) {
     if (!handle) return;
     if (handle->service) {
         handle->service->shutdown();
     }
     delete handle;
+#ifdef __APPLE__
+    // Returning the index to malloc alone leaves large empty regions resident.
+    malloc_zone_pressure_relief(nullptr, 0);
+#endif
 }
 
 void rf_me_set_excluded_paths(
@@ -155,6 +176,9 @@ int32_t rf_me_search(
     const char* query,
     uint32_t limit,
     bool use_trigram,
+    bool (*cancelled)(const void*),
+    bool (*accept)(const void*, const char*, const char*),
+    const void* filter_ctx,
     RfMeHitCb cb,
     void* ctx
 ) {
@@ -165,18 +189,24 @@ int32_t rf_me_search(
     std::string q(query);
     if (q.empty()) return 0;
 
-    uint32_t clamped = std::clamp<uint32_t>(limit, 1, 10000);
+    uint32_t clamped = std::clamp<uint32_t>(limit, 1, 50000);
     bool hasExcl = handle->service->hasExcludedPaths();
     QueryTimingInfo timing;
     // In low-memory mode trigram indices are omitted; NEON SIMD linear scan runs in <5ms.
     bool trigram = use_trigram && !engine->isLowMemoryMode();
-    auto indices = engine->query(q, hasExcl ? 0 : clamped, trigram, timing);
+    SearchEngine::QueryOptions options;
+    options.cancelled = [=] { return cancelled(filter_ctx); };
+    options.accept = [=](const std::string& name, const std::string& dir) {
+        auto path = SearchEngine::makeFullPath(dir, name);
+        return (!hasExcl || !handle->service->isExcludedPath(path)) && accept(filter_ctx, name.c_str(), path.c_str());
+    };
+    auto indices = engine->query(q, clamped, trigram, timing, 0, &options);
 
     int32_t emitted = 0;
     engine->forEachRecordWithPath(
         indices,
         [&](uint32_t /*idx*/, const FileRecord& r, const std::string& dirPath) {
-            if (static_cast<uint32_t>(emitted) >= clamped) return;
+            if (cancelled(filter_ctx)) return;
             std::string fullPath = SearchEngine::makeFullPath(dirPath, r.name);
             if (hasExcl && handle->service->isExcludedPath(fullPath)) return;
             cb(

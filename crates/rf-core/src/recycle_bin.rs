@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 /// How an item of the bin is told apart from the others: its path inside the bin's storage, lower-cased
-/// (the same key `rf_win::recycle` uses to find an item again).
+/// (the same key `rf_mac::recycle` uses to find an item again).
 pub fn key_of(parsing_path: &str) -> String {
     parsing_path.to_lowercase()
 }
@@ -348,7 +348,7 @@ fn parse_size(text: &str, capacity_mb: u64) -> Result<Option<u32>, Problem> {
     Ok(Some(n as u32))
 }
 
-/// Where the settings live. The real one reads and writes the registry (`rf_win::recycle_settings`); reading is harmless,
+/// Where the settings live. The real one reads and writes the registry (`rf_mac::recycle_settings`); reading is harmless,
 /// writing is only ever called by [`save`].
 pub trait BinSettingsStore {
     fn read(&self) -> anyhow::Result<BinSettings>;

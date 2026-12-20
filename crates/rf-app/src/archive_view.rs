@@ -50,7 +50,24 @@ pub fn may_be_archive_name(p: &Path) -> bool {
 
 // ---------- passwords (remembered for this session only, never written to disk) ----------
 
-static PASSWORDS: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+type CachedPassword = (zeroize::Zeroizing<String>, std::time::Instant);
+static PASSWORDS: Mutex<Option<HashMap<PathBuf, CachedPassword>>> = Mutex::new(None);
+const PASSWORD_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+pub fn expire_passwords(all: bool) {
+    let expired: Vec<_> = PASSWORDS.lock().unwrap().as_ref().into_iter().flat_map(|m| m.iter())
+        .filter(|(_, (_, last))| all || last.elapsed() >= PASSWORD_TTL)
+        .map(|(path, _)| path.clone()).collect();
+    for path in expired { set_password(&path, None); }
+    if all { clear_previews(None); }
+}
+
+fn clear_previews(archive: Option<&Path>) {
+    let mut cache = LOOK_COPIES.lock().unwrap();
+    if let Some(m) = cache.as_mut() {
+        m.retain(|(a, _, _), _| archive.is_some_and(|p| p != a));
+    }
+}
 
 pub fn set_password(archive: &Path, pw: Option<String>) {
     {
@@ -58,13 +75,14 @@ pub fn set_password(archive: &Path, pw: Option<String>) {
         let m = g.get_or_insert_with(HashMap::new);
         match pw {
             Some(p) => {
-                m.insert(archive.to_path_buf(), p);
+                m.insert(archive.to_path_buf(), (zeroize::Zeroizing::new(p), std::time::Instant::now()));
             }
             None => {
                 m.remove(archive);
             }
         }
     }
+    clear_previews(Some(archive));
     // a listing made without the password may be incomplete (7z hides even names)
     if let Some(c) = LISTINGS.lock().unwrap().as_mut() {
         c.remove(archive);
@@ -72,7 +90,12 @@ pub fn set_password(archive: &Path, pw: Option<String>) {
 }
 
 pub fn options(archive: &Path) -> rf_archive::Options {
-    rf_archive::Options { password: PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(archive).cloned()), ..Default::default() }
+    expire_passwords(false);
+    let password = PASSWORDS.lock().unwrap().as_mut().and_then(|m| m.get_mut(archive)).map(|(pw, last)| {
+        *last = std::time::Instant::now();
+        pw.to_string()
+    });
+    rf_archive::Options { password, ..Default::default() }
 }
 
 /// Prefix of a listing error that asks for the archive's password.
@@ -258,6 +281,7 @@ fn mtime_ms(p: &Path) -> i64 {
 }
 
 fn listing(archive: &Path) -> anyhow::Result<Listing> {
+    expire_passwords(false);
     let m = mtime_ms(archive);
     {
         let g = LISTINGS.lock().unwrap();
@@ -322,6 +346,14 @@ pub(crate) fn temp_root() -> PathBuf {
 /// returns where each one landed, in order. Only the selected members are decoded; paths that
 /// exist on disk pass through unchanged.
 pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
+    let (paths, dirs) = extract_guarded(paths, cancelled, progress)?;
+    // External apps and clipboard consumers may outlive this operation.
+    for dir in dirs { let _ = dir.keep(); }
+    Ok(paths)
+}
+
+fn extract_guarded(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress))
+    -> anyhow::Result<(Vec<PathBuf>, Vec<tempfile::TempDir>)> {
     let mut out: Vec<PathBuf> = paths.to_vec();
     // archive → (indexes into `paths`, inner paths)
     let mut groups: Vec<(PathBuf, Vec<usize>, Vec<PathBuf>)> = Vec::new();
@@ -338,28 +370,27 @@ pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: 
             None => groups.push((a, vec![i], vec![inner])),
         }
     }
-    static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut pending = Vec::new();
     for (archive, idx, inners) in groups {
-        let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
+        use std::os::unix::fs::DirBuilderExt;
+        let root = temp_root();
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root)?;
+        let guard = tempfile::Builder::new().prefix("extract-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in(&root)?;
+        let dir = guard.path().to_path_buf();
+        pending.push(guard);
+        use std::os::unix::fs::PermissionsExt;
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
-        if let Err(e) = rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
-        }
+        rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled)?;
         for (i, inner) in idx.into_iter().zip(inners) {
             let p = dir.join(&inner);
             if !p.exists() {
-                let _ = std::fs::remove_dir_all(&dir);
                 anyhow::bail!("{}: {}", t!("Arşivde bulunamadı"), inner.display());
             }
             out[i] = p;
         }
     }
-    Ok(out)
+    Ok((out, pending))
 }
 
 /// Deletes extraction folders older than two days (an app may still have a newer one open).
@@ -405,8 +436,8 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    rf_mac::sta::run(move |owner| {
-        if let Err(e) = rf_mac::clipboard::clear(owner) {
+    rf_mac::platform::spawn_blocking(move || {
+        if let Err(e) = rf_mac::clipboard::clear() {
             log::warn!("clipboard: {e:#}");
         }
         let _ = tx.send(rf_mac::clipboard::sequence());
@@ -426,8 +457,8 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
             return Ok(true);
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        rf_mac::sta::run(move |owner| {
-            let _ = tx.send(rf_mac::clipboard::set_files(owner, &real, rf_mac::fileops::Transfer::Copy));
+        rf_mac::platform::spawn_blocking(move || {
+            let _ = tx.send(rf_mac::clipboard::set_files(&real, rf_mac::fileops::Transfer::Copy));
         });
         rx.recv().map_err(|_| anyhow::anyhow!("pano"))??;
         Ok(true)
@@ -436,7 +467,8 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
 
 /// Copies extracted for DirectLook: (archive, mtime, inner) → file. Moving through an archive
 /// with the arrow keys must not extract the same member again and again.
-static LOOK_COPIES: Mutex<Option<HashMap<(PathBuf, i64, PathBuf), PathBuf>>> = Mutex::new(None);
+struct PreviewCopy { path: PathBuf, _owner: tempfile::TempDir }
+static LOOK_COPIES: Mutex<Option<HashMap<(PathBuf, i64, PathBuf), PreviewCopy>>> = Mutex::new(None);
 
 /// Members bigger than this are not extracted just because the selection passed over them.
 const LOOK_FOLLOW_MAX: u64 = 64 << 20;
@@ -463,25 +495,20 @@ pub fn look_send(path: PathBuf, size: u64, follow: bool) {
 /// A real file for an item inside an archive: extracted once (blocking), then reused while the
 /// archive is unchanged. `None` when it isn't in an archive or can't be extracted.
 pub fn real_copy(path: &Path) -> Option<PathBuf> {
+    expire_passwords(false);
     let (archive, inner) = split(path)?;
     let key = (archive.clone(), mtime_ms(&archive), inner);
-    if let Some(p) = LOOK_COPIES.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()).filter(|p| p.exists()) {
+    if let Some(p) = LOOK_COPIES.lock().unwrap().as_ref().and_then(|m| m.get(&key).map(|v| v.path.clone())).filter(|p| p.exists()) {
         return Some(p);
     }
-    match extract_items(&[path.to_path_buf()], &|| false, &mut |_| {}) {
-        Ok(mut v) => {
+    match extract_guarded(&[path.to_path_buf()], &|| false, &mut |_| {}) {
+        Ok((mut v, mut dirs)) => {
             let p = v.pop()?;
+            let owner = dirs.pop()?;
             let mut g = LOOK_COPIES.lock().unwrap();
             let m = g.get_or_insert_with(HashMap::new);
-            if m.len() >= 64 {
-                let old: Vec<PathBuf> = m.drain().map(|(_, p)| p).collect();
-                std::thread::spawn(move || {
-                    for p in old {
-                        let _ = std::fs::remove_file(&p);
-                    }
-                });
-            }
-            m.insert(key, p.clone());
+            if m.len() >= 64 { m.clear(); }
+            m.insert(key, PreviewCopy { path: p.clone(), _owner: owner });
             Some(p)
         }
         Err(e) => {

@@ -77,11 +77,17 @@ pub struct DialogView {
     /// Keyboard control: a button index, or `buttons.len()` for the optional checkbox.
     /// Starts on the main button; a text-input dialog starts in its input instead.
     keyed: Option<usize>,
+    show_key_focus: bool,
     _sub: Option<Subscription>,
 }
 
 struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>)>);
 impl Global for Host {}
+
+struct LeavingHost(Option<(AnyWindowHandle, Entity<DialogView>, u64)>);
+impl Global for LeavingHost {}
+
+static EXIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Shows a dialog. `input = Some(initial)` adds a text box (Enter = first Primary button).
 pub fn show(
@@ -120,6 +126,14 @@ pub fn show_with(
     show_inner(title, message, input, false, choices, Vec::new(), buttons, window, cx)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn show_checks(
+    title: impl Into<SharedString>, input: (String, String), checks: Vec<Check>,
+    buttons: Vec<Button>, window: &mut Window, cx: &mut App,
+) {
+    show_inner(title, None, Some(input), false, Vec::new(), checks, buttons, window, cx);
+}
+
 /// A notice with one optional, large checkbox.
 pub fn show_check(title: impl Into<SharedString>, message: Option<String>, check: Check, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
     show_inner(title, message, None, false, Vec::new(), vec![check], buttons, window, cx)
@@ -156,14 +170,6 @@ pub fn ask(title: impl Into<SharedString>, message: String, window: &mut Window,
 /// A dialog whose text box hides what is typed (passwords).
 pub fn show_secret(title: impl Into<SharedString>, message: Option<String>, placeholder: String, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
     show_inner(title, message, Some((String::new(), placeholder)), true, Vec::new(), Vec::new(), buttons, window, cx)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn show_checks(
-    title: impl Into<SharedString>, input: (String, String), checks: Vec<Check>,
-    buttons: Vec<Button>, window: &mut Window, cx: &mut App,
-) {
-    show_inner(title, None, Some(input), false, Vec::new(), checks, buttons, window, cx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,6 +227,7 @@ fn show_inner(
             buttons,
             focus: cx.focus_handle(),
             keyed,
+            show_key_focus: false,
             _sub: sub,
         }
     });
@@ -228,10 +235,13 @@ fn show_inner(
         Some(i) => i.update(cx, |s, cx| s.focus(window, cx)),
         None => window.focus(&view.read(cx).focus.clone(), cx),
     }
+    cx.set_global(LeavingHost(None));
     cx.set_global(Host(Some((window.window_handle(), view, restore))));
     window.refresh();
 }
 
+/// A dialog that shows the progress of a running operation: `render` draws its body, and the
+/// dialog closes itself as soon as `render` returns `None` (the operation ended).
 pub fn show_progress(
     title: &'static str, ops: &Entity<crate::status_center::Ops>, progress_job: Option<u64>,
     render: impl Fn(&crate::status_center::Ops, &Palette) -> Option<AnyElement> + 'static,
@@ -295,6 +305,9 @@ pub fn archive_choice_availability(available: impl Fn(usize) -> bool + 'static, 
     }
 }
 
+/// Marks the dialog as an extraction dialog whose folder field has a browse button; ticking
+/// the second check ("Extract directly to the current folder") fills the field with `path` and
+/// disables it, unticking restores what was typed before.
 pub fn direct_destination(path: std::path::PathBuf, window: &mut Window, cx: &mut App) {
     if let Some(view) = current(window, cx) {
         view.update(cx, |view, cx| {
@@ -309,11 +322,36 @@ pub fn current(window: &Window, cx: &App) -> Option<Entity<DialogView>> {
     (*handle == window.window_handle()).then(|| view.clone())
 }
 
+pub fn leaving(window: &Window, cx: &App) -> Option<Entity<DialogView>> {
+    let (handle, view, _) = cx.try_global::<LeavingHost>()?.0.as_ref()?;
+    (*handle == window.window_handle()).then(|| view.clone())
+}
+
 pub fn close(window: &mut Window, cx: &mut App) {
-    let Some(Some((_, _, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    let Some(Some((handle, view, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
     cx.set_global(Host(None));
     if let Some(f) = restore {
         window.focus(&f, cx);
+    }
+    if crate::motion::on() {
+        let serial = EXIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        cx.set_global(LeavingHost(Some((handle, view, serial))));
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(crate::motion::EXIT_MEDIUM).await;
+            let _ = cx.update(|cx| {
+                let clear = cx
+                    .try_global::<LeavingHost>()
+                    .and_then(|h| h.0.as_ref())
+                    .is_some_and(|(_, _, s)| *s == serial);
+                if clear {
+                    cx.set_global(LeavingHost(None));
+                    let _ = handle.update(cx, |_, w, _| w.refresh());
+                }
+            });
+        })
+        .detach();
+    } else {
+        cx.set_global(LeavingHost(None));
     }
     window.refresh();
 }
@@ -397,6 +435,7 @@ impl DialogView {
             return;
         }
         self.keyed = Some(next_button(self.keyed, step, n));
+        self.show_key_focus = true;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -414,7 +453,7 @@ impl DialogView {
 impl Render for DialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        let mut buttons = h_flex().gap_2().when(self.update_notes.is_none(), |row| row.justify_end());
+        let mut buttons = h_flex().w_full().gap_2().when(self.buttons.len() == 1 || self.update_notes.is_none(), |row| row.justify_end());
         for (ix, b) in self.buttons.iter().enumerate() {
             let archive_liquid = p.liquid && self.archive_fields.is_some();
             let (bg, fg) = match b.kind {
@@ -422,13 +461,11 @@ impl Render for DialogView {
                 Kind::Danger => (p.danger, p.accent_text),
                 Kind::Normal => (p.hover, p.text),
             };
-            let keyed = self.keyed == Some(ix);
+            let keyed = self.show_key_focus && self.keyed == Some(ix);
             buttons = buttons.child(
                 div()
                     .id(("dlg-btn", ix))
-                    // the keyboard's button: a ring in the text's colour around it, outside its own fill
-                    .when(keyed && self.update_notes.is_none(), |d| d.border_2().border_color(p.text))
-                    .when(keyed && self.update_notes.is_some(), |d| d.border_1().border_color(p.accent))
+                    .when(keyed, |d| d.border_2().border_color(if b.kind == Kind::Normal { p.accent } else { p.accent_text }))
                     .min_w(px(96.))
                     .h(px(32.))
                     .px_4()
@@ -472,16 +509,16 @@ impl Render for DialogView {
                         let path = destination.borrow().to_string_lossy().into_owned();
                         choice_rows.push(v_flex().gap_1()
                             .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::tx("", "Save")))
-                            .child(h_flex().id("choose-archive-destination").gap_2().px_3().h(px(32.))
+                            .child(h_flex().id("choose-archive-destination").items_center().gap_2().px_3().h(px(32.))
                                 .rounded(if p.liquid { px(16.) } else { theme::RADIUS_SM })
                                 .bg(p.hover).hover(|style| style.bg(p.pressed)).cursor_pointer()
                                 .child(div().flex_1().min_w_0().truncate().child(path))
-                                .child("…")
+                                .child(crate::material_icons::render(gpui_kit::assets::IconName::FolderOpen, px(16.), p.text_secondary))
                                 .on_click(move |_, _, cx| {
                                     let (tx, rx) = futures::channel::oneshot::channel();
                                     let title = crate::i18n::tx("", "Choose save location");
-                                    rf_mac::sta::run(move |owner| {
-                                        let _ = tx.send(rf_mac::dialogs::pick(owner, title, rf_mac::dialogs::Pick::Folder));
+                                    rf_mac::platform::spawn_blocking(move || {
+                                        let _ = tx.send(rf_mac::dialogs::pick(title, rf_mac::dialogs::Pick::Folder));
                                     });
                                     let (directory, view) = (directory.clone(), view.clone());
                                     cx.spawn(async move |cx| {
@@ -494,8 +531,13 @@ impl Render for DialogView {
                                     }).detach();
                                 })));
                     }
-                    choice_rows.push(v_flex().child(div().id("archive-advanced").cursor_pointer()
-                        .child(format!("{} {}", if self.advanced { "▾" } else { "▸" }, crate::i18n::tx("", "Advanced settings")))
+                    choice_rows.push(v_flex().child(h_flex().id("archive-advanced").items_center().gap_1().cursor_pointer()
+                        .child(crate::material_icons::render(
+                            if self.advanced { gpui_kit::assets::IconName::ChevronDown } else { gpui_kit::assets::IconName::ChevronRight },
+                            px(15.),
+                            p.text_secondary,
+                        ))
+                        .child(crate::i18n::tx("", "Advanced settings"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.advanced = !this.advanced;
                             cx.notify();
@@ -543,7 +585,7 @@ impl Render for DialogView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.))
+                        .rounded(crate::theme::RADIUS_THUMB)
                         .text_sm()
                         .when(on, |d| d.bg(p.card_bg).shadow_sm().font_weight(FontWeight::MEDIUM))
                         .when(!on, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
@@ -568,7 +610,7 @@ impl Render for DialogView {
             h_flex().id(("dlg-check", i)).h(px(30.)).gap_2().items_center().cursor_pointer()
                 .role(Role::CheckBox).aria_label(check.label.clone()).aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .when(keyed, |d| d.aria_active_descendant())
-                .child(div().size(px(16.)).flex_shrink_0().rounded(px(3.)).border_1()
+                .child(div().size(px(16.)).flex_shrink_0().rounded(crate::theme::RADIUS_THUMB).border_1()
                     .border_color(if keyed { p.text } else if on { p.accent } else { p.text_secondary })
                     .bg(if on { p.accent } else { p.content_bg }).flex().items_center().justify_center()
                     .when(on, |d| d.child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Check).size(px(12.)).text_color(p.accent_text))))
@@ -583,53 +625,71 @@ impl Render for DialogView {
                     let _ = me.update(cx, |this, cx| this.press(this.buttons.len() + i, window, cx));
                 })
         });
-        div()
-            .id("dialog-layer")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.35))
-            .track_focus(&self.focus)
-            .key_context(crate::actions::DIALOG_CTX)
-            .on_action(cx.listener(|this, _: &crate::actions::DialogNext, window, cx| this.step(1, window, cx)))
-            .on_action(cx.listener(|this, _: &crate::actions::DialogPrev, window, cx| this.step(-1, window, cx)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                // (the text box keeps its own keys while it has the keyboard)
-                let in_box = this.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
-                match ev.keystroke.key.as_str() {
-                    "escape" => {
-                        #[cfg(target_os = "macos")]
-                        if let Some(job) = &this.download { job.cancelled.store(true, std::sync::atomic::Ordering::Relaxed); }
-                        if let Some(id) = this.progress_job {
-                            crate::status_center::minimize_archive_progress(id, cx);
+        let me = cx.entity();
+        let leaving = cx
+            .try_global::<LeavingHost>()
+            .and_then(|h| h.0.as_ref())
+            .filter(|(_, v, _)| v == &me)
+            .map(|(_, _, serial)| *serial);
+        let backdrop = if leaving.is_some() {
+            div()
+                .id("dialog-layer-leaving")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(0., 0., 0., 0.35))
+        } else {
+            div()
+                .id("dialog-layer")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(0., 0., 0., 0.35))
+                .track_focus(&self.focus)
+                .key_context(crate::actions::DIALOG_CTX)
+                .on_action(cx.listener(|this, _: &crate::actions::DialogNext, window, cx| this.step(1, window, cx)))
+                .on_action(cx.listener(|this, _: &crate::actions::DialogPrev, window, cx| this.step(-1, window, cx)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    // (the text box keeps its own keys while it has the keyboard)
+                    let in_box = this.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
+                    match ev.keystroke.key.as_str() {
+                        "escape" => {
+                            #[cfg(target_os = "macos")]
+                            if let Some(job) = &this.download { job.cancelled.store(true, std::sync::atomic::Ordering::Relaxed); }
+                            if let Some(id) = this.progress_job {
+                                crate::status_center::minimize_archive_progress(id, cx);
+                            }
+                            close(window, cx);
+                            cx.stop_propagation();
                         }
-                        close(window, cx);
-                        cx.stop_propagation();
-                    }
-                    "left" | "up" if !in_box => {
-                        this.step(-1, window, cx);
-                        cx.stop_propagation();
-                    }
-                    "right" | "down" if !in_box => {
-                        this.step(1, window, cx);
-                        cx.stop_propagation();
-                    }
-                    // (not a HELD Enter: the press that asked the question, still down, must not answer it)
-                    "enter" | "space" if !in_box && !ev.is_held => {
-                        match this.keyed {
-                            Some(ix) => this.press(ix, window, cx),
-                            None if ev.keystroke.key == "enter" => this.press_primary(window, cx),
-                            None => {}
+                        "left" | "up" if !in_box => {
+                            this.step(-1, window, cx);
+                            cx.stop_propagation();
                         }
-                        cx.stop_propagation();
+                        "right" | "down" if !in_box => {
+                            this.step(1, window, cx);
+                            cx.stop_propagation();
+                        }
+                        // (not a HELD Enter: the press that asked the question, still down, must not answer it)
+                        "enter" | "space" if !in_box && !ev.is_held => {
+                            match this.keyed {
+                                Some(ix) => this.press(ix, window, cx),
+                                None if ev.keystroke.key == "enter" => this.press_primary(window, cx),
+                                None => {}
+                            }
+                            cx.stop_propagation();
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            }))
+                }))
+        };
+        backdrop
             .child(
                 v_flex()
                     .w(if self.progress_job.is_some() { px(400.) } else if self.archive_fields.is_some() || self.progress.is_some() { px(520.) } else { px(440.) })
@@ -691,8 +751,8 @@ impl Render for DialogView {
                                                     let view = cx.entity().downgrade();
                                                     let (tx, rx) = futures::channel::oneshot::channel();
                                                     let title = crate::i18n::tx("", "Choose save location");
-                                                    rf_mac::sta::run(move |owner| {
-                                                        let _ = tx.send(rf_mac::dialogs::pick(owner, title, rf_mac::dialogs::Pick::Folder));
+                                                    rf_mac::platform::spawn_blocking(move || {
+                                                        let _ = tx.send(rf_mac::dialogs::pick(title, rf_mac::dialogs::Pick::Folder));
                                                     });
                                                     cx.spawn(async move |_, cx| {
                                                         let Ok(Some(path)) = rx.await else { return };
@@ -717,10 +777,28 @@ impl Render for DialogView {
                             .children(checks),
                     )
                     .when(self.progress.is_none(), |d| d.child(div().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(buttons)))
-                    .with_animation("dialog-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| {
-                        el.opacity(t).mt(px(10. * (1. - t)))
+                    .map(|card| {
+                        if leaving.is_some() || !crate::motion::on() {
+                            card.into_any_element()
+                        } else {
+                            card.with_animation("dialog-in", crate::motion::enter(crate::motion::MEDIUM), |el, t| {
+                                el.opacity(t).mt(px(10. * (1. - t)))
+                            })
+                            .into_any_element()
+                        }
                     }),
             )
+            .map(|layer| {
+                if let Some(serial) = leaving {
+                    layer
+                        .with_animation(("dialog-out", serial as usize), crate::motion::exit(crate::motion::EXIT_MEDIUM), |el, t| {
+                            el.opacity(1. - t).mt(px(4. * t))
+                        })
+                        .into_any_element()
+                } else {
+                    layer.into_any_element()
+                }
+            })
     }
 }
 

@@ -1,4 +1,4 @@
-//! "Show disk usage": a tree of what takes the space, the macOS half of `rf-win::diskusage`.
+//! "Show disk usage": a tree of what takes the space.
 //!
 //! The walk is a plain recursive `readdir` on a background thread (Windows uses a parallel
 //! `FindFirstFileEx` walk). The finished tree keeps names, sizes and parent ids and answers the

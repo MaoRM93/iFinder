@@ -55,6 +55,9 @@ pub struct OpState {
     /// Its card is folded to a one-line pill.
     collapsed: bool,
     minimized_progress: bool,
+    /// Work the user did not ask to watch (ejecting a disk, opening with an app): it still runs
+    /// and is listed in the Status Center, but never raises the strip, a card, the ring or a notification.
+    quiet: bool,
     /// Names that already exist, waiting for an answer.
     question: Option<Question>,
     /// A folder the finished card offers to open.
@@ -100,6 +103,7 @@ impl OpState {
             dismissed: false,
             collapsed: false,
             minimized_progress: false,
+            quiet: false,
             question: None,
             open_dest: None,
             undo_mark: None,
@@ -147,8 +151,8 @@ pub struct Glance {
 }
 
 fn glance_of(ops: &[OpState]) -> Glance {
-    let running = ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.title.clone(), (o.total > 0).then(|| (u64::from(o.done) * 100 / u64::from(o.total)).min(100) as u32)));
-    let failed = ops.iter().rev().find_map(|o| match &o.phase {
+    let running = ops.iter().rev().filter(|o| !o.quiet).find(|o| o.phase == OpPhase::Running).map(|o| (o.title.clone(), (o.total > 0).then(|| (u64::from(o.done) * 100 / u64::from(o.total)).min(100) as u32)));
+    let failed = ops.iter().rev().filter(|o| !o.quiet).find_map(|o| match &o.phase {
         OpPhase::Failed(why) => Some((o.id, why.clone())),
         _ => None,
     });
@@ -219,30 +223,25 @@ impl Ops {
         self.ops.iter().filter(|o| o.phase == OpPhase::Running).count()
     }
 
+    /// Running operations the button's ring, pulse and wake-up follow: quiet work (ejecting a disk,
+    /// opening with an app) leaves them all alone.
+    fn running_visible(&self) -> usize {
+        self.ops.iter().filter(|o| o.phase == OpPhase::Running && !o.quiet).count()
+    }
+
+    /// Whether operation `id` is quiet (see [`OpState::quiet`]); its end raises no notification.
+    pub(crate) fn is_quiet(&self, id: u64) -> bool {
+        self.ops.iter().any(|o| o.id == id && o.quiet)
+    }
+
     /// For a window that has no Status Center button of its own (the desktop): the newest running operation and the newest failure.
     pub fn glance(&self) -> Glance {
         glance_of(&self.ops)
     }
 
-    /// What the taskbar buttons show: the running operations' progress, yellow when all are
-    /// paused, red while a failure is unseen.
-    fn taskbar(&self) -> rf_mac::taskbar_progress::State {
-        use rf_mac::taskbar_progress::State;
-        let run: Vec<&OpState> = self.ops.iter().filter(|o| o.phase == OpPhase::Running).collect();
-        let Some(v) = self.overall() else { return State::None };
-        if run.iter().all(|o| o.total == 0) {
-            State::Busy
-        } else if self.unseen_failure {
-            State::Error(v)
-        } else if run.iter().all(|o| o.paused.load(Ordering::Relaxed)) {
-            State::Paused(v)
-        } else {
-            State::Normal(v)
-        }
-    }
 
     fn overall(&self) -> Option<f32> {
-        let run: Vec<&OpState> = self.ops.iter().filter(|o| o.phase == OpPhase::Running).collect();
+        let run: Vec<&OpState> = self.ops.iter().filter(|o| o.phase == OpPhase::Running && !o.quiet).collect();
         if run.is_empty() {
             return None;
         }
@@ -252,7 +251,10 @@ impl Ops {
 
     /// An operation was added: the attention pulse, and a new run begins when nothing ran before.
     /// True when the caller must start the once-a-second wake-up (none runs yet).
-    fn began(&mut self) -> bool {
+    fn began(&mut self, quiet: bool) -> bool {
+        if quiet {
+            return false;
+        }
         self.busy_since.get_or_insert_with(Instant::now);
         self.all_done = None;
         self.pulse_now();
@@ -262,14 +264,14 @@ impl Ops {
     /// Something runs that is not waiting: its speed and time left change by the clock, not only
     /// by progress reports (a disk that stops answering sends none).
     fn wants_tick(&self) -> bool {
-        self.ops.iter().any(|o| o.phase == OpPhase::Running && !o.paused.load(Ordering::Relaxed))
+        self.ops.iter().any(|o| o.phase == OpPhase::Running && !o.quiet && !o.paused.load(Ordering::Relaxed))
     }
 
     /// An operation ended. When it was the last one of a run long enough to be noticed, the ring
     /// closes and fades and the button pulses once; a run that was over before anyone could see
     /// it leaves nothing behind.
     fn ended_one(&mut self) {
-        if self.running() > 0 {
+        if self.running_visible() > 0 {
             return;
         }
         let long = self.busy_since.take().is_some_and(|t| t.elapsed() >= Duration::from_millis(xfer::CARD_APPEAR_MS));
@@ -288,8 +290,8 @@ impl Ops {
     /// What the button's ring and pulse need: (something runs, the overall progress when any
     /// total is known, how long since the last run ended, the pulse's id and age in ms).
     fn ring_state(&self) -> RingState {
-        let running = self.running() > 0;
-        let known = self.ops.iter().any(|o| o.phase == OpPhase::Running && o.total > 0);
+        let running = self.running_visible() > 0;
+        let known = self.ops.iter().any(|o| o.phase == OpPhase::Running && !o.quiet && o.total > 0);
         RingState {
             running,
             fraction: if known { self.overall() } else { None },
@@ -308,6 +310,7 @@ impl Ops {
     pub(crate) fn views(&self) -> Vec<OpView> {
         self.ops
             .iter()
+            .filter(|o| !o.quiet)
             .filter(|o| match &o.phase {
                 OpPhase::Running => true,
                 OpPhase::Failed(_) => !o.dismissed,
@@ -442,8 +445,6 @@ pub(crate) struct OpView {
     /// Bytes done and in all, when the engine counts them.
     pub bytes: Option<(u64, u64)>,
     pub pace: Pace,
-    /// The last minute's speed, 0 ..= 1 a bar.
-    pub bars: Vec<f32>,
     pub paused: bool,
     /// Names waiting for an answer: how many.
     pub question: Option<usize>,
@@ -481,7 +482,6 @@ impl OpState {
             frac: (self.total > 0).then(|| (self.done as f32 / self.total as f32).clamp(0.0, 1.0)),
             bytes: (b.1 > 0).then_some(b),
             pace,
-            bars: if stage == Stage::Running { self.stats.bars(self.secs()) } else { Vec::new() },
             paused,
             question,
             stage,
@@ -517,7 +517,7 @@ fn keep_ticking(cx: &mut App, ops: &Entity<Ops>) {
         loop {
             cx.background_executor().timer(Duration::from_millis(TICK_MS)).await;
             let go = ops.update(cx, |o, cx| {
-                if o.running() == 0 {
+                if o.running_visible() == 0 {
                     o.ticking = false;
                     return false;
                 }
@@ -534,13 +534,24 @@ fn keep_ticking(cx: &mut App, ops: &Entity<Ops>) {
     .detach();
 }
 
-/// Starts a tracked operation. `work` runs on a new thread with COM initialized.
+/// Starts a tracked operation on a worker thread.
 pub fn start(
     cx: &mut App,
     title: String,
     work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static,
 ) {
     start_with(cx, title, work, None)
+}
+
+/// Like [`start`], for work the user does not ask to watch: ejecting a disk, opening files with
+/// an app. It runs in the Status Center's list and counts as running, but never raises the
+/// strip, a card, the button's ring or a notification; its failure is kept unseen like any other.
+pub fn start_quiet(
+    cx: &mut App,
+    title: String,
+    work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static,
+) {
+    start_with_quiet(cx, title, work, None, true);
 }
 
 /// Called on the UI thread when the operation ends; `true` = it succeeded.
@@ -556,13 +567,23 @@ pub fn start_with(
     start_with_id(cx, title, work, on_done);
 }
 
-/// [`start_with`] giving the operation's id (0 when there is no Status Center), for
-/// [`set_result`].
-pub fn start_with_id(
+fn start_with_id(
     cx: &mut App,
     title: String,
     work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static,
     on_done: Option<OnDone>,
+) -> u64 {
+    start_with_quiet(cx, title, work, on_done, false)
+}
+
+/// [`start_with`] giving the operation's id (0 when there is no Status Center), for
+/// [`set_result`].
+fn start_with_quiet(
+    cx: &mut App,
+    title: String,
+    work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static,
+    on_done: Option<OnDone>,
+    quiet: bool,
 ) -> u64 {
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return 0 };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -574,8 +595,10 @@ pub fn start_with_id(
     let (id, tick) = entity.update(cx, |ops, cx| {
         let id = ops.next;
         ops.next += 1;
-        ops.ops.push(OpState::new(id, title, cancel.clone(), paused.clone(), bytes.clone()));
-        let tick = ops.began();
+        let mut op = OpState::new(id, title, cancel.clone(), paused.clone(), bytes.clone());
+        op.quiet = quiet;
+        ops.ops.push(op);
+        let tick = ops.began(quiet);
         // ring pictures an earlier colour left behind are given back to the toolkit now and then (see `transfer_view::release_retired`)
         crate::transfer_view::release_retired(cx);
         cx.notify();
@@ -585,8 +608,10 @@ pub fn start_with_id(
         keep_ticking(cx, &entity);
     }
     // the card is due once the operation has run a moment, the attention pulse is over a moment after it began
-    notify_in(cx, &entity, xfer::CARD_APPEAR_MS + 50);
-    notify_in(cx, &entity, xfer::PULSE_MS + 50);
+    if !quiet {
+        notify_in(cx, &entity, xfer::CARD_APPEAR_MS + 50);
+        notify_in(cx, &entity, xfer::PULSE_MS + 50);
+    }
 
     let ptx = tx.clone();
     let asking_cancel = cancel.clone();
@@ -606,6 +631,16 @@ pub fn start_with_id(
     tracker.bytes = bytes;
     let atx = tx.clone();
     tracker.ask = Some(Box::new(move |list| {
+        if let [item] = list {
+            use rf_mac::fastcopy::Resolve;
+            unsafe extern "C" { fn ifinder_copy_conflict(path: *const std::ffi::c_char) -> u8; }
+            let path = std::ffi::CString::new(item.dst.as_os_str().as_encoded_bytes()).ok()?;
+            return match unsafe { ifinder_copy_conflict(path.as_ptr()) } {
+                1 => Some(vec![Resolve::KeepBoth]),
+                2 => Some(vec![Resolve::Replace]),
+                _ => None,
+            };
+        }
         let (rtx, rrx) = std::sync::mpsc::channel();
         atx.unbounded_send(Ev::Ask(list.to_vec(), rtx)).ok()?;
         // no reply (the dialog went away) or the operation cancelled meanwhile = cancel
@@ -708,9 +743,11 @@ pub fn start_with_id(
                 ended = true;
                 // the result card goes away by itself, and the ring and the pulse after the last one: wake the windows up then
                 cx.update(|cx| {
-                    notify_in(cx, &entity, xfer::CARD_CANCELLED_MS + 100);
-                    notify_in(cx, &entity, xfer::CARD_DONE_MS + 100);
-                    notify_in(cx, &entity, xfer::RING_FADE_MS + 100);
+                    if !entity.read(cx).is_quiet(id) {
+                        notify_in(cx, &entity, xfer::CARD_CANCELLED_MS + 100);
+                        notify_in(cx, &entity, xfer::CARD_DONE_MS + 100);
+                        notify_in(cx, &entity, xfer::RING_FADE_MS + 100);
+                    }
                 });
                 break;
             }
@@ -766,6 +803,12 @@ fn short(p: &Path) -> String {
     rf_core::history::display_name(p)
 }
 
+pub fn transfer_drop(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
+    let export = rf_mac::dnd::needs_export_copy(&sources);
+    let kind = rf_mac::dnd::default_transfer(&sources, &dest, export || rf_mac::input::alt_down(), rf_mac::input::cmd_down());
+    transfer_inner(cx, kind, sources, dest, true, export, None);
+}
+
 /// Copy/move with progress in the Status Center.
 pub fn transfer(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
     transfer_ex(cx, kind, sources, dest, true)
@@ -774,57 +817,13 @@ pub fn transfer(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, 
 /// Like [`transfer`], then `after` on the UI thread with the items that arrived at the top of
 /// `dest` (new copies, merged folders), e.g. to select them.
 pub fn transfer_then(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
-    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)));
+    transfer_inner(cx, kind, sources, dest, true, false, Some(Box::new(after)));
 }
 
-/// Pastes the clipboard's VIRTUAL files into `dest`: files that exist only in the program that copied them, which hands their bytes
-/// over while they are written (`rf_mac::vfiles`, which says what is written and what never is). A tracked operation like a copy:
-/// its progress is in bytes when the source told the sizes and in files when it did not, and it can be cancelled. Then `after` on
-/// the UI thread with the top-level items that arrived. Not into an archive.
-pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
-    if crate::archive_view::split(&dest).is_some() {
-        return;
-    }
-    let title = format!("{}: {}", t!("Yapıştırılıyor"), short(&dest));
-    let unread = t!("Kaynaktan okunamadı").to_string();
-    let arrived = Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
-    let out = arrived.clone();
-    let arrived_dest = dest.clone();
-    start_with(
-        cx,
-        title,
-        move |t| {
-            let got = rf_mac::vfiles::paste_clipboard(
-                &dest,
-                &mut |p| {
-                    let current = p.current.map(str::to_string);
-                    if p.bytes.1 > 0 {
-                        t.bytes.set(p.bytes.0, p.bytes.1);
-                        (t.on_progress)(1000, (u128::from(p.bytes.0.min(p.bytes.1)) * 1000 / u128::from(p.bytes.1)) as u32, current);
-                    } else {
-                        (t.on_progress)(p.files.1.max(1) as u32, p.files.0 as u32, current);
-                    }
-                },
-                &t.cancel,
-            )?;
-            *out.lock().unwrap_or_else(|e| e.into_inner()) = got.arrived;
-            if got.failed > 0 {
-                anyhow::bail!("{unread} ({}): {}", got.failed, got.first_error.unwrap_or_default());
-            }
-            Ok(!got.cancelled)
-        },
-        Some(Box::new(move |_, cx| {
-            let list = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
-            let names: Vec<String> = list.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
-            crate::workspace::select_in_open_views(&arrived_dest, &names, cx);
-            after(list, cx)
-        })),
-    );
-}
 
 /// `record = false` for undo/redo replays (they must not land on the undo stack again).
 pub fn transfer_ex(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, record: bool) {
-    transfer_inner(cx, kind, sources, dest, record, None);
+    transfer_inner(cx, kind, sources, dest, record, false, None);
 }
 
 #[allow(clippy::type_complexity)]
@@ -834,6 +833,7 @@ fn transfer_inner(
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
     record: bool,
+    export: bool,
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
 ) {
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
@@ -849,10 +849,13 @@ fn transfer_inner(
     let s = cx.global::<crate::settings::Settings>();
     let (fast, verify, limit) = (s.fast_file_ops, s.copy_verify.engine(), u64::from(s.copy_speed_limit) << 20);
     let arrived = Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
+    let moved = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let completed_moves = moved.clone();
     let landed = arrived.clone();
     let top = dest.clone();
     let arrived_dest = dest.clone();
     let on_done: Option<OnDone> = Some(Box::new(move |_, cx: &mut App| {
+        crate::workspace::recent_changes(std::mem::take(&mut *completed_moves.lock().unwrap()), cx);
         let list = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
         let names: Vec<String> = list.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
         crate::workspace::select_in_open_views(&arrived_dest, &names, cx);
@@ -871,6 +874,14 @@ fn transfer_inner(
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
     let id = start_with_id(cx, title, move |t| {
+        if export {
+            // WeChat may finish exporting after the drop callback returns.
+            for delay in [25, 50, 100, 200, 400, 500] {
+                if t.cancel.load(Ordering::Relaxed) { return Ok(false); }
+                if sources.iter().all(|p| p.try_exists().unwrap_or(true)) { break; }
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+        }
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
@@ -882,13 +893,17 @@ fn transfer_inner(
         let pairs = t.results.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // what now sits directly in the destination: the new item, or the folder a merge went into
         let mut tops: Vec<std::path::PathBuf> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for (_, dst) in &pairs {
             if let Some(first) = dst.strip_prefix(&top).ok().and_then(|rel| rel.components().next()) {
                 let p = top.join(first);
-                if !tops.contains(&p) {
+                if seen.insert(first.as_os_str()) {
                     tops.push(p);
                 }
             }
+        }
+        if kind == Transfer::Move {
+            *moved.lock().unwrap() = pairs.iter().map(|(a,b)| (a.clone(), Some(b.clone()))).collect();
         }
         *landed.lock().unwrap_or_else(|e| e.into_inner()) = tops;
         if record && !pairs.is_empty() {
@@ -1049,22 +1064,22 @@ fn archive_job_dialog(cx: &mut App, id: u64, file: Option<Arc<parking_lot::Mutex
                 if op.phase != OpPhase::Running { return None; }
                 let row = |fraction: Option<f32>, eta: Option<f64>| {
                     let width = fraction.unwrap_or(0.).clamp(0., 1.);
-                    let eta = eta.filter(|s| s.is_finite() && *s >= 0.).map(|s| {
-                        let secs = s.ceil() as u64;
-                        format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
-                    }).unwrap_or_else(|| "--:--:--".into());
+                    let eta = eta.filter(|s| s.is_finite() && *s > 0.).map(|s| eta_text(s));
                     let percent = fraction.map_or_else(|| "—".into(), |_| format!("{:.0}%", (width * 100.).floor()));
                     v_flex().gap_1().child(div().h(px(6.)).w_full().rounded_full().bg(p.pressed)
                         .child(div().h_full().w(relative(width)).rounded_full().bg(p.accent)))
-                        .child(div().text_sm().text_color(p.text_secondary).child(crate::i18n::tx("", "{percent} complete, estimated time remaining: {eta}")
-                            .replace("{percent}", &percent).replace("{eta}", &eta)))
+                        .child(div().text_sm().text_color(p.text_secondary).child(percent.clone()))
+                        .child(div().text_sm().text_color(p.text_secondary).child(match eta {
+                            Some(eta) => eta,
+                            None => format!("{} {}", percent, crate::t!("tamamlandı")),
+                        }))
                 };
                 let mut body = v_flex().gap_3();
                 if let Some(sample) = &file {
                     let sample = sample.lock();
                     let fraction = sample.bytes.map(|(done, total)| if total == 0 { 1. } else { done as f32 / total as f32 });
                     let eta = sample.bytes.zip(sample.started).and_then(|((done, total), start)| {
-                        (done > 0).then(|| start.elapsed().as_secs_f64() * total.saturating_sub(done) as f64 / done as f64)
+                        (done > 0 && total > done).then(|| start.elapsed().as_secs_f64() * total.saturating_sub(done) as f64 / done as f64)
                     });
                     body = body.child(v_flex().gap_1()
                         .child(div().child(crate::i18n::tx("", "Current file")))
@@ -1168,6 +1183,8 @@ pub enum ExtractTo {
     Into(std::path::PathBuf),
     /// "Smart", inside this folder (several archives extracted to a chosen folder).
     SmartInto(std::path::PathBuf),
+    /// From the extraction dialog: this destination (possibly another folder than the archive's)
+    /// and, when the archive is to be deleted afterwards, the identity it was shown with.
     FromDialog { destination: std::path::PathBuf, source: Option<ArchiveIdentity> },
 }
 
@@ -1200,8 +1217,8 @@ pub fn extract_pick(cx: &mut App, archives: Vec<std::path::PathBuf>) {
     }
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
     let title = t!("Çıkarılacak klasör").to_string();
-    rf_mac::sta::run(move |owner| {
-        let _ = tx.send(rf_mac::dialogs::pick(owner, &title, rf_mac::dialogs::Pick::Folder));
+    rf_mac::platform::spawn_blocking(move || {
+        let _ = tx.send(rf_mac::dialogs::pick(&title, rf_mac::dialogs::Pick::Folder));
     });
     cx.spawn(async move |cx| {
         let Ok(Some(dir)) = rx.await else { return };
@@ -1348,6 +1365,7 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
     let fast = cx.global::<crate::settings::Settings>().fast_file_ops;
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
+    let removed = paths.clone();
     let id = start_with_id(cx, title, move |t| {
         // permanent: our parallel delete (the shell takes what it can't); recycle bin: the shell
         let r = if permanent && fast {
@@ -1361,7 +1379,9 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
             crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
         }
         r
-    }, None);
+    }, Some(Box::new(move |ok, cx| {
+        if ok { crate::workspace::recent_changes(removed.into_iter().map(|p| (p, None)).collect(), cx); }
+    })));
     if record && !permanent {
         set_extras(cx, id, None, None, Some(mark));
     }
@@ -1369,35 +1389,10 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
 
 /// Title-bar button (top right, like Files): idle icon, a progress bar under it while work
 /// runs, red when a failure has not been looked at. Click toggles the flyout.
-/// Puts the operations' progress on every main window's taskbar button (when it changed by a
-/// tenth of a percent or more).
-pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
-    use rf_mac::taskbar_progress::State;
-    thread_local! {
-        static LAST: std::cell::Cell<(State, usize)> = const { std::cell::Cell::new((State::None, 0)) };
-    }
-    let state = match ops.read(cx).taskbar() {
-        State::Normal(v) => State::Normal((v * 1000.0).round() / 1000.0),
-        State::Paused(v) => State::Paused((v * 1000.0).round() / 1000.0),
-        State::Error(v) => State::Error((v * 1000.0).round() / 1000.0),
-        s => s,
-    };
-    let windows = crate::workspace::main_windows(cx);
-    // (a window opened meanwhile gets the state too)
-    if LAST.with(|l| l.get()) == (state, windows.len()) {
-        return;
-    }
-    LAST.with(|l| l.set((state, windows.len())));
-    for w in windows {
-        let _ = w.update(cx, |_, window, _| {
-            let _ = (window, state);
-        });
-    }
-}
 
 pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
     let o = ops.read(cx);
-    let running = o.running();
+    let running = o.running_visible();
     let ring = o.ring_state();
     let (open, unseen) = (o.open, o.unseen_failure);
     let ops = ops.clone();
@@ -1437,7 +1432,7 @@ pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
                         .border_color(ring)
                         .with_animation(
                             "sc-pulse",
-                            Animation::new(std::time::Duration::from_millis(1300)).repeat().with_easing(pulsating_between(0.0, 0.9)),
+                            Animation::new(std::time::Duration::from_millis(1300)).repeat().with_max_fps(30.).with_easing(pulsating_between(0.0, 0.9)),
                             |el, t| el.opacity(t),
                         ),
                 )
@@ -1581,7 +1576,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                     text = format!("{text}  {}", crate::transfer_view::speed_text(v));
                 }
                 match pace.eta_secs {
-                    Some(r) => format!("{text}  {} {}", fmt_duration(r as f32), t!("kaldı")),
+                    Some(r) => format!("{text}  {}", eta_text(r)),
                     None => format!("{text}  {} {}", elapsed as u64, t!("sn")),
                 }
             };
@@ -1605,7 +1600,11 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
         .items_start()
         .rounded(theme::RADIUS_SM)
         .hover(|s| s.bg(p.hover))
-        .child(div().pt(px(2.)).child(Icon::new(icon).size(px(16.)).text_color(icon_color)))
+        .child(div().pt(px(2.)).child(if running {
+            crate::transfer_view::spinner_icon(("sc-op-spin", op.id as usize), px(16.), icon_color, !op.paused.load(Ordering::Relaxed))
+        } else {
+            Icon::new(icon).size(px(16.)).text_color(icon_color).into_any_element()
+        }))
         .child(
             v_flex()
                 .flex_1()
@@ -1700,29 +1699,22 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// "~45 sn", "~3 dk", "~1 sa 5 dk" (rounded; it is an estimate).
-pub(crate) fn fmt_duration(secs: f32) -> String {
-    fmt_duration_with(secs, (crate::t!("sn"), crate::t!("dk"), crate::t!("sa")))
+/// A clock for an estimate: "hh:mm:ss", rounded up to the next whole second (so 0.2 s left is
+/// "00:00:01", never "00:00:00" while something is still to do). Unknown or negative input is zero.
+pub(crate) fn fmt_eta_clock(secs: f64) -> String {
+    let s = if secs.is_finite() && secs > 0.0 { secs.ceil() as u64 } else { 0 };
+    format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
-/// Unit labels are parameters so the formatting is testable without the global language.
-fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String {
-    let s = secs.max(1.0).round() as u64;
-    if s < 60 {
-        return format!("~{s} {sec}");
-    }
-    // round to whole minutes first, then roll over (3590 s is "~1 sa", never "~60 dk")
-    let total_min = (s + 30) / 60;
-    if total_min < 60 {
-        format!("~{total_min} {min}")
-    } else {
-        format!("~{} {hour} {} {min}", total_min / 60, total_min % 60)
-    }
+/// What the progress surfaces say about the time left: "Estimated completion in 00:02:30"
+/// (in the user's language: "预计：00:02:30 后完成").
+pub(crate) fn eta_text(secs: f64) -> String {
+    crate::i18n::tx("", "Estimated completion in {eta}").replace("{eta}", &fmt_eta_clock(secs))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Glance, OpPhase, OpState, Ops, Ordering, Question, fmt_duration_with, glance_of};
+    use super::{Glance, OpPhase, OpState, Ops, Ordering, Question, fmt_eta_clock, glance_of};
     use rf_core::transfer::{self as xfer, Stage};
     use rf_mac::fastcopy::Resolve;
     use std::time::{Duration, Instant};
@@ -1753,13 +1745,18 @@ mod tests {
     }
 
     #[test]
-    fn durations() {
-        let u = ("sn", "dk", "sa");
-        assert_eq!(fmt_duration_with(0.2, u), "~1 sn");
-        assert_eq!(fmt_duration_with(45.0, u), "~45 sn");
-        assert_eq!(fmt_duration_with(150.0, u), "~3 dk");
-        assert_eq!(fmt_duration_with(3580.0, u), "~1 sa 0 dk");
-        assert_eq!(fmt_duration_with(3900.0, u), "~1 sa 5 dk");
+    fn estimates_are_whole_seconds_on_a_clock() {
+        assert_eq!(fmt_eta_clock(0.2), "00:00:01", "a part of a second left still rounds up");
+        assert_eq!(fmt_eta_clock(45.0), "00:00:45");
+        assert_eq!(fmt_eta_clock(150.0), "00:02:30");
+        assert_eq!(fmt_eta_clock(3580.0), "00:59:40");
+        assert_eq!(fmt_eta_clock(3600.0), "01:00:00");
+        assert_eq!(fmt_eta_clock(3900.0), "01:05:00");
+        assert_eq!(fmt_eta_clock(360_000.0), "100:00:00", "hours do not wrap at a day");
+        assert_eq!(fmt_eta_clock(0.0), "00:00:00");
+        assert_eq!(fmt_eta_clock(-5.0), "00:00:00");
+        assert_eq!(fmt_eta_clock(f64::NAN), "00:00:00");
+        assert_eq!(fmt_eta_clock(f64::INFINITY), "00:00:00");
     }
 
     fn ago(ms: u64) -> Instant {
@@ -1769,7 +1766,7 @@ mod tests {
     #[test]
     fn a_run_that_was_over_before_anyone_could_see_it_leaves_no_ring_and_no_pulse_at_the_end() {
         let mut o = Ops::blank();
-        o.began();
+        o.began(false);
         assert!(o.ring_state().pulse.is_some(), "a start pulses at once");
         o.ops.push(op(1, "a", OpPhase::Done, 1, 1));
         o.ended_one();
@@ -1781,11 +1778,11 @@ mod tests {
     #[test]
     fn a_long_run_closes_its_ring_and_pulses_once_more_when_the_last_operation_ends() {
         let mut o = Ops::blank();
-        o.began();
+        o.began(false);
         let first = o.pulse_count;
         o.busy_since = Some(ago(3000));
         o.ops.push(op(1, "a", OpPhase::Running, 1, 2));
-        o.began();
+        o.began(false);
         assert_eq!(o.busy_since.map(|t| t.elapsed() >= Duration::from_millis(2900)), Some(true), "a second operation does not restart the run");
         assert!(o.pulse_count > first, "each start pulses");
         // one of the two ends: the other still runs
@@ -1802,7 +1799,7 @@ mod tests {
         let r = o.ring_state();
         assert!(!r.running && r.since_end_ms.is_some() && r.end_epoch == o.done_epoch);
         // a new run takes the fade away
-        o.began();
+        o.began(false);
         assert_eq!(o.all_done, None);
     }
 
@@ -1835,6 +1832,49 @@ mod tests {
         // the real thing the button calls
         o.dismissed(3);
         assert_eq!(o.views().iter().map(|v| v.id).collect::<Vec<_>>(), [2, 5]);
+    }
+
+    #[test]
+    fn quiet_work_never_raises_the_ring_pulse_cards_or_strip() {
+        let mut o = Ops::blank();
+        assert!(!o.began(true), "quiet work does not start the wake-up");
+        assert_eq!(o.pulse_count, 0);
+        let mut eject = op(1, "eject", OpPhase::Running, 0, 0);
+        eject.quiet = true;
+        o.ops.push(eject);
+        assert_eq!(o.running(), 1, "it still counts as running for quitting and history");
+        assert_eq!(o.running_visible(), 0);
+        assert!(!o.ring_state().running, "no ring for work nobody asked to watch");
+        assert!(o.views().is_empty(), "no strip, no card");
+        assert!(!o.wants_tick(), "no second-by-second redraw");
+        assert!(o.is_quiet(1));
+        assert!(!o.is_quiet(2));
+        // a normal operation beside it owns the ring and the pulse
+        assert!(o.began(false));
+        let first = o.pulse_count;
+        o.ops.push(op(2, "copy", OpPhase::Running, 1, 2));
+        assert!(o.ring_state().running);
+        assert_eq!(o.views().iter().map(|v| v.id).collect::<Vec<_>>(), [2]);
+        // the quiet one ending changes nothing for the button
+        o.ops[0].phase = OpPhase::Done;
+        o.ended_one();
+        assert_eq!(o.pulse_count, first);
+        assert!(o.ring_state().running);
+        // the normal one ends while another quiet one still runs: the run is over for the button
+        o.busy_since = Some(ago(3000));
+        let mut tidy = op(4, "tidy", OpPhase::Running, 0, 0);
+        tidy.quiet = true;
+        o.ops.push(tidy);
+        o.ops[1].phase = OpPhase::Done;
+        o.ended_one();
+        assert_eq!(o.pulse_count, first + 1);
+        assert!(!o.ring_state().running);
+        // a quiet failure is still kept for the red dot
+        let mut fail = op(3, "eject", OpPhase::Failed("busy".into()), 0, 0);
+        fail.quiet = true;
+        o.ops.push(fail);
+        assert_eq!(o.glance(), Glance::default(), "the glance ignores quiet work");
+        assert!(o.views().iter().all(|v| v.id != 3), "quiet failures make no card");
     }
 
     type Replies = std::sync::mpsc::Receiver<Option<Vec<Resolve>>>;
@@ -1928,8 +1968,8 @@ mod tests {
     fn the_wake_up_runs_once_per_run_and_only_for_work_that_is_not_waiting() {
         let mut o = Ops::blank();
         assert!(!o.wants_tick(), "nothing runs");
-        assert!(o.began(), "the first operation starts the wake-up");
-        assert!(!o.began(), "a second one does not start another");
+        assert!(o.began(false), "the first operation starts the wake-up");
+        assert!(!o.began(false), "a second one does not start another");
         o.ops = vec![op(1, "a", OpPhase::Running, 0, 1)];
         assert!(o.wants_tick());
         o.ops[0].paused.store(true, Ordering::Relaxed);
@@ -1999,20 +2039,20 @@ pub fn sync_popup(ops: &Entity<Ops>, cx: &mut App) {
             let Some(owner) = owner else { return };
             // the app window keeps its active look (Mica, caption) while the flyout has focus
             let _ = owner.update(cx, |_, w, _| crate::native_glass::set_menu_open(w, true));
-            crate::gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::gpui_compat::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
             let opened = if std::env::var_os("RF_INWINDOW_MENU").is_some() { None } else { open_popup(ops, owner, cx) };
             match opened {
                 Some(h) => cx.set_global(ScPopup(Some((h, owner)))),
                 None => ops.update(cx, |o, cx| {
                     let _ = owner.update(cx, |_, w, _| crate::native_glass::set_menu_open(w, false));
-                    crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+                    crate::gpui_compat::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
                     o.in_window = true;
                     cx.notify();
                 }),
             }
         }
         (false, Some((h, owner))) => {
-            crate::gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+            crate::gpui_compat::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
             cx.set_global(ScPopup(None));
             cx.defer(move |cx| {
                 let _ = h.update(cx, |_, w, _| w.remove_window());
@@ -2050,13 +2090,6 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
     };
     let ops = ops.clone();
     let r = cx.open_window(opts, move |w, cx| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(h) = w.window_handle() {
-            if let RawWindowHandle::Win32(h) = h.as_raw() {
-                rf_mac::window::set_dark_mode(h.hwnd.get(), dark);
-                crate::glass::keep_out_of_capture(h.hwnd.get());
-            }
-        }
         cx.new(|cx| ScView::new(ops, w, cx))
     });
     match r {
@@ -2250,13 +2283,30 @@ fn update_row(p: &Palette) -> Option<AnyElement> {
 
 /// The version whose "update ready" toast was closed (it doesn't come back for that version).
 static TOAST_CLOSED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Motion (T9): version currently playing its exit fade after "Later" was clicked.
+static TOAST_LEAVING: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
+static TOAST_EXIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A small card at the bottom of the window once an update is downloaded: the version, Restart
 /// and Later. Slides in once; "Later" (or restarting) hides it for that version.
 pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
     let crate::installer::State::Ready(v) = crate::installer::state() else { return None };
     // file dialogs of other apps don't get it
-    if picker || TOAST_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(v.as_str()) {
+    if picker {
+        return None;
+    }
+    let closed = TOAST_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(v.as_str());
+    let leaving_serial = if closed {
+        TOAST_LEAVING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(lv, _)| lv == &v)
+            .map(|(_, s)| *s)
+    } else {
+        None
+    };
+    if closed && leaving_serial.is_none() {
         return None;
     }
     let ver = v.clone();
@@ -2268,6 +2318,62 @@ pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
     } else {
         (t!("Brysk {v} hazır").replace("{v}", &v), t!("Yeniden başlatınca kurulur").to_string())
     };
+    if let Some(serial) = leaving_serial {
+        return Some(
+            div()
+                .absolute()
+                .bottom(px(44.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .pl_4()
+                        .pr_2()
+                        .py_2()
+                        .items_center()
+                        .rounded(theme::RADIUS)
+                        .bg(p.card_bg)
+                        .border_1()
+                        .border_color(edge)
+                        .when(important, |d| d.border_2())
+                        .shadow_lg()
+                        .child(Icon::new(sign).size(px(16.)).text_color(edge))
+                        .child(
+                            v_flex()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                                .child(div().text_xs().text_color(p.text_secondary).child(line)),
+                        )
+                        .child(
+                            div()
+                                .ml_2()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(theme::RADIUS_SM)
+                                .bg(p.accent)
+                                .text_color(p.accent_text)
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t!("Yeniden başlat")),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(theme::RADIUS_SM)
+                                .text_sm()
+                                .text_color(p.text_secondary)
+                                .child(t!("Sonra")),
+                        )
+                        .with_animation(("update-toast-out", serial as usize), crate::motion::exit(crate::motion::EXIT_MEDIUM), |el, t| {
+                            el.opacity(1. - t).mb(px(-8. * t))
+                        }),
+                )
+                .into_any_element(),
+        );
+    }
     Some(
         div()
             .absolute()
@@ -2326,8 +2432,23 @@ pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
                             .cursor_pointer()
                             .hover(|s| s.bg(p.hover))
                             .child(t!("Sonra"))
-                            .on_click(move |_, window, _| {
+                            .on_click(move |_, window, cx| {
                                 *TOAST_CLOSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(ver.clone());
+                                if crate::motion::on() {
+                                    let serial = TOAST_EXIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                    *TOAST_LEAVING.lock().unwrap_or_else(|e| e.into_inner()) = Some((ver.clone(), serial));
+                                    let handle = window.window_handle();
+                                    cx.spawn(async move |cx| {
+                                        cx.background_executor().timer(crate::motion::EXIT_MEDIUM).await;
+                                        let mut g = TOAST_LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+                                        if g.as_ref().is_some_and(|(_, s)| *s == serial) {
+                                            *g = None;
+                                        }
+                                        drop(g);
+                                        let _ = handle.update(cx, |_, w, _| w.refresh());
+                                    })
+                                    .detach();
+                                }
                                 window.refresh();
                             }),
                     )

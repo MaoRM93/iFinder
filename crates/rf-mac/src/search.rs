@@ -1,4 +1,4 @@
-//! Searching a folder tree by name, the macOS half of `rf-win::search`.
+//! Searching a folder tree by name.
 //!
 //! A parallel walk with `readdir` (the Windows version uses FindFirstFileEx), stopping at the
 //! result limit and polling the cancel flag. Names are matched case-insensitively, or as a

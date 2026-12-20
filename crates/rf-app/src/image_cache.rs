@@ -1,4 +1,4 @@
-//! Shared cache of shell icons and thumbnails. Misses are queued to rf-win's low-priority
+//! Shared cache of shell icons and thumbnails. Misses are queued to the low-priority
 //! worker pool; rows render a symbol fallback until the real image arrives.
 //!
 //! The decoded pictures are also uploaded to each window's GPUI sprite atlas, which would
@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -50,10 +51,43 @@ pub struct ImageCache {
     budget: usize,
     /// What the settings page shows about this cache (see `thumb_cache`).
     stats: Arc<crate::thumb_cache::CacheStats>,
+    /// When a picture was made outside the key's cache entry, i.e. when an asynchronous answer
+    /// first made its slot `Ready` (not when it was asked for, not when it was looked up). Keys are
+    /// dropped once the stamp is older than `FRESH_KEEP`; only answers within `FRESH_WINDOW`
+    /// are reported to the caller, so a picture that was already cached never fades again.
+    fresh: HashMap<u64, Arrival>,
+    /// Counts arrivals so every one has its own serial (motion ids, R3).
+    fresh_serial: u64,
     _task: Task<()>,
     _atlas_task: Task<()>,
     _settings_sub: Subscription,
 }
+
+/// How long after a picture's arrival from the pool the list still fades it in (motion T4).
+/// Only a first arrival is stamped: a picture already in the cache is drawn as it is.
+const FRESH_WINDOW: Duration = Duration::from_millis(250);
+
+/// A picture that the pool has just made: when its slot became `Ready` from a worker's answer
+/// (never when it was asked for, never a cache hit) and a serial that is new for every arrival.
+#[derive(Clone, Copy, Debug)]
+pub struct Arrival {
+    at: Instant,
+    /// Use in animation ids: one event, one id, so it plays once.
+    pub serial: u64,
+}
+
+impl Arrival {
+    pub fn age(&self) -> Duration {
+        self.at.elapsed()
+    }
+
+    /// R4: true only while the arrival is recent enough to be worth fading in.
+    pub fn fresh(&self) -> bool {
+        crate::motion::fresh(self.age(), FRESH_WINDOW)
+    }
+}
+/// How long arrival stamps are kept (they only answer queries made within `FRESH_WINDOW`).
+const FRESH_KEEP: Duration = Duration::from_millis(1000);
 
 fn cost(bytes: usize) -> usize {
     rf_core::thumbcache::charge(bytes)
@@ -226,12 +260,19 @@ impl ImageCache {
                                         u.1 = bytes;
                                         c.thumb_ready += 1;
                                     }
+                                    let now = Instant::now();
+                                    c.fresh_serial = c.fresh_serial.wrapping_add(1);
+                                    let serial = c.fresh_serial;
+                                    c.fresh.insert(r.key, Arrival { at: now, serial });
+
                                     Slot::Ready(img)
                                 }
                                 None => Slot::Failed,
                             };
                             c.map.insert(r.key, slot);
                         }
+                        let now = Instant::now();
+                        c.fresh.retain(|_, a| now.saturating_duration_since(a.at) < FRESH_KEEP);
                         c.evict_over_budget();
                         c.release_evicted(cx);
                         cx.notify();
@@ -275,6 +316,8 @@ impl ImageCache {
             atlas_sweep_tick: 0,
             budget: crate::thumb_cache::budget(cx),
             stats,
+            fresh: HashMap::new(),
+            fresh_serial: 0,
             _task: task,
             _atlas_task: atlas_task,
             _settings_sub: sub,
@@ -317,13 +360,17 @@ impl ImageCache {
         // (every made picture is gone; what is still tracked is pending)
         self.thumb_ready = 0;
         self.atlas_released.clear();
+        self.fresh.clear();
         self.publish();
         self.release_evicted(cx);
         cx.notify();
         (images, bytes)
     }
 
-    fn lookup(&mut self, key: u64, make: impl FnOnce() -> Request, is_thumb: bool) -> Option<Arc<RenderImage>> {
+    /// Returns the picture (if made) and, for a picture that has just arrived from the pool, the
+    /// moment it did (only within `FRESH_WINDOW`; a cache hit has none). The cache itself is not
+    /// changed by this report.
+    fn lookup(&mut self, key: u64, make: impl FnOnce() -> Request, is_thumb: bool) -> (Option<Arc<RenderImage>>, Option<Arrival>) {
         if is_thumb {
             // every use refreshes recency, so on-screen images are the last to go
             self.tick += 1;
@@ -340,9 +387,11 @@ impl ImageCache {
             Some(Slot::Ready(img)) => {
                 // (it is being drawn again: GPUI uploads it if the sweep let the tile go)
                 self.atlas_released.remove(&key);
-                Some(img.clone())
+                let img = img.clone();
+                let arrived = self.fresh.get(&key).copied().filter(|a| a.fresh());
+                (Some(img), arrived)
             }
-            Some(Slot::Pending(_)) | Some(Slot::Failed) => None,
+            Some(Slot::Pending(_)) | Some(Slot::Failed) => (None, None),
             None => {
                 // Bound generic non-LRU extension icons so folders with thousands of exotic
                 // extensions cannot grow `self.map` without limit.
@@ -358,13 +407,15 @@ impl ImageCache {
                         }
                         false
                     });
+                    let map = &self.map;
+                    self.fresh.retain(|k, _| map.contains_key(k));
                 }
                 let token = request_picture(&self.pool, make);
                 self.map.insert(key, Slot::Pending(token));
                 // (a new pending slot is charged at once; this is the only miss path that can put
                 // the cache over its budget, so hits pay nothing here)
                 self.evict_over_budget();
-                None
+                (None, None)
             }
         }
     }
@@ -380,6 +431,7 @@ impl ImageCache {
                     self.thumb_cost = self.thumb_cost.saturating_sub(cost(bytes));
                 }
                 self.atlas_released.remove(&key);
+                self.fresh.remove(&key);
                 match self.map.remove(&key) {
                     Some(Slot::Ready(img)) => {
                         self.evicted.push(img);
@@ -438,6 +490,12 @@ impl ImageCache {
     /// Small shell icon for a row. Generic types are cached per extension, plain folders once; a folder that can have an icon of its
     /// own (`folder_has_own_icon`) is asked for it, like a program or a shortcut.
     pub fn icon(&mut self, dir: &Path, e: &Entry, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        self.icon_arrived(dir, e, cx).0
+    }
+
+    /// [`icon`](Self::icon) together with the moment the picture arrived from the pool, when it
+    /// did so within the last `FRESH_WINDOW` (the list fades such a picture in once; see motion T4).
+    pub fn icon_arrived(&mut self, dir: &Path, e: &Entry, cx: &mut Context<Self>) -> (Option<Arc<RenderImage>>, Option<Arrival>) {
         let unique = own_picture(e);
         let key = if unique && e.is_dir() {
             // (with the folder's time and attributes: an icon chosen later changes one of them, and the old picture is not kept)
@@ -457,9 +515,10 @@ impl ImageCache {
         r
     }
 
+
     pub fn volume_icon(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let key = key_of(&[&"volume", &path, &ICON_PX]);
-        let picture = self.lookup(
+        let (picture, _) = self.lookup(
             key,
             || Request::new(key, path.to_path_buf(), ICON_PX, Kind::Icon),
             true,
@@ -475,7 +534,7 @@ impl ImageCache {
     pub fn shell_icon(&mut self, parsing: &str, px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let key = key_of(&[&"shell", &parsing, &px]);
         let path = std::path::PathBuf::from(parsing);
-        let r = self.lookup(key, || Request::new(key, path, px, Kind::Thumbnail), true);
+        let (r, _) = self.lookup(key, || Request::new(key, path, px, Kind::Thumbnail), true);
         self.release_evicted(cx);
         r
     }
@@ -486,22 +545,28 @@ impl ImageCache {
     pub fn shell_icon_state(&mut self, parsing: &str, px: u32, state: u8, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let key = key_of(&[&"shell-state", &parsing, &px, &state]);
         let path = std::path::PathBuf::from(parsing);
-        let r = self.lookup(key, || Request::new(key, path, px, Kind::Thumbnail), true);
+        let (r, _) = self.lookup(key, || Request::new(key, path, px, Kind::Thumbnail), true);
         self.release_evicted(cx);
         r
     }
 
     pub fn thumbnail(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        self.thumbnail_as(dir, e, size, false, cx).0
+    }
+
+    /// [`thumbnail`](Self::thumbnail) together with the moment the picture arrived from the pool,
+    /// when it did so within the last `FRESH_WINDOW` (see motion T4).
+    pub fn thumbnail_arrived(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> (Option<Arc<RenderImage>>, Option<Arrival>) {
         self.thumbnail_as(dir, e, size, false, cx)
     }
 
     /// The picture the user is looking at right now (the preview pane's, Quick Look's): made by the pool's urgent lane,
     /// at normal priority and not behind the list's own tiles. The list's tiles use `thumbnail`.
     pub fn pane_picture(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        self.thumbnail_as(dir, e, size, true, cx)
+        self.thumbnail_as(dir, e, size, true, cx).0
     }
 
-    fn thumbnail_as(&mut self, dir: &Path, e: &Entry, size: u32, urgent: bool, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    fn thumbnail_as(&mut self, dir: &Path, e: &Entry, size: u32, urgent: bool, cx: &mut Context<Self>) -> (Option<Arc<RenderImage>>, Option<Arrival>) {
         let wants_thumb = crate::icons::has_thumbnail(e);
         let per_file = wants_thumb || own_picture(e);
         let key = if per_file && e.is_dir() && !wants_thumb {
@@ -545,6 +610,8 @@ impl ImageCache {
             keep
         });
         self.thumb_cost = self.thumb_cost.saturating_sub(freed);
+        let map = &self.map;
+        self.fresh.retain(|k, _| map.contains_key(k));
         self.publish();
     }
 }

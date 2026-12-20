@@ -78,10 +78,12 @@ gpui_kit::actions!(
         ViewCards,
         ViewList,
         Undo,
-        MapNetworkDrive,
         RestartApp,
+        SaveText,
+        SaveTextAs,
+        JumpText,
+        ReplaceText,
         SaveSession,
-        DisconnectNetworkDrive,
         NewWindow,
         ZoomIn,
         ZoomOut,
@@ -166,6 +168,10 @@ pub fn bind(cx: &mut App) {
             KeyBinding::new("cmd-shift-z", Redo, f),
             KeyBinding::new("cmd-backspace", DeleteItems, f),
             KeyBinding::new("cmd-delete", DeleteItems, f),
+            KeyBinding::new("cmd-s", SaveText, Some("TextDocument")),
+            KeyBinding::new("cmd-shift-s", SaveTextAs, Some("TextDocument")),
+            KeyBinding::new("cmd-g", JumpText, Some("TextDocument")),
+            KeyBinding::new("cmd-alt-f", ReplaceText, Some("TextDocument")),
             KeyBinding::new("cmd-f", FocusSearch, None),
             KeyBinding::new("cmd-l", FocusAddress, None),
             KeyBinding::new("cmd-t", NewTab, None),
@@ -300,38 +306,4 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-h", ToggleHidden, None),
         KeyBinding::new("ctrl-shift-`", OpenTerminal, None),
     ]);
-    bind_layout_shifted(cx);
-}
-
-/// GPUI reports Shift+digit as the layout's shifted character without Shift (Turkish Q:
-/// Ctrl+Shift+2 arrives as `ctrl-'`), so `ctrl-shift-2` alone never fires. Bind the
-/// layout-specific form too.
-fn bind_layout_shifted(cx: &mut App) {
-    // (virtual key, action)
-    let wanted: [(u16, Box<dyn Fn() -> Box<dyn Action>>); 6] = [
-        (0x31, Box::new(|| Box::new(ViewDetails))),
-        (0x32, Box::new(|| Box::new(ViewGrid))),
-        (0x33, Box::new(|| Box::new(ViewColumns))),
-        (0x34, Box::new(|| Box::new(ViewCards))),
-        (0x35, Box::new(|| Box::new(ViewList))),
-        (0xC0, Box::new(|| Box::new(OpenTerminal))), // VK_OEM_3 (` on US layouts)
-    ];
-    let mut bindings = Vec::new();
-    for (vk, action) in wanted {
-        let Some(ch) = rf_mac::keys::shifted_char(vk) else { continue };
-        // AZERTY: Shift+& gives "1"; binding ctrl-1 would steal a plain ctrl+digit shortcut
-        if ch.chars().any(|c| c.is_alphanumeric()) {
-            continue;
-        }
-        // Turkish Q: Shift+4 is "+" — Ctrl++ stays zoom
-        if matches!(ch.as_str(), "+" | "-" | "=") {
-            continue;
-        }
-        let keys = format!("ctrl-{ch}");
-        match KeyBinding::load(&keys, action(), None, false, None, cx) {
-            Ok(b) => bindings.push(b),
-            Err(e) => log::debug!("layout binding {keys:?}: {e}"),
-        }
-    }
-    cx.bind_keys(bindings);
 }

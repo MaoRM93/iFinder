@@ -1,8 +1,7 @@
 //! Bulk rename: pure name computation + validation (no I/O).
 //!
 //! [`compute`] maps every input name to its new name (or a [`RenameError`]); duplicates between
-//! the new names, collisions with sibling files that are not part of the batch, Windows-invalid
-//! characters, reserved device names and empty names are all reported per item.
+//! the new names, collisions with other files and invalid macOS names are reported per item.
 //! [`plan`] turns the result into a swap-safe sequence of renames.
 
 use std::collections::{HashMap, HashSet};
@@ -58,13 +57,8 @@ impl RenameSpec {
 pub enum RenameError {
     #[error("Ad boş olamaz")]
     Empty,
-    #[cfg_attr(windows, error("Geçersiz karakter: < > : \" / \\ | ? * veya denetim karakteri"))]
-    #[cfg_attr(not(windows), error("Geçersiz karakter: / veya NUL"))]
+    #[error("Geçersiz karakter: / veya NUL")]
     InvalidChars,
-    #[error("Ad nokta veya boşlukla bitemez")]
-    TrailingDotSpace,
-    #[error("Ayrılmış Windows adı")]
-    Reserved,
     #[error("Ad çok uzun")]
     TooLong,
     #[error("Aynı ada çıkan başka bir öğe var")]
@@ -138,17 +132,6 @@ fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, date: &str) -> S
     })
 }
 
-const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
-    "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
-/// Validates a single file name against the platform's rules.
-///
-/// Windows has its reserved characters and device names; APFS accepts those, and only `/` and
-/// NUL (plus the control characters a name cannot carry) are impossible. The Windows rules are
-/// kept behind the platform check so the shared app does not reject `a?b.txt`, `a|b` or `CON`
-/// on macOS.
 pub fn validate(name: &str) -> Result<(), RenameError> {
     if name.is_empty() || name == "." || name == ".." {
         return Err(RenameError::Empty);
@@ -220,12 +203,17 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
 
 /// Computes new names. The result has the same length/order as `items`; an unchanged name is `Ok(old)`.
 pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, RenameError>> {
+    compute_indexed(items, spec, |i| i)
+}
+
+/// Check conflicts within one directory while numbering in global selection order.
+pub fn compute_indexed(items: &[RenameItem], spec: &RenameSpec, position: impl Fn(usize) -> usize) -> Vec<Result<String, RenameError>> {
     let re = find_regex(spec);
     let mut out: Vec<Result<String, RenameError>> = items
         .iter()
         .enumerate()
         .map(|(i, it)| {
-            let n = transform(it, i, spec, re.as_ref())?;
+            let n = transform(it, position(i), spec, re.as_ref())?;
             validate(&n)?;
             Ok(n)
         })
@@ -303,6 +291,15 @@ mod tests {
     }
     fn st(a: &str, b: &str) -> Step {
         Step { from: a.into(), to: b.into() }
+    }
+
+    #[test]
+    fn separate_directories_keep_global_numbering_and_local_conflicts() {
+        let mut spec = pat("file{n}", 1, 1);
+        spec.existing.push("file2.txt".into());
+        let r = compute_indexed(&items(&["a.txt", "b.txt"]), &spec, |i| [0, 2][i]);
+        assert_eq!(ok(r), ["file1.txt", "file3.txt"]);
+        assert_eq!(compute_indexed(&items(&["a.txt"]), &spec, |_| 1), [Err(RenameError::Exists)]);
     }
 
     #[test]

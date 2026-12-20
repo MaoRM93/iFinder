@@ -1,4 +1,4 @@
-//! Icons and thumbnails, the macOS half of `rf-win::thumbs`.
+//! Icons and thumbnails.
 //!
 //! Images are decoded and scaled here (the same `image` crate the preview uses). Finder icons
 //! come from `NSWorkspace` and document thumbnails (PDF pages, video frames, Office, HEIC) from
@@ -42,8 +42,6 @@ pub enum Kind {
     Thumbnail,
 }
 
-/// Windows keeps GDI+ alive for the whole process; macOS has nothing to start.
-pub fn keep_gdiplus_alive() {}
 
 /// A folder's own icon (a custom `.VolumeIcon.icns` or an `Icon\r` file) is shown by the UI
 /// from the attributes; the macOS icon is a file inside the folder, so there is nothing here.
@@ -540,7 +538,6 @@ impl ThumbPool {
         on_done: impl Fn(Response) + Send + Sync + 'static,
         decode: impl Fn(&Request, &dyn Fn() -> bool) -> Option<Bgra> + Send + Sync + 'static,
     ) -> Self {
-        keep_gdiplus_alive();
         let decode = Arc::new(decode);
         let (urgent_tx, urgent_rx) = crossbeam_channel::unbounded();
         let (normal_tx, normal_rx) = crossbeam_channel::unbounded();

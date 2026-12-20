@@ -181,6 +181,10 @@ pub struct SidebarTree {
     tx: mpsc::UnboundedSender<Msg>,
     expand_anim: Option<(PathBuf, u64)>,
     expand_gen: u64,
+    /// Motion (T7): the row whose chevron is turning right now — (row id, turn serial, opening or closing), and when it was asked to.
+    /// Only that one row's chevron turns; every other row (and this one once the turn is over) keeps the plain static icon.
+    chevron_anim: Option<(u64, u64, bool, Instant)>,
+    chevron_gen: u64,
     _rx_task: gpui_kit::Task<()>,
     _subs: Vec<gpui_kit::Subscription>,
 }
@@ -285,6 +289,8 @@ impl SidebarTree {
             tx,
             expand_anim: None,
             expand_gen: 0,
+            chevron_anim: None,
+            chevron_gen: 0,
             _rx_task: task,
             _subs: vec![sub],
         };
@@ -471,9 +477,26 @@ impl SidebarTree {
         } else {
             self.expand_anim = None;
         }
+        // Motion (T7): a branch that really opened or closed gets one short turn of its chevron (collapsed: ▸ turns down; expanded: ▾ turns back).
+        let now = self.now();
+        let turned = self.model.rows().iter().find(|r| r.id == id).map(|r| self.model.info(r, now).expanded);
+        if let Some(expanded) = turned
+            && expanded != was_open
+        {
+            self.turn_chevron(id, expanded);
+        }
         self.model.set_cursor(id);
         self.start_loads(reqs, cx);
         self.after_change(cx);
+    }
+
+    /// Motion (T7): notes that the chevron of row `id` has just opened (`expanded`) or closed.
+    fn turn_chevron(&mut self, id: NodeId, expanded: bool) {
+        if !crate::motion::on() {
+            return;
+        }
+        self.chevron_gen = self.chevron_gen.wrapping_add(1);
+        self.chevron_anim = Some((id as u64, self.chevron_gen, expanded, Instant::now()));
     }
 
     fn retry(&mut self, id: NodeId, cx: &mut Context<Self>) {
@@ -535,7 +558,24 @@ impl SidebarTree {
     }
 
     fn apply_key(&mut self, k: TreeKey, cx: &mut Context<Self>) {
+        // Motion (T7): remember how the cursor row's chevron stood, to turn it if this key opens or closes exactly that row.
+        let before = if matches!(k, TreeKey::Right | TreeKey::Left | TreeKey::Open | TreeKey::Close) {
+            self.model.cursor_row().and_then(|row| self.model.rows().get(row)).map(|row| (row.id, self.model.info(row, self.now()).expanded))
+        } else {
+            None
+        };
         let r = self.model.key(k, self.now());
+        if let Some((id, was_open)) = before
+            && r.changed
+        {
+            let now = self.now();
+            let after = self.model.rows().iter().find(|row| row.id == id).map(|row| self.model.info(row, now).expanded);
+            if let Some(expanded) = after
+                && expanded != was_open
+            {
+                self.turn_chevron(id, expanded);
+            }
+        }
         self.start_loads(r.loads, cx);
         if let Some(row) = r.cursor_row {
             self.goal = Some(Goal { row, centre: false, tries: 2 });
@@ -666,7 +706,7 @@ impl SidebarTree {
                 .pr_2()
                 .gap_1()
                 .items_center()
-                .rounded(if self.native_glass { crate::native_glass::SIDEBAR_ITEM_RADIUS } else { theme::RADIUS_SM })
+                .when(self.native_glass, |d| d.rounded_full()).when(!self.native_glass, |d| d.rounded(theme::RADIUS_SM))
                 .text_xs()
                 .text_color(p.text_tertiary)
                 .hover(|s| s.bg(p.hover))
@@ -709,7 +749,23 @@ impl SidebarTree {
                 })
                 .into_any_element()
         } else if can_expand {
-            Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight }).size(px(12.)).text_color(p.text_tertiary).into_any_element()
+            // Motion (T7): the one chevron that has just been toggled turns a quarter turn; the static icons stay exactly as they were.
+            let turning = self.chevron_anim.filter(|(row, _, _, at)| {
+                crate::motion::on() && *row == id as u64 && crate::motion::fresh(at.elapsed(), crate::motion::MICRO + Duration::from_millis(50))
+            });
+            if let Some((_, serial, opening, _)) = turning {
+                let quarter = std::f32::consts::FRAC_PI_2;
+                Icon::new(L::ChevronRight)
+                    .size(px(12.))
+                    .text_color(p.text_tertiary)
+                    .with_animation(("chev", serial), crate::motion::enter(crate::motion::MICRO), move |icon, t| {
+                        let angle = if opening { quarter * t } else { quarter * (1. - t) };
+                        icon.rotate(Radians(angle))
+                    })
+                    .into_any_element()
+            } else {
+                Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight }).size(px(12.)).text_color(p.text_tertiary).into_any_element()
+            }
         } else {
             div().into_any_element()
         };
@@ -727,7 +783,7 @@ impl SidebarTree {
             .pr_2()
             .gap_1()
             .items_center()
-            .rounded(if self.native_glass { crate::native_glass::SIDEBAR_ITEM_RADIUS } else { theme::RADIUS_SM })
+            .when(self.native_glass, |d| d.rounded_full()).when(!self.native_glass, |d| d.rounded(theme::RADIUS_SM))
             .text_sm()
             .relative()
             .when(cut < 0., |d| d.overflow_hidden())
@@ -809,7 +865,7 @@ impl SidebarTree {
             row_el
                 .with_animation(
                     ("tree-open", anim_id),
-                    Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                    crate::motion::enter(crate::motion::SHORT),
                     move |el, t| el.opacity(t).pl(px(pad - 6. * (1. - t))),
                 )
                 .into_any_element()

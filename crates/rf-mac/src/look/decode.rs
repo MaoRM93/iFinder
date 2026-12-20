@@ -1,4 +1,4 @@
-//! Image decoding for DirectLook, the macOS half of `rf-win::look::decode`.
+//! Image decoding for DirectLook:decode`.
 //!
 //! ImageIO decodes at the requested resolution and applies EXIF orientation. The `image`
 //! crate is the fallback for extra formats; camera fields remain available in the details card.
@@ -101,7 +101,13 @@ pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
     let (pixels, w, h, native_orientation) = match native(path, max_side) {
         Some(decoded) => decoded,
         None => {
-            let img = image::open(path)?;
+            let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(128 << 20);
+            limits.max_image_width = Some(32768);
+            limits.max_image_height = Some(32768);
+            reader.limits(limits);
+            let img = reader.decode()?;
             let (w, h) = (img.width(), img.height());
             (rgba(img.thumbnail(max_side.max(1), max_side.max(1)).to_rgba8()), w, h, 1)
         }

@@ -1,9 +1,9 @@
-//! Our own copy / move engine, the macOS half of `rf-win::fastcopy`.
+//! Our own copy / move engine.
 //!
 //! Copies keep every metadata bit: `copyfile(COPYFILE_ALL)` carries permissions, times, ACLs,
 //! extended attributes and Finder tags, and an APFS clone is used when both ends are on the
 //! same volume. Files are copied in chunks for byte-accurate progress, pause, cancellation and
-//! a speed limit. A name that already exists at the destination is never overwritten: the copy
+//! a speed limit. Without explicit approval to replace a regular file, the copy
 //! keeps both, using the Finder's names ("report copy.txt", "Photos copy 2"). Copying into the
 //! folder an item already lives in is that same case, so paste-in-place completes at once
 //! instead of asking a question. A move on one volume is a rename; across volumes it is a
@@ -111,6 +111,7 @@ struct JournalItem {
     src: PathBuf,
     dst: PathBuf,
     size: u64,
+    identity: Option<String>,
     state: ItemState,
 }
 
@@ -152,7 +153,8 @@ pub fn interrupted() -> Vec<Interrupted> {
 
 fn read_journal_data(p: &Path) -> Option<JournalData> {
     let text = std::fs::read_to_string(p).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mut records = text.lines();
+    let v: serde_json::Value = serde_json::from_str(records.next()?).ok()?;
     let paths = |key: &str| -> Vec<PathBuf> {
         v.get(key)
             .and_then(|x| x.as_array())
@@ -166,7 +168,7 @@ fn read_journal_data(p: &Path) -> Option<JournalData> {
         Transfer::Copy
     };
     let verify = verify_from_u8(v.get("verify").and_then(|n| n.as_u64()).unwrap_or(0));
-    let items: Vec<JournalItem> = v
+    let mut items: Vec<JournalItem> = v
         .get("items")
         .and_then(|x| x.as_array())
         .map(|arr| {
@@ -175,6 +177,7 @@ fn read_journal_data(p: &Path) -> Option<JournalData> {
                     Some(JournalItem {
                         src: PathBuf::from(it.get("src")?.as_str()?),
                         dst: PathBuf::from(it.get("dst")?.as_str()?),
+                        identity: it.get("identity").and_then(|v| v.as_str()).map(str::to_owned),
                         size: it.get("size").and_then(|n| n.as_u64()).unwrap_or(0),
                         state: ItemState::from_str(it.get("state").and_then(|s| s.as_str()).unwrap_or("pending")),
                     })
@@ -187,6 +190,17 @@ fn read_journal_data(p: &Path) -> Option<JournalData> {
         .and_then(|n| n.as_u64())
         .map(|n| n as usize)
         .unwrap_or(items.len());
+    if version > 3 || (version >= 2 && files != items.len()) { return None; }
+    for line in records {
+        let (idx, dst, state): (usize, PathBuf, String) = serde_json::from_str(line).ok()?;
+        let item = items.get_mut(idx)?;
+        item.dst = dst;
+        item.state = match state.as_str() {
+            "done" => ItemState::Done,
+            "target_committed" => ItemState::TargetCommitted,
+            _ => return None,
+        };
+    }
     let done = if !items.is_empty() {
         items.iter().filter(|i| i.state == ItemState::Done).count()
     } else {
@@ -220,11 +234,45 @@ fn read_journal(p: &Path) -> Option<Interrupted> {
 
 static JOURNAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn alloc_journal_path() -> Option<PathBuf> {
-    let dir = journal_dir()?;
-    std::fs::create_dir_all(&dir).ok()?;
+fn alloc_journal_path() -> anyhow::Result<Option<PathBuf>> {
+    let Some(dir) = journal_dir() else { return Ok(None) };
+    std::fs::create_dir_all(&dir)?;
     let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-    Some(dir.join(format!("{}-{seq}.journal", std::process::id())))
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos();
+    Ok(Some(dir.join(format!("{}-{stamp}-{seq}.journal", std::process::id()))))
+}
+
+fn identity(p: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(p)?;
+    Ok(format!("{}:{}:{}:{}:{}:{}", m.dev(), m.ino(), m.mode(), m.len(), m.mtime(), m.mtime_nsec()))
+}
+
+fn check_source(item: &JournalItem) -> anyhow::Result<()> {
+    anyhow::ensure!(item.identity.as_ref() == Some(&identity(&item.src)?), "Source changed or unverified: {}", item.src.display());
+    Ok(())
+}
+
+// Flush destination data and its directory entry before recording a removable source.
+fn sync_target(item: &JournalItem) -> anyhow::Result<()> {
+    let md = std::fs::symlink_metadata(&item.dst)?;
+    if md.is_symlink() {
+        anyhow::ensure!(std::fs::read_link(&item.src)? == std::fs::read_link(&item.dst)?, "Link target changed");
+    } else {
+        anyhow::ensure!(md.is_file() && md.len() == item.size, "Destination size changed");
+        std::fs::File::open(&item.dst)?.sync_all()?;
+    }
+    std::fs::File::open(item.dst.parent().context("Missing destination directory")?)?.sync_all()?;
+    Ok(())
+}
+
+fn append_state(path: &Path, idx: usize, item: &JournalItem) -> anyhow::Result<()> {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    let mut line = serde_json::to_vec(&(idx, &item.dst, item.state.as_str()))?;
+    line.push(10);
+    file.write_all(&line)?;
+    if item.state == ItemState::TargetCommitted { file.sync_all()?; }
+    Ok(())
 }
 
 fn save_journal(
@@ -235,10 +283,12 @@ fn save_journal(
     dest: &Path,
     items: &[JournalItem],
     moved_dirs: &[PathBuf],
-) {
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    anyhow::ensure!(items.iter().all(|i| i.src.to_str().is_some() && i.dst.to_str().is_some()), "Cannot journal non-UTF8 paths");
     let done = items.iter().filter(|i| i.state == ItemState::Done).count();
     let v = serde_json::json!({
-        "version": 2,
+        "version": 3,
         "move": kind == Transfer::Move,
         "verify": verify as u8,
         "sources": sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
@@ -247,6 +297,7 @@ fn save_journal(
         "done": done,
         "moved_dirs": moved_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "items": items.iter().map(|it| serde_json::json!({
+            "identity": it.identity,
             "src": it.src.display().to_string(),
             "dst": it.dst.display().to_string(),
             "size": it.size,
@@ -254,9 +305,12 @@ fn save_journal(
         })).collect::<Vec<_>>(),
     });
     let tmp = path.with_extension("journal.tmp");
-    if std::fs::write(&tmp, v.to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    writeln!(file, "{v}")?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(path.parent().context("Missing journal directory")?)?.sync_all()?;
+    Ok(())
 }
 
 pub fn discard(journal: &Path) {
@@ -267,14 +321,13 @@ pub fn discard(journal: &Path) {
 /// preserves verify mode, and removes the journal only when the job finishes completely.
 pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let Some(mut data) = read_journal_data(journal) else {
-        let _ = std::fs::remove_file(journal);
-        return Ok(false);
+        anyhow::bail!("Invalid transfer journal retained: {}", journal.display());
     };
     tracker.set_verify(data.verify);
 
     let policy = dest_policy_for(&data.dest);
 
-    // Legacy v1 journal: fall back to transfer without deleting the journal until completion.
+    anyhow::ensure!(data.kind != Transfer::Move || (data.version == 3 && !data.items.is_empty()), "Legacy move requires manual recovery");
     if data.version < 2 || data.items.is_empty() {
         let r = transfer_inner(data.kind, &data.sources, &data.dest, tracker, Some(journal.to_path_buf()), Some(policy))?;
         if r {
@@ -292,29 +345,40 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     (tracker.on_progress)(done as u32, total_files as u32, None);
 
     let mut reserved: HashSet<PathBuf> = HashSet::new();
-    let mut last_flush = std::time::Instant::now();
     let kind = data.kind;
-    let verify = data.verify;
 
     for idx in 0..data.items.len() {
         if tracker.cancel.load(Ordering::Relaxed) {
-            save_journal(journal, kind, verify, &data.sources, &data.dest, &data.items, &data.moved_dirs);
             return Ok(false);
         }
         while tracker.paused.load(Ordering::Relaxed) && !tracker.cancel.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(30));
         }
 
+        if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         let item = &mut data.items[idx];
         match item.state {
-            ItemState::Done => continue,
+            ItemState::Done => {
+                anyhow::ensure!(exists(&item.dst), "Completed destination missing: {}", item.dst.display());
+                continue;
+            }
             ItemState::TargetCommitted => {
                 if kind == Transfer::Move {
                     if exists(&item.dst) {
                         if exists(&item.src) {
-                            crate::fileops::remove_recursive(&item.src)?;
+                            check_source(item)?;
+                            if std::fs::symlink_metadata(&item.src)?.is_symlink() {
+                                anyhow::ensure!(std::fs::read_link(&item.src)? == std::fs::read_link(&item.dst)?, "Link target changed");
+                            } else {
+                                anyhow::ensure!(std::fs::symlink_metadata(&item.dst)?.is_file(), "Invalid destination");
+                                verify_one(&item.src, &item.dst, Verify::Full)?;
+                            }
+                            sync_target(item)?;
+                            check_source(item)?;
+                            std::fs::remove_file(&item.src)?;
                         }
                         item.state = ItemState::Done;
+                        append_state(journal, idx, item)?;
                         tracker.results.lock().unwrap().push((item.src.clone(), item.dst.clone()));
                         tracker.bytes.add(item.size);
                         done += 1;
@@ -323,9 +387,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                     }
                     // Target missing: fall through to Pending if source still exists.
                     if !exists(&item.src) {
-                        item.state = ItemState::Done;
-                        done += 1;
-                        continue;
+                        anyhow::bail!("Both paths missing: {}", item.src.display());
                     }
                     item.state = ItemState::Pending;
                 } else {
@@ -345,7 +407,8 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             done += 1;
             continue;
         }
-        if kind == Transfer::Copy && exists(&item.dst) && verify_one(&item.src, &item.dst, verify).is_ok() {
+        if kind == Transfer::Move { check_source(item)?; }
+        if kind == Transfer::Copy && exists(&item.dst) && verify_one(&item.src, &item.dst, Verify::Full).is_ok() {
             item.state = ItemState::Done;
             tracker.results.lock().unwrap().push((item.src.clone(), item.dst.clone()));
             tracker.bytes.add(item.size);
@@ -367,23 +430,21 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             let src_path = item.src.clone();
             let dst_path = item.dst.clone();
             let size = item.size;
-            let actual = copy_one(&src_path, &dst_path, size, &tracker, &mut reserved, policy.strip_xattr)?;
+            let actual = copy_one(None, &src_path, &dst_path, size, &tracker, &mut reserved, policy.strip_xattr)?;
             data.items[idx].dst = actual.clone();
             data.items[idx].state = ItemState::TargetCommitted;
             if kind == Transfer::Move {
-                save_journal(journal, kind, verify, &data.sources, &data.dest, &data.items, &data.moved_dirs);
-                last_flush = std::time::Instant::now();
-                crate::fileops::remove_recursive(&src_path)?;
+                sync_target(&data.items[idx])?;
+                append_state(journal, idx, &data.items[idx])?;
+                check_source(&data.items[idx])?;
+                std::fs::remove_file(&src_path)?;
             }
             data.items[idx].state = ItemState::Done;
             tracker.results.lock().unwrap().push((src_path, actual));
         }
         done += 1;
         (tracker.on_progress)(done as u32, total_files as u32, Some(name));
-        if idx % 16 == 15 || last_flush.elapsed() >= Duration::from_millis(250) {
-            save_journal(journal, kind, verify, &data.sources, &data.dest, &data.items, &data.moved_dirs);
-            last_flush = std::time::Instant::now();
-        }
+        append_state(journal, idx, &data.items[idx])?;
     }
 
     if policy.clean_junk {
@@ -406,6 +467,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
 // ------------------------------------------------------------------ planning
 
 struct PlanFile {
+    replace: Option<String>,
     src: PathBuf,
     dst: PathBuf,
     size: u64,
@@ -460,6 +522,7 @@ fn dest_policy_for(dest_dir: &Path) -> DestPolicy {
 /// Walks one source and gives every entry a destination that does not overwrite anything:
 /// folders with the same name merge, everything else keeps both.
 fn plan_walk(
+    prompt: Option<&Tracker>,
     src: &Path,
     dst: &Path,
     dirs: &mut Vec<(PathBuf, PathBuf, bool)>,
@@ -476,9 +539,32 @@ fn plan_walk(
         if md.is_file() && !md.file_type().is_symlink() && clean_junk && crate::drives::is_macos_disk_junk(src) {
             return Ok(());
         }
-        let dst = if exists(dst) || reserved.contains(dst) { keep_both(dst, false, reserved) } else { dst.to_path_buf() };
+        let mut replace = None;
+        let existing = std::fs::symlink_metadata(dst).ok();
+        if let (Some(ask), Some(old)) = (prompt.and_then(|t| t.ask.as_ref()), existing.as_ref())
+            && md.is_file() && old.is_file() && !reserved.contains(dst) && !same_path(src, dst)
+        {
+            let token = identity(dst)?;
+            let conflict = Conflict {
+                src: src.into(), dst: dst.into(), src_dir: false, dst_dir: false,
+                src_size: md.len(), dst_size: old.len(),
+                src_time: md.modified().ok(), dst_time: old.modified().ok(),
+            };
+            match ask(&[conflict]).and_then(|v| v.first().copied()) {
+                Some(Resolve::Replace) => replace = Some(token),
+                Some(Resolve::KeepBoth) => {}
+                Some(Resolve::Skip) => return Ok(()),
+                None => {
+                    cancel.store(true, Ordering::Relaxed);
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+            }
+        }
+        let dst = if replace.is_none() && (existing.is_some() || reserved.contains(dst)) {
+            keep_both(dst, false, reserved)
+        } else { dst.to_path_buf() };
         reserved.insert(dst.clone());
-        files.push(PlanFile { src: src.to_path_buf(), dst, size: md.len() });
+        files.push(PlanFile { src: src.to_path_buf(), dst, size: md.len(), replace });
         return Ok(());
     }
     if !md.is_dir() {
@@ -496,7 +582,7 @@ fn plan_walk(
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
         }
         let e = e?;
-        plan_walk(&e.path(), &dst.join(e.file_name()), dirs, files, reserved, cancel, clean_junk)?;
+        plan_walk(prompt, &e.path(), &dst.join(e.file_name()), dirs, files, reserved, cancel, clean_junk)?;
     }
     Ok(())
 }
@@ -513,12 +599,13 @@ fn top_target(src: &Path, dest_dir: &Path, kind: Transfer, reserved: &HashSet<Pa
     let src_package = package_at(src);
     // a package keeps its suffix when it is renamed: "Safari copy.app", not "Safari.app copy"
     let copy_is_dir = src_dir && !src_package;
-    let dest_canon = dest_dir.canonicalize().with_context(|| format!("{} okunamadı", dest_dir.display()))?;
+
 
     // A folder inside itself would recurse forever (and for a move it would delete the copy).
     // The destination folder itself counts: pasting a folder into the folder is not a way to
     // make "name copy" — that is what pasting into its parent does.
     if src_dir {
+        let dest_canon = dest_dir.canonicalize()?;
         let src_canon = src.canonicalize().with_context(|| format!("{} okunamadı", src.display()))?;
         if dest_canon.starts_with(&src_canon) {
             let verb = if kind == Transfer::Move { "taşınamaz" } else { "kopyalanamaz" };
@@ -526,7 +613,7 @@ fn top_target(src: &Path, dest_dir: &Path, kind: Transfer, reserved: &HashSet<Pa
         }
     }
 
-    if same_path(src, &desired) {
+    if src == desired || (exists(&desired) && same_path(src, &desired)) {
         return Ok(match kind {
             // Cut and paste in the same folder changes nothing.
             Transfer::Move => None,
@@ -535,6 +622,7 @@ fn top_target(src: &Path, dest_dir: &Path, kind: Transfer, reserved: &HashSet<Pa
         });
     }
 
+    if !src_dir { return Ok(Some(desired)); }
     let taken = exists(&desired) || reserved.contains(&desired);
     if !taken || (src_dir && !src_package && is_real_dir(&desired) && !package_at(&desired)) {
         return Ok(Some(desired));
@@ -618,6 +706,7 @@ fn move_no_replace(
 /// Copies one regular file (or a symlink) to a task-exclusive stage file on the destination
 /// volume, verifies data and metadata, then commits without overwriting.
 fn copy_one(
+    replace: Option<&str>,
     src: &Path,
     desired_dst: &Path,
     size: u64,
@@ -728,7 +817,17 @@ fn copy_one(
         return Err(e);
     }
 
-    match move_no_replace(&stage, desired_dst, false, reserved) {
+    let mut commit = || -> anyhow::Result<PathBuf> {
+        if let Some(expected) = replace {
+            anyhow::ensure!(!tracker.cancel.load(Ordering::Relaxed), "Cancelled");
+            anyhow::ensure!(identity(desired_dst)? == expected, "Destination changed: {}", desired_dst.display());
+            std::fs::rename(&stage, desired_dst)?;
+            Ok(desired_dst.into())
+        } else {
+            move_no_replace(&stage, desired_dst, false, reserved)
+        }
+    };
+    match commit() {
         Ok(actual) => Ok(actual),
         Err(e) => {
             let _ = std::fs::remove_file(&stage);
@@ -832,7 +931,7 @@ fn transfer_inner(
                 if kind == Transfer::Move && is_real_dir(src) {
                     moved_dirs.push(src.clone());
                 }
-                if let Err(e) = plan_walk(src, &dst, &mut dirs, &mut files, &mut reserved, &tracker.cancel, policy.clean_junk) {
+                if let Err(e) = plan_walk((kind == Transfer::Copy).then_some(&*tracker), src, &dst, &mut dirs, &mut files, &mut reserved, &tracker.cancel, policy.clean_junk) {
                     if e.kind() == std::io::ErrorKind::Interrupted && tracker.cancel.load(Ordering::Relaxed) {
                         return Ok(false);
                     }
@@ -855,21 +954,22 @@ fn transfer_inner(
     let total_files = whole_dir_moves.len() + files.len();
     let mut journal_items: Vec<JournalItem> = files
         .iter()
-        .map(|f| JournalItem {
+        .map(|f| Ok(JournalItem {
+            identity: if kind == Transfer::Move { Some(identity(&f.src)?) } else { None },
             src: f.src.clone(),
             dst: f.dst.clone(),
             size: f.size,
             state: ItemState::Pending,
-        })
-        .collect();
+        }))
+        .collect::<std::io::Result<_>>()?;
     let journal = if files.is_empty() {
         existing_journal
     } else {
-        existing_journal.or_else(alloc_journal_path)
+        match existing_journal { Some(j) => Some(j), None => alloc_journal_path()? }
     };
     let verify = tracker.verify_mode();
     if let Some(j) = &journal {
-        save_journal(j, kind, verify, sources, dest_dir, &journal_items, &moved_dirs);
+        save_journal(j, kind, verify, sources, dest_dir, &journal_items, &moved_dirs)?;
     }
 
     tracker.bytes.set(0, total_bytes);
@@ -880,25 +980,20 @@ fn transfer_inner(
     dirs.sort_by_key(|(_, d, _)| d.components().count());
     for (_, d, _) in &dirs {
         if tracker.cancel.load(Ordering::Relaxed) {
-            if let Some(j) = &journal {
-                save_journal(j, kind, verify, sources, dest_dir, &journal_items, &moved_dirs);
-            }
             return Ok(false);
         }
         std::fs::create_dir_all(d)?;
     }
 
-    let mut last_flush = std::time::Instant::now();
     for (idx, f) in files.iter().enumerate() {
         if tracker.cancel.load(Ordering::Relaxed) {
-            if let Some(j) = &journal {
-                save_journal(j, kind, verify, sources, dest_dir, &journal_items, &moved_dirs);
-            }
             return Ok(false);
         }
         while tracker.paused.load(Ordering::Relaxed) && !tracker.cancel.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(30));
         }
+        if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
+        if kind == Transfer::Move { check_source(&journal_items[idx])?; }
         let name = f.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let actual_dst = if kind == Transfer::Move && same_device(&f.src, &f.dst) {
             // One volume: atomic no-replace rename (reallocating on concurrent clash).
@@ -908,28 +1003,29 @@ fn transfer_inner(
             journal_items[idx].state = ItemState::Done;
             actual
         } else {
-            let actual = copy_one(&f.src, &f.dst, f.size, &tracker, &mut reserved, policy.strip_xattr)?;
+            let actual = copy_one(f.replace.as_deref(), &f.src, &f.dst, f.size, &tracker, &mut reserved, policy.strip_xattr)?;
             journal_items[idx].dst = actual.clone();
             journal_items[idx].state = ItemState::TargetCommitted;
             // Across volumes (or a copy): the source goes only after data, metadata, verify and commit succeed.
             if kind == Transfer::Move {
+                sync_target(&journal_items[idx])?;
                 if let Some(j) = &journal {
-                    save_journal(j, kind, verify, sources, dest_dir, &journal_items, &moved_dirs);
-                    last_flush = std::time::Instant::now();
+                    append_state(j, idx, &journal_items[idx])?;
                 }
-                crate::fileops::remove_recursive(&f.src)?;
+                check_source(&journal_items[idx])?;
+                std::fs::remove_file(&f.src)?;
             }
             journal_items[idx].state = ItemState::Done;
             actual
         };
-        tracker.results.lock().unwrap().push((f.src.clone(), actual_dst));
+        // Undo for a new copy deletes its destination. Never apply that to a replacement.
+        if f.replace.is_none() {
+            tracker.results.lock().unwrap().push((f.src.clone(), actual_dst));
+        }
         done += 1;
         (tracker.on_progress)(done as u32, total_files as u32, Some(name));
         if let Some(j) = &journal {
-            if idx % 16 == 15 || last_flush.elapsed() >= Duration::from_millis(250) {
-                save_journal(j, kind, verify, sources, dest_dir, &journal_items, &moved_dirs);
-                last_flush = std::time::Instant::now();
-            }
+            append_state(j, idx, &journal_items[idx])?;
         }
     }
 
@@ -1032,6 +1128,31 @@ mod tests {
         Arc::new(Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))))
     }
 
+    #[test]
+    fn recovery_preserves_replacements_and_damaged_logs() {
+        let dir = scratch("identity");
+        let src = dir.join("source");
+        let dst = dir.join("target");
+        let journal = dir.join("state.journal");
+        std::fs::write(&src, b"abc").unwrap();
+        std::fs::write(&dst, b"abc").unwrap();
+        let mut item = JournalItem { identity: identity(&src).ok(), src: src.clone(), dst: dst.clone(), size: 3, state: ItemState::Pending };
+        save_journal(&journal, Transfer::Move, Verify::Off, &[src.clone()], &dir, &[item.clone()], &[]).unwrap();
+        item.state = ItemState::TargetCommitted;
+        append_state(&journal, 0, &item).unwrap();
+        std::fs::rename(&src, dir.join("old")).unwrap();
+        std::fs::write(&src, b"abc").unwrap();
+        assert!(resume(&journal, tracker()).is_err());
+        assert!(src.exists() && journal.exists());
+        std::fs::remove_file(&src).unwrap();
+        std::fs::remove_file(&dst).unwrap();
+        assert!(resume(&journal, tracker()).is_err());
+        std::fs::write(&journal, b"{").unwrap();
+        assert!(resume(&journal, tracker()).is_err());
+        assert!(journal.exists());
+        assert!(append_state(&dir.join("missing"), 0, &item).is_err());
+    }
+
     /// A tracker whose question channel counts calls: every one of these tests has to finish
     /// without one (that is what used to hang a paste into the same folder).
     fn asking(calls: Arc<AtomicUsize>) -> Arc<Tracker> {
@@ -1045,6 +1166,42 @@ mod tests {
 
     fn read(p: &Path) -> Vec<u8> {
         std::fs::read(p).unwrap()
+    }
+
+    #[test]
+    fn replacement_refuses_changed_destination_in_merged_folder() {
+        let d = scratch("changed-dest");
+        let src = d.join("sub");
+        let dest = d.join("dest");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir_all(dest.join("sub")).unwrap();
+        let target = dest.join("sub/a");
+        std::fs::write(src.join("a"), b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let mut t = Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false)));
+        t.ask = Some(Box::new(|conflicts| {
+            std::fs::write(&conflicts[0].dst, b"changed").unwrap();
+            Some(vec![Resolve::Replace])
+        }));
+        assert!(transfer(Transfer::Copy, &[src], &dest, Arc::new(t)).is_err());
+        assert_eq!(read(&target), b"changed");
+    }
+
+    #[test]
+    fn copy_conflict_choices() {
+        for (name, answer) in [("cancel", None), ("replace", Some(Resolve::Replace)), ("both", Some(Resolve::KeepBoth))] {
+            let d = scratch(name);
+            let src = d.join("a.txt");
+            let dest = d.join("dest");
+            std::fs::create_dir(&dest).unwrap();
+            std::fs::write(&src, b"new").unwrap();
+            std::fs::write(dest.join("a.txt"), b"old").unwrap();
+            let mut t = Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false)));
+            t.ask = Some(Box::new(move |_| answer.map(|r| vec![r])));
+            assert_eq!(transfer(Transfer::Copy, &[src], &dest, Arc::new(t)).unwrap(), answer.is_some());
+            assert_eq!(read(&dest.join("a.txt")), if name == "replace" { b"new" } else { b"old" });
+            assert_eq!(dest.join("a copy.txt").exists(), name == "both");
+        }
     }
 
     #[test]
@@ -1420,11 +1577,11 @@ mod tests {
         std::fs::write(dest_dir.join("two.txt"), b"222").unwrap();
         let jpath = jdir.join("test-resume.journal");
         let items = vec![
-            JournalItem { src: f1.clone(), dst: dest_dir.join("one.txt"), size: 3, state: ItemState::Done },
-            JournalItem { src: f2.clone(), dst: dest_dir.join("two.txt"), size: 3, state: ItemState::TargetCommitted },
-            JournalItem { src: f3.clone(), dst: dest_dir.join("three.txt"), size: 3, state: ItemState::Pending },
+            JournalItem { identity: identity(&f1).ok(), src: f1.clone(), dst: dest_dir.join("one.txt"), size: 3, state: ItemState::Done },
+            JournalItem { identity: identity(&f2).ok(), src: f2.clone(), dst: dest_dir.join("two.txt"), size: 3, state: ItemState::TargetCommitted },
+            JournalItem { identity: identity(&f3).ok(), src: f3.clone(), dst: dest_dir.join("three.txt"), size: 3, state: ItemState::Pending },
         ];
-        save_journal(&jpath, Transfer::Move, Verify::Full, &[f1, f2.clone(), f3.clone()], &dest_dir, &items, &[]);
+        save_journal(&jpath, Transfer::Move, Verify::Full, &[f1, f2.clone(), f3.clone()], &dest_dir, &items, &[]).unwrap();
 
         let meta = read_journal(&jpath).unwrap();
         assert_eq!(meta.done, 1);

@@ -1,4 +1,4 @@
-//! The Trash, the macOS half of `rf-win::recycle`: listing, restoring and emptying.
+//! The Trash: listing, restoring and emptying.
 //!
 //! There is one Trash per volume (`~/.Trash` for the home volume, `/Volumes/X/.Trashes/<uid>`
 //! for the others, and none on most network shares). Listing shows the home Trash; restore

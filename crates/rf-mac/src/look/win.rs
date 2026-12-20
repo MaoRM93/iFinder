@@ -1,10 +1,10 @@
-//! DirectLook's window helpers, the macOS half of `rf-win::look::win`.
+//! DirectLook's window helpers:win`.
 //!
 //! GPUI owns the window; the placement calls that Windows needs (topmost, taskbar, owner) are
 //! done through GPUI's own window options in the shared code. The work area comes from
 //! CoreGraphics so the preview can be centred without AppKit main-thread access.
 
-use crate::HWND;
+use crate::WindowHandle;
 
 /// The work area of the display under the cursor, in logical points: `[x, y, width, height]`.
 pub fn work_area_at_cursor() -> [f32; 4] {
@@ -16,22 +16,22 @@ pub fn work_area_at_cursor() -> [f32; 4] {
 
 /// The work area of the display the window is on; the main display until GPUI exposes which
 /// screen a window is on.
-pub fn work_area_of(_hwnd: HWND) -> [f32; 4] {
+pub fn work_area_of(_hwnd: WindowHandle) -> [f32; 4] {
     work_area_at_cursor()
 }
 
 pub fn allow_any_foreground() {}
 
-pub fn set_topmost(hwnd: HWND, on: bool) {
+pub fn set_topmost(hwnd: WindowHandle, on: bool) {
     let _ = crate::window::set_topmost(hwnd, on);
 }
 
-pub fn set_rect(hwnd: HWND, rect: [f32; 4], scale: f32) {
+pub fn set_rect(hwnd: WindowHandle, rect: [f32; 4], scale: f32) {
     let [x, y, w, h] = rect;
     crate::window::place(hwnd, [(x * scale).round() as i32, (y * scale).round() as i32, ((x + w) * scale).round() as i32, ((y + h) * scale).round() as i32]);
 }
 
-pub fn set_show_in_taskbar(_hwnd: HWND, _show: bool) {}
+pub fn set_show_in_taskbar(_hwnd: WindowHandle, _show: bool) {}
 
 pub fn process_running(exe: &str) -> bool {
     let stem = exe.trim_end_matches(".exe");
@@ -48,6 +48,6 @@ pub fn in_top_strip(p: (i32, i32), width: i32, strip: i32) -> bool {
     p.1 >= 0 && p.1 < strip
 }
 
-pub fn pointer_in_top_strip(hwnd: HWND, strip: i32) -> bool {
+pub fn pointer_in_top_strip(hwnd: WindowHandle, strip: i32) -> bool {
     crate::window::pointer_in_top_strip(hwnd, strip)
 }

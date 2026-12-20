@@ -1,4 +1,4 @@
-//! The keys DirectLook understands, the macOS half of `rf-win::look::keys`.
+//! The keys DirectLook understands:keys`.
 //!
 //! The virtual-key numbers are Windows'; macOS key handling goes through GPUI's key events,
 //! which the viewers already receive. The types are here so the shared code compiles.

@@ -1,4 +1,4 @@
-//! Finder's selection, the macOS half of `rf-win::look::target`.
+//! Finder's selection:target`.
 //!
 //! Finding what the Finder has selected needs Apple Events (and the user's permission); until
 //! that milestone DirectLook shows what it is given on the command line, and `selected_path`

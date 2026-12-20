@@ -15,6 +15,8 @@ use rf_core::previewpane::{self as pp, VisualKind};
 impl Preview {
     /// The pane for a box `size` = (width, height) in logical pixels (its top border is already taken off the height).
     pub(super) fn render_wide(&mut self, path: PathBuf, e: Entry, size: (f32, f32), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Motion (T11): this pass draws the target's own content unless a branch below says otherwise
+        self.content_ready = true;
         let p = Palette::for_window(window);
         let cat = icons::category(&e);
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -53,6 +55,8 @@ impl Preview {
         let bar_h = if playable { 36. + 8. } else { 0. };
         let (vw, vh) = (inner.visual_w, (inner.visual_h - bar_h).max(40.));
         let visual: AnyElement = if video_on {
+            // the video is painted by its own player window, not by this element tree (no fade)
+            self.content_ready = false;
             let me = cx.entity().downgrade();
             let hp = path.clone();
             div()
@@ -72,6 +76,8 @@ impl Preview {
                 )
                 .into_any_element()
         } else if handler {
+            // a hosted (out-of-tree) preview window draws the picture: no fade
+            self.content_ready = false;
             let me = cx.entity().downgrade();
             let hp = path.clone();
             div()
@@ -189,7 +195,7 @@ impl Preview {
         // ---- the actions column at the right (wide panes only)
         let actions = inner.actions_w.zip(hash_side).map(|(w, el)| v_flex().id("pv-wide-actions").w(px(w)).flex_shrink_0().h_full().overflow_y_scroll().child(el));
 
-        h_flex()
+        let wide: AnyElement = h_flex()
             .id("preview-wide")
             .size_full()
             .p_3()
@@ -200,7 +206,8 @@ impl Preview {
             .child(info)
             .children(block)
             .children(actions)
-            .into_any_element()
+            .into_any_element();
+        self.revealed(&path, wide)
     }
 
     /// The hash action of the pane: the button, or the panel once it was pressed. Folders have none.

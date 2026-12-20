@@ -1,4 +1,4 @@
-//! Folder sizes, the macOS half of `rf-win::foldersize`: the Size column, the preview pane and
+//! Folder sizes: the Size column, the preview pane and
 //! Properties share one cache, and measuring walks the tree on background threads.
 
 use std::collections::{HashMap, HashSet};

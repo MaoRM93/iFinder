@@ -1,4 +1,4 @@
-//! PDF pages, the macOS half of `rf-win::look::pdf`.
+//! PDF pages:pdf`.
 //!
 //! PDFKit draws a page into an image at the width asked for; the pixels come back through a
 //! Core Graphics bitmap context (the same `image` crate the rest of the preview uses is used

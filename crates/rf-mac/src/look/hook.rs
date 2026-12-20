@@ -1,4 +1,4 @@
-//! The system-wide key hook (Space over the Finder), the macOS half of `rf-win::look::hook`.
+//! The system-wide key hook (Space over the Finder):hook`.
 //!
 //! macOS delivers global keys through an event tap, which needs Accessibility permission; that
 //! is part of the Finder-integration milestone. The handle is kept so the shared lifecycle

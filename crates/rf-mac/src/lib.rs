@@ -1,17 +1,8 @@
-//! rf-mac: the macOS platform layer of Brysk.
-//!
-//! `rf-win` re-exports this crate on macOS (its Windows modules are cfg-gated) and is itself
-//! the Windows platform layer, so `rf-app` keeps calling `rf_win::<module>` on both. The modules below mirror
-//! `crates/rf-win`'s public surface; portable modules are included from that tree with
-//! `#[path]` so the two platforms cannot drift, and the rest are macOS implementations or
-//! typed stubs for subsystems that do not exist here (see docs/port-macos.md).
-//!
+//! Native macOS services for iFinder.
 //! Every function in this crate may block (disk, network, AppKit); never call them on the UI
 //! thread unless the module says otherwise.
 
-/// The opaque window handle the interface passes around. On Windows this is a real `HWND`;
-/// here it is a pointer-sized id (`0` = none) and the window helpers are no-ops.
-pub type HWND = isize;
+pub type WindowHandle = isize;
 
 pub fn process_age_ms() -> u64 {
     use std::sync::OnceLock;
@@ -22,6 +13,7 @@ pub fn process_age_ms() -> u64 {
 // ---- modules with a macOS implementation ----
 pub mod accent;
 pub mod clipboard;
+pub mod cloud;
 pub mod ctxmenu;
 pub mod datefmt;
 pub mod dialogs;
@@ -51,7 +43,7 @@ pub mod quick_actions;
 pub mod recycle;
 pub mod shell;
 pub mod single_instance;
-pub mod sta;
+pub mod platform;
 pub mod thumbs;
 pub mod tags;
 pub mod tray;
@@ -73,9 +65,9 @@ pub use osver::{has_full_disk_access, open_full_disk_access_settings};
 mod stubs;
 pub use stubs::*;
 
-/// A Windows `RECT` in physical pixels, kept for the signatures the interface shares.
+/// Screen rectangle in physical pixels for platform calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RECT {
+pub struct ScreenRect {
     pub left: i32,
     pub top: i32,
     pub right: i32,

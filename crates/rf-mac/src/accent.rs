@@ -1,4 +1,4 @@
-//! The system accent colour and the light/dark appearance, the macOS half of `rf-win::accent`.
+//! The system accent colour and the light/dark appearance.
 //!
 //! macOS gives one accent colour for the whole system (System Settings → Appearance); the
 //! seven shades are derived from it exactly as Windows' palette does, so the theme code is

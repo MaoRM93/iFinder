@@ -204,17 +204,6 @@ fn collect(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
     COLLECT.with(|c| c.borrow_mut().take()).unwrap_or_default()
 }
 
-/// A page that only the Windows build has (the dock, the desktop it draws, the speed test and the folder organizer): said in one
-/// line rather than showing switches that do nothing. The page list leaves these pages out on other platforms; this is what a
-/// direct link (for example a launch argument) shows.
-fn not_on_mac(p: &Palette) -> Vec<AnyElement> {
-    vec![
-        v_flex()
-            .p_6()
-            .child(div().text_sm().text_color(p.text_secondary).child(t!("Bu sayfa Windows'a özgüdür; macOS sürümünde yok.")))
-            .into_any_element(),
-    ]
-}
 
 fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     match page {
@@ -348,7 +337,7 @@ pub(crate) fn beside(control: AnyElement) -> Div {
 }
 
 pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
-    card_body_with_icon(p, crate::material_icons::render(icon, px(18.), p.text), title, desc, control)
+    card_body_with_icon(p, crate::material_icons::render(icon, px(19.), p.text), title, desc, control)
 }
 
 fn card_body_with_icon(p: &Palette, icon: AnyElement, title: SharedString, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
@@ -443,7 +432,7 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
                 Some(g) => d.child(
                     content.with_animation(
                         ("exp-open", g as usize),
-                        Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        crate::motion::enter(crate::motion::MEDIUM),
                         |el, t| el.opacity(t).mt(px(-6. * (1. - t))),
                     ),
                 ),
@@ -610,7 +599,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool) 
                 })
                 .when(on && lens, |d| d.child(crate::glass::lens_probe(crate::glass::SLOT_SETTINGS, crate::glass::key_of(&i))))
                 .when(!on, |d| d.hover(|s| s.bg(p.hover)))
-                .child(crate::material_icons::render(icon, px(17.), if on { p.accent } else { p.text_secondary }))
+                .child(crate::material_icons::render(icon, px(18.), if on { p.accent } else { p.text }))
                 .when(!strip, |d| d.child(h_flex().gap_2().items_center().child(crate::i18n::t(label)).when(experimental(pg), |d| d.child(experimental_pill(p)))))
                 .on_click({
                     let search = search.clone();
@@ -1232,7 +1221,7 @@ fn macos_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         tx("未授予", "Not granted")
     };
     let mut cards = vec![
-        section(p, "macOS"),
+        section(p, tx("权限", "Permissions")),
         card(
             p,
             L::ShieldCheck,
@@ -1316,7 +1305,7 @@ pub(crate) fn accent_answer(text: &str) -> Result<String, String> {
     rf_mac::accent::parse_hex(text).map(rf_mac::accent::to_hex).ok_or_else(|| t!("Rengi #RRGGBB biçiminde yazın, örneğin #F7630C.").to_string())
 }
 
-/// The accent colour: Windows' own, one of a few, or any colour written as #RRGGBB.
+/// Choose the system accent, a preset or a custom colour.
 fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
     let current = rf_mac::accent::parse_hex(&s.accent_color);
     let chip = |id: &'static str, label: &'static str, on: bool, p: &Palette| {
@@ -1590,7 +1579,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
         .h(px(24.))
         .flex_shrink_0()
         .cursor_pointer()
-        .rounded(px(12.))
+        .rounded_full()
         .border_1()
         .border_color(transparent_black())
         .track_focus(&focus)
@@ -1922,8 +1911,6 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         None,
         None,
         move || {
-            // the same sections the Home page draws: devices and network locations come from the Windows shell, and macOS has
-            // neither, so those switches are left out there
             let sections: &[(&str, &str, &str)] = &[
                 ("quick", "hm-quick", "Hızlı Erişim"),
                 ("drives", "hm-drives", "Birimler"),
@@ -2216,11 +2203,8 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v
 }
 
-/// Whether this build runs the command: mapping and disconnecting network drives is the Windows shell, and the folder organizer is
-/// part of the Windows build (`organizer_mac` only keeps the names). Listing them under keyboard shortcuts on macOS would offer
-/// commands that do nothing.
 fn action_available(action: &str) -> bool {
-    !matches!(action, "MapNetworkDrive" | "DisconnectNetworkDrive" | "OrganizeFolder")
+    !matches!(action, "OrganizeFolder")
 }
 
 /// The command's name on this platform (macOS calls its bin the Trash, not the Recycle Bin).
@@ -2336,7 +2320,7 @@ fn actions(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                             div()
                                 .px_2()
                                 .py_0p5()
-                                .rounded(px(4.))
+                                .rounded(crate::theme::RADIUS_THUMB)
                                 .bg(p.hover)
                                 .text_xs()
                                 .text_color(if clash.is_some() && !waiting {
@@ -2743,82 +2727,18 @@ mod ext_tests {
 }
 
 fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
-    #[cfg(windows)]
-    let start_on = rf_mac::dialogs::starts_with_windows();
-    // (the hybrid renderer and its counters are the Windows fork of GPUI; macOS always draws on Metal)
-    #[cfg(windows)]
-    let live = {
-        let load = hybrid::load_snapshot();
-        let pct = |v: Option<f32>| v.map(crate::i18n::pct).unwrap_or_else(|| "—".into());
-        format!(
-            "{} {}  {} {}  {} {}  {} {:.1} ms  {} {}",
-            t!("Şu an:"),
-            hybrid::current_backend_label(),
-            t!("GPU yükü"),
-            pct(load.gpu_percent),
-            t!("CPU yükü"),
-            pct(load.cpu_percent),
-            t!("son kare"),
-            load.last_frame_ms,
-            hybrid::switch_count(),
-            t!("geçiş")
-        )
-    };
-    #[cfg(windows)]
-    let dfm_on = crate::DEFAULT_FM.load(std::sync::atomic::Ordering::Relaxed);
-    #[cfg(windows)]
-    let dialogs_on = crate::FILE_DIALOGS.load(std::sync::atomic::Ordering::Relaxed);
-    // (only looks: the copy is made when the switch is turned on)
-    #[cfg(windows)]
-    let has_dll = std::env::current_exe().is_ok_and(|e| e.with_file_name(rf_mac::dialog_reg::DLL_NAME).exists());
-    // while Brysk is the default file manager: archives can be given to it too (only the
-    // user can pick the default app, in Windows' own page)
-    #[cfg(windows)]
-    let archives = dfm_on.then(|| {
-        card(
-            p,
-            L::FileArchive,
-            t!("Arşivleri Brysk ile aç"),
-            Some(t!("Zip, 7z, rar, tar için varsayılan uygulama Windows'ta seçilir. Açılan sayfada Brysk'ı varsayılan yapın.")),
-            button("dfm-arch", p, t!("Varsayılan uygulamalar"), |_, _| {
-                let page = format!("ms-settings:defaultapps?registeredAppUser={}", rf_mac::default_fm::APP_NAME);
-                if let Err(e) = rf_mac::shell::open(std::path::Path::new(&page)) {
-                    log::warn!("default apps page: {e:#}");
-                }
-            }),
-        )
-    });
     let mut out = vec![
         link_row(p, "export", L::Upload, t!("Ayarları dışa aktar"), None, |window, cx| pick_into(window, cx, t!("Ayarları dışa aktar"), PickTarget::Export)),
         link_row(p, "import", L::Download, t!("Ayarları içe aktar"), None, |window, cx| pick_into(window, cx, t!("Ayarları içe aktar"), PickTarget::Import)),
         link_row(p, "edit-file", L::FilePen, t!("Ayar dosyasını düzenle"), None, |_, _| {
             if let Some(path) = settings::path() {
                 std::thread::spawn(move || {
-                    // TextEdit (or the default app) on macOS; Notepad on Windows, as it always was
-                    #[cfg(windows)]
-                    let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
-                    #[cfg(not(windows))]
                     if let Err(e) = rf_mac::shell::open(&path) {
                         log::warn!("open settings.toml: {e:#}");
                     }
                 });
             }
         }),
-        #[cfg(windows)]
-        card(
-            p,
-            L::Power,
-            t!("Windows başladığında Brysk'ı aç"),
-            None,
-            switch("start-win", p, start_on, move |window, _| {
-                if let Ok(exe) = std::env::current_exe() {
-                    if let Err(e) = rf_mac::dialogs::set_start_with_windows(&exe, !start_on) {
-                        log::warn!("start with Windows: {e}");
-                    }
-                }
-                window.refresh();
-            }),
-        ),
         card(
             p,
             L::PanelBottom,
@@ -2829,16 +2749,6 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
                 t!("Bildirim alanında bir simge kalır; yeni pencere anında açılır")
             }),
             sw("background", p, s.run_in_background, |s, v| s.run_in_background = v),
-        ),
-        // (notification delivery is `rf_mac::tray::notify`: a no-op on macOS until UNUserNotificationCenter is wired, so the switch would
-        // promise a notification that never comes)
-        #[cfg(windows)]
-        card(
-            p,
-            L::Bell,
-            t!("Uzun işlemler bitince bildirim göster"),
-            Some(t!("Kopyalama, taşıma, sıkıştırma 10 saniyeden uzun sürdüyse ve Brysk önde değilse")),
-            sw("notify-ops", p, s.notify_long_ops, |s, v| s.notify_long_ops = v),
         ),
         card(
             p,
@@ -2858,14 +2768,6 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             ),
         ),
         section(p, t!("Performans")),
-        #[cfg(windows)]
-        card(
-            p,
-            L::Zap,
-            t!("Hızlı dosya işlemleri"),
-            Some(t!("Kopyalama, başka sürücüye taşıma ve kalıcı silme kendi paralel motorumuzla. Kapalıyken her şey Windows'un motoruyla yapılır.")),
-            sw("fast-ops", p, s.fast_file_ops, |s, v| s.fast_file_ops = v),
-        ),
         card(
             p,
             L::ShieldCheck,
@@ -2896,88 +2798,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
                 |s, v| s.copy_speed_limit = v,
             ),
         ),
-        // (the status bar's performance row includes the GPU/CPU badge, whose click cycles the Windows hybrid renderer; on macOS the
-        // badge would be a dead control, so the setting is left out until the badge is platform-aware)
-        #[cfg(windows)]
-        card(
-            p,
-            L::Activity,
-            t!("Durum çubuğunda performans bilgisi"),
-            Some(t!("Klasörün listelenme süresi ve çizim yöntemi (GPU / CPU)")),
-            sw("perf-info", p, s.show_perf_info, |s, v| s.show_perf_info = v),
-        ),
-        // (the hybrid GPU/CPU renderer is the Windows fork of GPUI; macOS always draws on Metal, so a renderer choice would do nothing)
-        #[cfg(windows)]
-        shell(p)
-            .child(card_body(
-                p,
-                L::Activity,
-                t!("Çizim yöntemi").into(),
-                Some(t!("Otomatik: açılışta ekran kartı denetlenir, sorun yoksa arayüz GPU ile çizilir. GPU doluyken (oyun, render) CPU'ya geçer, boşalınca geri döner. Geçiş fark edilmez.").into()),
-                Some(dropdown(
-                    "renderer",
-                    p,
-                    s.renderer,
-                    vec![(RendererPref::Auto, t!("Otomatik").into()), (RendererPref::Gpu, "GPU".into()), (RendererPref::Cpu, "CPU".into())],
-                    |s, v| s.renderer = v,
-                )),
-            ))
-            .child(div().pl(px(56.)).pr_4().pb_3().text_xs().text_color(p.text_tertiary).child(live))
-            .into_any_element(),
-        #[cfg(windows)]
-        section(p, t!("Deneysel")),
-        #[cfg(windows)]
-        card(
-            p,
-            L::AppWindow,
-            t!("Varsayılan dosya yöneticisi olarak ayarla"),
-            Some(t!("Klasörler ve Win+E Brysk ile açılır. Yalnızca bu kullanıcı için; istediğiniz an geri alınır.")),
-            switch("dfm", p, dfm_on, move |window, _| {
-                let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
-                std::thread::spawn(move || {
-                    let classes = rf_mac::default_fm::CLASSES;
-                    let r = if dfm_on { rf_mac::default_fm::disable(classes) } else { rf_mac::default_fm::enable(&exe, classes) };
-                    if let Err(e) = r {
-                        log::warn!("default file manager: {e:#}");
-                    }
-                    crate::DEFAULT_FM.store(rf_mac::default_fm::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-                });
-                window.refresh();
-            }),
-        ),
     ];
-    #[cfg(windows)]
-    out.extend(archives);
-    // other apps' Open / Save / folder dialogs show Brysk (needs rustyfiles_dialog.dll)
-    #[cfg(windows)]
-    out.push(card(
-        p,
-        L::FolderOpen,
-        t!("Aç / Kaydet pencerelerinde Brysk"),
-        Some(if has_dll {
-            t!("Uygulamaların dosya açma, kaydetme ve klasör seçme pencereleri Brysk ile açılır. Pencereye kendi seçeneklerini ekleyen uygulamalarda Windows'un penceresi açılır. Açık uygulamalarda, yeniden başlatınca geçerli olur.")
-        } else {
-            t!("rustyfiles_dialog.dll bulunamadı: Brysk'ı kurulum betiğiyle kurun.")
-        }),
-        switch("dlg", p, dialogs_on, move |window, _| {
-            if !has_dll && !dialogs_on {
-                return;
-            }
-            std::thread::spawn(move || {
-                let classes = rf_mac::dialog_reg::CLASSES;
-                let r = match (dialogs_on, crate::dialog_dll()) {
-                    (true, _) => rf_mac::dialog_reg::disable(classes),
-                    (false, Some(dll)) => rf_mac::dialog_reg::enable(&dll, classes),
-                    (false, None) => Ok(()),
-                };
-                if let Err(e) = r {
-                    log::warn!("file dialogs: {e:#}");
-                }
-                crate::FILE_DIALOGS.store(rf_mac::dialog_reg::is_enabled(classes), std::sync::atomic::Ordering::Relaxed);
-            });
-            window.refresh();
-        }),
-    ));
     out.extend([
         card(
             p,
@@ -3116,7 +2937,7 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
                 .w(relative(0.3))
                 .with_animation(
                     "upd-sweep",
-                    Animation::new(std::time::Duration::from_millis(1200)).repeat().with_easing(ease_in_out),
+                    Animation::new(std::time::Duration::from_millis(1200)).repeat().with_max_fps(30.).with_easing(ease_in_out),
                     |el, t| el.left(relative(-0.3 + 1.3 * t)),
                 )
                 .into_any_element(),
@@ -3136,7 +2957,7 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
                         .w(px(120.))
                         .with_animation(
                             "upd-run",
-                            Animation::new(std::time::Duration::from_millis(1000)).repeat(),
+                            Animation::new(std::time::Duration::from_millis(1000)).repeat().with_max_fps(30.),
                             |el, t| el.left(relative(-0.2 + 1.2 * t)),
                         ),
                 )
@@ -3272,6 +3093,13 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             "https://github.com/mishamyrt/finder-replace",
             FINDER_REPLACE_ICON.clone(),
         ),
+        credit_row(
+            p,
+            "filee-source",
+            "filee",
+            "https://github.com/filee-cli/filee",
+            None,
+        ),
         link_row(
             p,
             "license",
@@ -3356,16 +3184,16 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
         PickTarget::Export => 2,
         PickTarget::Import => 3,
     };
-    rf_mac::sta::run(move |owner| {
+    rf_mac::platform::spawn_blocking(move || {
         use rf_mac::dialogs::{Pick, pick};
         fn f(v: &[(String, String)]) -> Vec<(&str, &str)> {
             v.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
         }
         let r = match kind {
-            0 => pick(owner, &title, Pick::File { filters: &f(&images) }),
-            1 => pick(owner, &title, Pick::File { filters: &f(&exe) }),
-            2 => pick(owner, &title, Pick::Save { filters: &f(&toml), default_name: "Brysk-ayarlar.toml" }),
-            _ => pick(owner, &title, Pick::File { filters: &f(&toml) }),
+            0 => pick(&title, Pick::File { filters: &f(&images) }),
+            1 => pick(&title, Pick::File { filters: &f(&exe) }),
+            2 => pick(&title, Pick::Save { filters: &f(&toml), default_name: "iFinder-settings.toml" }),
+            _ => pick(&title, Pick::File { filters: &f(&toml) }),
         };
         let _ = tx.send(r);
     });
@@ -3440,172 +3268,8 @@ mod search_tests {
         assert!(titles("   ").is_empty());
     }
 
-    /// Builds the Dock page the way the search does (the builders note their texts) and returns what was noted.
-    #[cfg(windows)]
-    fn noted_on_the_dock_page(s: &Settings, p: &Palette) -> Vec<Found> {
-        COLLECT.with(|c| *c.borrow_mut() = Some(Vec::new()));
-        COLLECT_AT.with(|a| a.set((Page::Dock, None)));
-        let _ = crate::dock_page::page(p, s, None);
-        COLLECT.with(|c| c.borrow_mut().take()).unwrap_or_default()
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn the_weather_from_position_card_stands_directly_after_the_weather_city_row() {
-        crate::dock_page::while_turkish(|| {
-            let p = Palette::light();
-            let s = Settings { dock_enabled: true, ..Default::default() };
-            let titles: Vec<String> = noted_on_the_dock_page(&s, &p).into_iter().map(|f| f.title).collect();
-            let city = titles.iter().position(|t| t == "Hava durumu şehri").expect("the city row");
-            assert_eq!(titles.get(city + 1).map(String::as_str), Some("Konumumu kullan"), "{titles:?}");
-            // and it is in the left island's section, not after the last one: the next row after it is the middle island's first
-            assert!(city + 2 < titles.len(), "the page goes on after the card: {titles:?}");
-            assert_eq!(titles.iter().filter(|t| *t == "Konumumu kullan").count(), 1);
-        });
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn the_dock_page_follows_the_look_page_and_the_search_finds_every_dock_setting_on_it() {
-        crate::dock_page::while_turkish(|| {
-            let at = |pg: Page| PAGES.iter().position(|x| x.0 == pg).unwrap();
-            assert_eq!(at(Page::Dock), at(Page::Appearance) + 1, "the Dock page comes right after Görünüm");
-            for p in [Palette::light(), Palette::dark()] {
-                // dock off (the dimmed rows) and on (the live ones): the same texts are noted either way
-                for dock_enabled in [false, true] {
-                    let s = Settings { dock_enabled, ..Default::default() };
-                    let noted = noted_on_the_dock_page(&s, &p);
-                    let entries = crate::dock_page::entries();
-                    // (the weather-from-position card stands right after the weather city's row, inside the page, and notes its texts too)
-                    // (and the card of the right island's own buttons, at the end of the right island's section: one more)
-                    // (and the card of what our control centre shows, right under that switch: one more)
-                    let extra = crate::dock::weather_card::cards(&p, &s).len() + 2;
-                    assert_eq!(noted.len(), entries.len() + extra, "one card per entry, none dropped and none twice");
-                    assert_eq!(noted.last().map(|f| f.title.as_str()), Some("Durum simgeleri"), "the buttons' card closes the page");
-                    for e in &entries {
-                        // searched by its own title, and by a word of its description, it is found and opens the Dock page
-                        let hits = matching(noted.clone(), e.title);
-                        assert!(hits.iter().any(|f| f.title == e.title && f.page == Page::Dock), "{} is not found by its title", e.field);
-                        if let Some(d) = e.desc {
-                            let word = d.split_whitespace().find(|w| w.chars().count() > 6).unwrap_or(d);
-                            assert!(matching(noted.clone(), word).iter().any(|f| f.title == e.title), "{} is not found by `{word}`", e.field);
-                        }
-                    }
-                    assert!(noted.iter().all(|f| f.page == Page::Dock));
-                }
-            }
-        });
-    }
 }
 
-#[cfg(all(test, windows))]
-mod desktop_page_tests {
-    use super::{COLLECT, COLLECT_AT, Found, PAGES, Page, experimental, matching, page_title};
-    use crate::settings::Settings;
-    use crate::theme::Palette;
-
-    fn noted_on_the_desktop_page(s: &Settings, p: &Palette) -> Vec<Found> {
-        COLLECT.with(|c| *c.borrow_mut() = Some(Vec::new()));
-        COLLECT_AT.with(|a| a.set((Page::Desktop, None)));
-        let _ = crate::desktop_page::page(p, s);
-        COLLECT.with(|c| c.borrow_mut().take()).unwrap_or_default()
-    }
-
-    #[test]
-    fn the_desktop_page_follows_the_dock_page_and_the_search_finds_every_desktop_setting_on_it() {
-        crate::dock_page::while_turkish(|| {
-            let at = |pg: Page| PAGES.iter().position(|x| x.0 == pg).unwrap();
-            assert_eq!(at(Page::Desktop), at(Page::Dock) + 1, "the Masaüstü page comes right after Dock");
-            for p in [Palette::light(), Palette::dark()] {
-                for dock_enabled in [false, true] {
-                    let s = Settings { dock_enabled, ..Default::default() };
-                    let noted = noted_on_the_desktop_page(&s, &p);
-                    let entries = crate::desktop_page::entries();
-                    assert_eq!(noted.len(), entries.len(), "one card per entry, none dropped and none twice");
-                    for e in &entries {
-                        let hits = matching(noted.clone(), e.title);
-                        assert!(hits.iter().any(|f| f.title == e.title && f.page == Page::Desktop), "{} is not found by its title", e.field);
-                    }
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn both_experimental_pages_are_marked_and_the_mark_is_not_part_of_their_names() {
-        crate::dock_page::while_turkish(|| {
-            let exp: Vec<Page> = PAGES.iter().map(|x| x.0).filter(|p| experimental(*p)).collect();
-            assert_eq!(exp, [Page::Dock, Page::Desktop], "exactly these two");
-            for (page, _, name) in PAGES {
-                let title = page_title(page, name);
-                if experimental(page) {
-                    assert!(title.starts_with(name) && title.ends_with("(deneysel)"), "{title}");
-                    assert!(!name.contains("eney"), "the name in the list stays plain so the search and the translation find it: {name}");
-                } else {
-                    assert_eq!(title, name, "a page that is not experimental is not marked");
-                }
-            }
-            // the mark and the title word have their English pair
-            let en: std::collections::HashSet<&str> = crate::i18n_en::EN.iter().map(|(k, _)| *k).collect();
-            assert!(en.contains("Deneysel") && en.contains("deneysel"));
-            assert!(en.contains("Masaüstü"));
-        });
-    }
-
-    /// The text of the function that starts with `signature`, from its opening brace to the matching closing one (string literals are
-    /// skipped, so a brace inside a text does not count). The page's own braces end it, not a marker comment that may be moved.
-    fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
-        let start = src.find(signature).unwrap_or_else(|| panic!("{signature} is not in the file any more"));
-        let open = start + src[start..].find('{').expect("a body");
-        let (mut depth, mut in_str, mut esc) = (0usize, false, false);
-        for (i, c) in src[open..].char_indices() {
-            if in_str {
-                match (esc, c) {
-                    (true, _) => esc = false,
-                    (false, '\\') => esc = true,
-                    (false, '"') => in_str = false,
-                    _ => {}
-                }
-                continue;
-            }
-            match c {
-                '"' => in_str = true,
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return &src[open..open + i + 1];
-                    }
-                }
-                _ => {}
-            }
-        }
-        panic!("{signature} has no closing brace");
-    }
-
-    #[test]
-    fn the_body_finder_stops_at_the_functions_own_closing_brace() {
-        let src = "fn a() { let s = \"}{\"; if x { y } }
-fn b() { z }";
-        assert_eq!(fn_body(src, "fn a("), "{ let s = \"}{\"; if x { y } }");
-        assert_eq!(fn_body(src, "fn b("), "{ z }");
-    }
-
-    #[test]
-    fn nothing_of_the_dock_or_the_desktop_is_on_the_developer_or_advanced_page() {
-        // the pages' builders live in this file: their source must not read or write a dock_*, shell_* (but shell_submenu) or desktop_* field
-        let src = include_str!("settings_view.rs");
-        let dev = fn_body(src, "fn dev(p: &Palette");
-        let adv = fn_body(src, "fn advanced(p: &Palette");
-        // (a finder that found the wrong text would let anything through: both pages are long and are made of rows)
-        assert!(dev.len() > 300 && adv.len() > 300, "{} {}", dev.len(), adv.len());
-        for (name, body) in [("dev", dev), ("advanced", adv)] {
-            for needle in [".dock_", ".shell_desktop", ".shell_win", ".shell_own", ".shell_tray", ".shell_hide", ".desktop_"] {
-                assert!(!body.contains(needle), "{name} page still touches {needle}");
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 mod hyperglass_tests {

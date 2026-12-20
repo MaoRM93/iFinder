@@ -12,6 +12,9 @@ use gpui_kit::{
 
 fn svg_for(icon: L) -> Option<(&'static str, &'static str)> {
     Some(match icon {
+        L::ArrowDown => ("arrow_downward", include_str!("../assets/material-icons/arrow_downward.svg")),
+        L::Save => ("save", include_str!("../assets/material-icons/editor/save.svg")),
+        L::Ellipsis => ("more_horiz", include_str!("../assets/material-icons/more_horiz.svg")),
         L::ALargeSmall => ("format_size", include_str!("../assets/material-icons/format_size.svg")),
         L::Activity => ("monitoring", include_str!("../assets/material-icons/monitoring.svg")),
         L::AppWindow => ("web_asset", include_str!("../assets/material-icons/web_asset.svg")),
@@ -102,8 +105,16 @@ fn svg_for(icon: L) -> Option<(&'static str, &'static str)> {
     })
 }
 
-fn cache() -> &'static Mutex<HashMap<(&'static str, u32), Option<Arc<RenderImage>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(&'static str, u32), Option<Arc<RenderImage>>>>> = OnceLock::new();
+/// Same-ink outline added to the navigation glyphs, in the icon's own 960-unit grid. A filled
+/// Material Symbol has ~1 px stems at the toolbar's 17 px; a 12-unit outline adds about 0.2 pt
+/// (~13%) to each stem, so the group reads a touch heavier without changing its silhouette or
+/// closing the arrowheads. 16+ already clogs the joins of the refresh glyph.
+const NAV_OUTLINE: f32 = 12.0;
+
+type CacheKey = (&'static str, u32, u32);
+
+fn cache() -> &'static Mutex<HashMap<CacheKey, Option<Arc<RenderImage>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, Option<Arc<RenderImage>>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -120,21 +131,79 @@ fn rgba_key(c: Hsla) -> (u32, String, f32) {
 
 pub fn image_for(icon: L, color: Hsla) -> Option<Arc<RenderImage>> {
     let (name, raw_svg) = svg_for(icon)?;
+    svg_image(name, raw_svg, color, 0.0)
+}
+
+/// The navigation glyphs (back / forward / up / refresh) drawn with `NAV_OUTLINE` so the whole
+/// group sits a little heavier than the plain filled icons.
+pub fn render_nav(icon: L, size: Pixels, color: Hsla) -> AnyElement {
+    let rendered = svg_for(icon).and_then(|(name, raw_svg)| svg_image(name, raw_svg, color, NAV_OUTLINE));
+    match rendered {
+        Some(im) => img(im).size(size).flex_shrink_0().into_any_element(),
+        None => Icon::new(icon).size(size).text_color(color).into_any_element(),
+    }
+}
+
+fn svg_image(name: &'static str, raw_svg: &str, color: Hsla, outline: f32) -> Option<Arc<RenderImage>> {
     let (key, hex, alpha) = rgba_key(color);
+    let outline_key = (outline.max(0.0) * 10.0).round() as u32;
+    let cache_key = (name, key, outline_key);
     if let Ok(guard) = cache().lock() {
-        if let Some(hit) = guard.get(&(name, key)) {
+        if let Some(hit) = guard.get(&cache_key) {
             return hit.clone();
         }
     }
+    // Reuse the Material outlines. Clip only the distinguishing detail to the accent.
+    if let Some(symbol) = name.strip_prefix("editor-") {
+        let dark = color.l > 0.5;
+        let (ink, blue) = if dark { ("#F3F3F3", "#60CDFF") } else { ("#1F1F1F", "#0078D4") };
+        let detail = match symbol {
+            "save" => "M220-750H620V-530H220Z M350-490H610V-230H350Z",
+            "save_as" => "M490-500H960V0H490Z",
+            "search" => "M520-365L625-470L930-165L825-60Z",
+            "visibility" => "M300-480a180 180 0 1 0 360 0a180 180 0 1 0-360 0",
+            "format_list_numbered" => "M0-960H310V0H0Z",
+            "more_horiz" => "M365-960H595V0H365Z",
+            "wrap_text" => "M0-390H960V0H0Z M530-540H960V-390H530Z",
+            "account_tree" => "M0-960H360V-510H0Z",
+            "code" => "M480-960H960V0H480Z",
+            "compress" => "M0-960H960V-590H0Z M0-370H960V0H0Z",
+            "filter_list" | "arrow_downward" => "M0-430H960V0H0Z",
+            "format_align_justify" => "M0-550H960V-410H0Z",
+            _ => "M0-960H960V-510H0Z",
+        };
+        let Some((head, body)) = raw_svg.split_once('>') else { return None };
+        let body = body.split("</svg>").next()?;
+        // Trim the outline equally on inner and outer edges without scaling the symbol.
+        let trim = if symbol == "more_horiz" { 0 } else { 16 };
+        let svg = format!(r##"{head}><defs>
+          <mask id="thin" maskUnits="userSpaceOnUse" x="0" y="-960" width="960" height="960">
+            <g fill="white" stroke="black" stroke-width="{trim}" stroke-linejoin="round">{body}</g>
+          </mask>
+          <clipPath id="detail"><path d="{detail}"/></clipPath></defs>
+          <g mask="url(#thin)"><rect y="-960" width="960" height="960" fill="{ink}"/>
+          <rect y="-960" width="960" height="960" clip-path="url(#detail)" fill="{blue}"/></g></svg>"##);
+        let rendered = rf_mac::thumbs::render_svg_to_bgra(&svg, 48)
+            .and_then(|bgra| crate::image_cache::to_render_image(&bgra));
+        if let Ok(mut guard) = cache().lock() { guard.insert(cache_key, rendered.clone()); }
+        return rendered;
+    }
+    let attrs = if outline > 0.0 {
+        format!(
+            "<svg fill=\"{hex}\" fill-opacity=\"{alpha:.3}\" stroke=\"{hex}\" stroke-opacity=\"{alpha:.3}\" stroke-width=\"{outline:.1}\" stroke-linejoin=\"round\" stroke-linecap=\"round\" "
+        )
+    } else {
+        format!("<svg fill=\"{hex}\" fill-opacity=\"{alpha:.3}\" ")
+    };
     let tinted = raw_svg.replacen(
         "<svg ",
-        &format!("<svg fill=\"{hex}\" fill-opacity=\"{alpha:.3}\" "),
+        &attrs,
         1,
     );
     let rendered = rf_mac::thumbs::render_svg_to_bgra(&tinted, 48)
         .and_then(|bgra| crate::image_cache::to_render_image(&bgra));
     if let Ok(mut guard) = cache().lock() {
-        guard.insert((name, key), rendered.clone());
+        guard.insert(cache_key, rendered.clone());
     }
     rendered
 }
@@ -143,5 +212,40 @@ pub fn render(icon: L, size: Pixels, color: Hsla) -> AnyElement {
     match image_for(icon, color) {
         Some(im) => img(im).size(size).flex_shrink_0().into_any_element(),
         None => Icon::new(icon).size(size).text_color(color).into_any_element(),
+    }
+}
+
+// Google Material Symbols Rounded, default/24px.svg from fonts.gstatic.com.
+pub fn editor_image(op: &str, color: Hsla) -> Option<Arc<RenderImage>> {
+    let (name, svg) = match op {
+        "format" => ("editor-account_tree", include_str!("../assets/material-icons/editor/account_tree.svg")),
+        "descending" | "lower" => ("editor-arrow_downward", include_str!("../assets/material-icons/arrow_downward.svg")),
+        "ascending" | "upper" => ("editor-arrow_upward", include_str!("../assets/material-icons/editor/arrow_upward.svg")),
+        "close" => ("editor-close", include_str!("../assets/material-icons/editor/close.svg")),
+        "pattern" => ("editor-code", include_str!("../assets/material-icons/editor/code.svg")),
+        "compact" => ("editor-compress", include_str!("../assets/material-icons/editor/compress.svg")),
+        "dedup" => ("editor-filter_list", include_str!("../assets/material-icons/editor/filter_list.svg")),
+        "replace" => ("editor-find_replace", include_str!("../assets/material-icons/find_replace.svg")),
+        "trim" => ("editor-format_align_justify", include_str!("../assets/material-icons/editor/format_align_justify.svg")),
+        "goto" | "numbers" => ("editor-format_list_numbered", include_str!("../assets/material-icons/editor/format_list_numbered.svg")),
+        "more" => ("editor-more_horiz", include_str!("../assets/material-icons/more_horiz.svg")),
+        "save" => ("editor-save", include_str!("../assets/material-icons/editor/save.svg")),
+        "save-as" => ("editor-save_as", include_str!("../assets/material-icons/save_as.svg")),
+        "find" => ("editor-search", include_str!("../assets/material-icons/editor/search.svg")),
+        "preview" => ("editor-visibility", include_str!("../assets/material-icons/editor/visibility.svg")),
+        "wrap" => ("editor-wrap_text", include_str!("../assets/material-icons/wrap_text.svg")),
+        _ => return None,
+    };
+    svg_image(name, svg, color, 0.0)
+}
+
+pub fn editor_icon(op: &str, size: Pixels, color: Hsla) -> AnyElement {
+    div_for_image(editor_image(op, color), size)
+}
+
+fn div_for_image(image: Option<Arc<RenderImage>>, size: Pixels) -> AnyElement {
+    match image {
+        Some(im) => img(im).size(size).flex_shrink_0().into_any_element(),
+        None => gpui_kit::div().size(size).into_any_element(),
     }
 }

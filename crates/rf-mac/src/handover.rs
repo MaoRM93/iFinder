@@ -1,4 +1,4 @@
-//! Hand-over of a second launch to the running instance, the macOS half of `rf-win::handover`.
+//! Hand-over of a second launch to the running instance.
 //!
 //! The Windows version talks over a named pipe with a request gate (a quit waits while a
 //! request is in flight). Here the same conversation runs over the Unix-domain socket of

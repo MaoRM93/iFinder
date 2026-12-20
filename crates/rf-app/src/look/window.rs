@@ -43,7 +43,6 @@ impl BarAway {
 pub(crate) fn hwnd_of(window: &Window) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
         // `rf_mac::window`/`look::win` on macOS take the NSView pointer and reach its NSWindow.
         Ok(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr() as isize,
         _ => 0,
@@ -389,7 +388,7 @@ impl LookWindow {
 
     fn open_file(&self) {
         let p = self.path.clone();
-        rf_mac::sta::run(move |_| {
+        rf_mac::platform::spawn_blocking(move || {
             if let Err(e) = rf_mac::shell::open(&p) {
                 log::warn!("look open: {e:#}");
             }
@@ -405,7 +404,7 @@ impl LookWindow {
 
     fn open_with(&self) {
         let p = self.path.clone();
-        rf_mac::sta::run(move |_| {
+        rf_mac::platform::spawn_blocking(move || {
             if let Err(e) = rf_mac::shell::open_with(&p) {
                 log::warn!("look open with: {e:#}");
             }
@@ -415,8 +414,8 @@ impl LookWindow {
     fn drag_out(&self) {
         let items = vec![self.path.clone()];
         let ui_thread = 0u32;
-        rf_mac::sta::run(move |owner| {
-            if let Err(e) = rf_mac::dnd::drag_out(owner, ui_thread, &items) {
+        rf_mac::platform::spawn_blocking(move || {
+            if let Err(e) = rf_mac::dnd::drag_out(ui_thread, &items) {
                 log::warn!("look drag: {e:#}");
             }
         });

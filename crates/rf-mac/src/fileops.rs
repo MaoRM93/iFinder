@@ -1,4 +1,4 @@
-//! File operations, the macOS half of `rf-win::fileops`.
+//! File operations.
 //!
 //! Copy and move are plain POSIX calls here (the Windows version goes through the shell's
 //! IFileOperation for its undo record and Recycle-Bin behavior). The tracked variants keep the

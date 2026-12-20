@@ -1,28 +1,9 @@
-//! Which macOS this is, the macOS half of `rf-win::osver`.
-//!
-//! The Windows build number gates Mica and system backdrops. macOS has no Mica: GPUI's macOS
-//! layer only gives a window a material for `Blurred` (an `NSVisualEffectView`), and treats
-//! every other non-opaque request as a transparent window with nothing behind it. So the answer
-//! here is "no system backdrops": the palette paints the window itself with its plain colour
-//! (`settings::solid_backdrop`), which is the same fallback Windows 10 uses. A macOS vibrancy
-//! material can become a separate appearance choice later.
-
-/// The first macOS with everything the theme uses (`NSVisualEffectView`, Metal).
-pub const SYSTEM_BACKDROP_BUILD: u32 = 11;
-
-pub fn build() -> u32 {
-    0
-}
-
+//! Window materials and Full Disk Access on macOS.
 /// macOS supports real-time vibrancy/acrylic blur via `NSVisualEffectView`.
 pub fn system_backdrops() -> bool {
     true
 }
 
-/// [`system_backdrops`] for a build number: true on macOS 13+.
-pub fn has_system_backdrops(_build: u32) -> bool {
-    true
-}
 
 /// Probes whether the process has been granted macOS Full Disk Access.
 ///
@@ -59,6 +40,12 @@ fn probe_full_disk_access() -> bool {
         }
     }
     false
+}
+
+/// Whether macOS is set to reduce motion (System Settings → Accessibility → Display → Reduce motion).
+/// This is an AppKit call and must be made on the main thread.
+pub fn reduce_motion() -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 /// Opens System Settings → Privacy & Security → Full Disk Access.

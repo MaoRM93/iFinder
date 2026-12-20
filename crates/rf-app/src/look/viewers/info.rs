@@ -41,8 +41,6 @@ impl Viewer for InfoCard {
             380.0
         } else if f.exists && !f.is_dir && f.head.starts_with(b"ELF") {
             300.0
-        } else if f.exists && !f.is_dir && (is_pe_ext(&f.path) || has_ext(&f.path, &["cer", "crt", "der", "pem"])) {
-            260.0
         } else {
             210.0
         };
@@ -70,10 +68,6 @@ pub struct InfoView {
     folder: Option<(u64, u64, u64, bool)>,
     /// Sürücü kökü: (boş, toplam, etiket).
     drive: Option<(u64, u64, String)>,
-    /// Programs and libraries: version resource and architecture.
-    pe: Option<rf_mac::pe::PeInfo>,
-    /// Certificate files: subject, issuer, validity.
-    cert: Option<rf_mac::cert::CertInfo>,
     /// App packages (MSIX, APK, IPA, NuGet): what the package says, and its icon.
     app: Option<(rf_mac::apppkg::Kind, rf_mac::apppkg::AppInfo)>,
     app_icon: Option<Arc<RenderImage>>,
@@ -96,10 +90,6 @@ fn has_ext(p: &Path, list: &[&str]) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| list.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
-fn is_pe_ext(p: &Path) -> bool {
-    const EXT: &[&str] = &["exe", "dll", "sys", "ocx", "cpl", "scr", "drv", "efi", "mui", "ax"];
-    p.extension().and_then(|e| e.to_str()).is_some_and(|e| EXT.iter().any(|x| x.eq_ignore_ascii_case(e)))
-}
 
 /// Programs and libraries of Linux and the like: no extension, or one of theirs.
 fn maybe_elf(p: &Path) -> bool {
@@ -126,7 +116,7 @@ impl InfoView {
             let kind = if m.is_dir() { EntryKind::Dir } else { EntryKind::File };
             Entry::new(&name, kind, m.len(), ms(m.modified()), ms(m.created()), 0)
         });
-        let mut v = Self { path, exists, entry, images, folder: None, drive: None, pe: None, cert: None, app: None, app_icon: None, elf: None, cancel: Default::default() };
+        let mut v = Self { path, exists, entry, images, folder: None, drive: None, app: None, app_icon: None, elf: None, cancel: Default::default() };
         if is_dir && is_drive_root(&v.path) {
             let root = v.path.clone();
             let task = cx.background_spawn(async move { rf_mac::volume::volume_info(&root).ok() });
@@ -141,18 +131,6 @@ impl InfoView {
             .detach();
         } else if is_dir {
             v.count_folder(cx);
-        } else if exists && has_ext(&v.path, &["cer", "crt", "der", "pem"]) {
-            let file = v.path.clone();
-            let task = cx.background_spawn(async move { rf_mac::cert::info(&file) });
-            cx.spawn(async move |this, cx| {
-                if let Some(i) = task.await {
-                    let _ = this.update(cx, |v, cx| {
-                        v.cert = Some(i);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
         } else if exists && rf_mac::apppkg::kind_of(&v.path).is_some() {
             let file = v.path.clone();
             let task = cx.background_spawn(async move {
@@ -170,25 +148,13 @@ impl InfoView {
                 }
             })
             .detach();
-        } else if exists && !is_dir && !is_pe_ext(&v.path) && maybe_elf(&v.path) {
+        } else if exists && !is_dir && maybe_elf(&v.path) {
             let file = v.path.clone();
             let task = cx.background_spawn(async move { rf_mac::elf::is_elf(&file).then(|| rf_mac::elf::info(&file)).flatten() });
             cx.spawn(async move |this, cx| {
                 if let Some(i) = task.await {
                     let _ = this.update(cx, |v, cx| {
                         v.elf = Some(i);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        } else if exists && is_pe_ext(&v.path) {
-            let file = v.path.clone();
-            let task = cx.background_spawn(async move { rf_mac::pe::info(&file) });
-            cx.spawn(async move |this, cx| {
-                if let Some(i) = task.await {
-                    let _ = this.update(cx, |v, cx| {
-                        v.pe = Some(i);
                         cx.notify();
                     });
                 }
@@ -276,29 +242,6 @@ impl Render for InfoView {
         }
         if let Some(e) = self.entry.as_ref().filter(|e| e.is_package()) {
             lines.push(line(&p, t!("Tür"), crate::icons::type_label(e)));
-        }
-        if let Some(c) = &self.cert {
-            lines.push(line(&p, t!("Verilen"), c.subject.clone()));
-            lines.push(line(&p, t!("Veren"), c.issuer.clone()));
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-            let state = if now > c.not_after {
-                format!(" ({})", t!("süresi dolmuş"))
-            } else if now < c.not_before {
-                format!(" ({})", t!("henüz geçerli değil"))
-            } else {
-                String::new()
-            };
-            lines.push(line(&p, t!("Geçerlilik"), format!("{} – {}{state}", day(c.not_before), day(c.not_after))));
-        }
-        if let Some(pe) = &self.pe {
-            if let Some(d) = pe.description.as_ref().or(pe.product.as_ref()) {
-                lines.push(line(&p, t!("Açıklama"), d.clone()));
-            }
-            if let Some(c) = &pe.company {
-                lines.push(line(&p, t!("Şirket"), c.clone()));
-            }
-            let ver = pe.version.clone().map_or_else(|| pe.arch.to_string(), |v| format!("{v}  {}", pe.arch));
-            lines.push(line(&p, t!("Sürüm"), ver));
         }
         if let Some((kind, a)) = &self.app {
             let kind = match kind {
@@ -402,8 +345,3 @@ fn img_element(img: Arc<RenderImage>) -> impl IntoElement {
 }
 
 use gpui_kit::prelude::FluentBuilder as _;
-
-/// Date only ("05.11.2026"), from the full local date-time.
-fn day(ms: i64) -> String {
-    format::datetime_full(ms).split(' ').next().unwrap_or_default().to_string()
-}

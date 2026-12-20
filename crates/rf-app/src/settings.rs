@@ -133,7 +133,7 @@ pub enum StartupPref {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AnimPref {
-    /// Follow the system's animation setting (Windows' "Animation effects"; macOS always reports animations on).
+    /// Follow the system's animation setting (Windows' "Animation effects"; on macOS the "Reduce Motion" accessibility setting: when it is on, animations are off).
     #[default]
     System,
     On,
@@ -334,11 +334,6 @@ pub struct ColumnPrefs {
     pub git_hash: bool,
     /// Relative ratios of commit message, author, date, hash.
     pub git_ratios: [f64; 4],
-    /// Columns for Windows properties the user added ("Diğer sütunlar…"): `System.Media.Duration:0.14`
-    /// (canonical name, relative ratio), in the order they show after the fixed columns. Empty = none, and
-    /// then nothing of the property columns runs and the file has no such key.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub properties: Vec<String>,
     /// Legacy pixel widths from earlier versions; migrated to relative ratios once on load and never written back.
     #[serde(default, skip_serializing)]
     widths: Option<[u16; 4]>,
@@ -368,7 +363,6 @@ impl Default for ColumnPrefs {
             git_date: false,
             git_hash: false,
             git_ratios: [0.26, 0.15, 0.16, 0.10],
-            properties: Vec::new(),
             widths: None,
             recent_widths: None,
             extra_widths: None,
@@ -432,9 +426,6 @@ impl ColumnPrefs {
         for i in 0..2 {
             self.recent_ratios[i] = Self::sanitize_ratio(self.recent_ratios[i], def.recent_ratios[i], 0.08, 0.65);
         }
-        if !self.properties.is_empty() {
-            self.properties = rf_core::propcols::ChosenColumns::from_setting(&self.properties).to_setting();
-        }
     }
 }
 
@@ -449,28 +440,6 @@ pub enum WebSearch {
     Yandex,
 }
 
-/// The renderer mode a process runs in. The dock (a process of its own, three small windows) is kept on the graphics card when the
-/// setting is Auto: under Auto a card that another program keeps busy (a video render) makes the renderer build a software device and
-/// move the islands to it, which costs seconds of CPU for windows that are a few hundred pixels wide. A user who chose the software
-/// renderer on purpose keeps it.
-pub(crate) fn renderer_mode(pref: RendererPref, dock: bool) -> crate::gpui_windows::hybrid::RendererMode {
-    use crate::gpui_windows::hybrid::RendererMode;
-    match pref {
-        RendererPref::Auto if dock => RendererMode::Gpu,
-        RendererPref::Auto => RendererMode::Auto,
-        RendererPref::Gpu => RendererMode::Gpu,
-        RendererPref::Cpu => RendererMode::Cpu,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum RendererPref {
-    #[default]
-    Auto,
-    Gpu,
-    Cpu,
-}
 
 fn is_default_preview_height(h: &f32) -> bool {
     *h == rf_core::previewpane::BOTTOM_DEFAULT_H
@@ -516,7 +485,6 @@ pub struct Settings {
     /// The pane's height at the bottom (drag its top edge). Written only once the user has moved it.
     #[serde(skip_serializing_if = "is_default_preview_height")]
     pub preview_height: f32,
-    pub renderer: RendererPref,
     pub restore_session: bool,
     /// Last session's tab locations ("" = Home).
     pub session_tabs: Vec<String>,
@@ -677,7 +645,6 @@ pub struct Settings {
     pub transfer_progress: TransferProgress,
     /// The thumbnail cache's limit in MB (the cache is in memory); `None` = the default, 64 MB, and no key in the file.
     pub thumb_cache_mb: Option<u32>,
-    pub show_libraries: bool,
     /// A "Klasörler" section in the sidebar: the folder tree (drives and the profile folder as roots). Off by default.
     pub sidebar_tree: bool,
     /// The tree opens the branch to the open folder, marks it and scrolls it into view after every navigation.
@@ -846,7 +813,6 @@ impl Default for Settings {
             preview_width: 300.,
             preview_position: rf_core::previewpane::PreviewPos::Right,
             preview_height: rf_core::previewpane::BOTTOM_DEFAULT_H,
-            renderer: RendererPref::Auto,
             restore_session: true,
             session_tabs: Vec::new(),
             session_panes: Vec::new(),
@@ -931,7 +897,6 @@ impl Default for Settings {
             copy_speed_limit: 0,
             transfer_progress: TransferProgress::StatusBar,
             thumb_cache_mb: None,
-            show_libraries: false,
             sidebar_tree: false,
             sidebar_tree_follow: true,
             address_commands: true,
@@ -1010,13 +975,28 @@ static SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 
 static ANIM: AtomicU8 = AtomicU8::new(0);
 
-/// Whether UI animations play (Settings → Appearance → Animations; "System" follows the system's Animation effects setting,
-/// read each time: it's one cheap call and may change while we run). On macOS the platform query is always "on".
+/// The OS's "reduce motion" state, refreshed on the main thread when the app starts and whenever a window becomes active
+/// (see `workspace.rs` and `motion::sync`). Not queried per frame.
+static SYS_REDUCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reads the OS "reduce motion" setting. Must be called on the main thread (AppKit).
+pub fn read_system_reduce_motion() -> bool {
+    rf_mac::osver::reduce_motion()
+}
+
+/// Stores the OS "reduce motion" state (see [`read_system_reduce_motion`]). Returns whether it changed.
+pub fn set_system_reduce_motion(reduce: bool) -> bool {
+    SYS_REDUCE.swap(reduce, Ordering::Relaxed) != reduce
+}
+
+/// Whether UI animations play (Settings → Appearance → Animations; "System" follows the OS: Windows' Animation effects,
+/// macOS' Accessibility → Display → Reduce Motion). With "System" and Reduce Motion on, animations are completely off,
+/// the same as "Off". One atomic load, cheap enough for every render.
 pub fn animations() -> bool {
     match ANIM.load(Ordering::Relaxed) {
         x if x == AnimPref::On as u8 => true,
         x if x == AnimPref::Off as u8 => false,
-        _ => rf_mac::sysparams::client_area_animation(),
+        _ => !SYS_REDUCE.load(Ordering::Relaxed),
     }
 }
 
@@ -1297,7 +1277,7 @@ impl Settings {
         HG_SURFACE.store(self.hg_surface.min(100), Ordering::Relaxed);
         rf_mac::glass::set_look(self.hyperglass_look());
         rf_mac::glass::set_freeze_when_behind(self.hg_freeze_behind);
-        crate::gpui_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
+        crate::gpui_compat::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
         THEME.store(
             match self.theme {
                 ThemePref::System => 0,
@@ -1307,9 +1287,30 @@ impl Settings {
             },
             Ordering::Relaxed,
         );
-        // An explicit RUSTYFILES_RENDERER env var wins (debugging).
-        if std::env::var_os("RUSTYFILES_RENDERER").is_none() {
-            crate::gpui_windows::hybrid::set_mode(renderer_mode(self.renderer, crate::background::DOCK_PROCESS.load(Ordering::Relaxed)));
+    }
+
+    /// Keep one pending snapshot. A burst of UI events replaces stale work.
+    pub(crate) fn queue_save(self) {
+        static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::OnceLock::new();
+        static PENDING: parking_lot::Mutex<Option<(u64, Settings)>> = parking_lot::Mutex::new(None);
+        let sender = WRITER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            match std::thread::Builder::new().name("settings-writer".into()).spawn(move || {
+                while rx.recv().is_ok() {
+                    let next = PENDING.lock().take();
+                    if let Some((revision, snapshot)) = next { snapshot.save_revision(revision); }
+                }
+            }) {
+                Ok(_) => Some(tx),
+                Err(e) => { log::warn!("settings worker: {e}"); None }
+            }
+        });
+        let Some(tx) = sender else { self.save(); return };
+        let revision = SAVE_REVISION.fetch_add(1, Ordering::AcqRel) + 1;
+        *PENDING.lock() = Some((revision, self));
+        if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(()) {
+            let pending = PENDING.lock().take();
+            if let Some((revision, snapshot)) = pending { snapshot.save_revision(revision); }
         }
     }
 
@@ -1317,9 +1318,14 @@ impl Settings {
     /// another writer made meanwhile survives, a key this build does not know survives, a process that changed nothing writes nothing).
     /// The rule and its tests are in `settings_merge.rs`.
     pub fn save(&self) {
+        self.save_revision(SAVE_REVISION.fetch_add(1, Ordering::AcqRel) + 1);
+    }
+
+    fn save_revision(&self, revision: u64) {
         // One writer at a time inside this process (saves come from several threads); other processes are kept apart by the file lock.
         static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let _one = LOCK.lock();
+        if SAVE_REVISION.load(Ordering::Acquire) != revision { return; }
         let Some(p) = path() else { return };
         let mine = match toml::Table::try_from(self) {
             Ok(t) => t,
@@ -1333,6 +1339,8 @@ impl Settings {
         crate::settings_merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
     }
 }
+
+static SAVE_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What this process last knew the settings file to hold (see [`Settings::save`]); `None` before the first `load`.
 static BASELINE: crate::settings_merge::BaselineCell = parking_lot::Mutex::new(None);
@@ -1362,9 +1370,8 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let s = cx.global::<Settings>().clone();
     s.apply_side_effects();
     apply_component_theme(cx);
-    std::thread::spawn(move || {
-        s.save();
-    });
+    crate::motion::sync(cx);
+    s.queue_save();
     cx.refresh_windows();
 }
 
@@ -1379,6 +1386,7 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     cx.update_global::<Settings, _>(|s, _| f(s));
     cx.global::<Settings>().apply_side_effects();
+    crate::motion::sync(cx);
     cx.refresh_windows();
     let mine = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
     cx.spawn(async move |cx| {
@@ -1387,9 +1395,7 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         if SERIAL.load(Ordering::Relaxed) == mine {
             cx.update(|cx| {
                 let snapshot = cx.global::<Settings>().clone();
-                std::thread::spawn(move || {
-                    snapshot.save();
-                });
+                snapshot.queue_save();
             });
         }
     })
@@ -1480,17 +1486,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_dock_stays_on_the_graphics_card_unless_the_user_chose_the_software_renderer() {
-        use super::{RendererPref as P, renderer_mode};
-        use crate::gpui_windows::hybrid::RendererMode as M;
-        assert_eq!(renderer_mode(P::Auto, false), M::Auto, "the file manager keeps the automatic switch");
-        assert_eq!(renderer_mode(P::Auto, true), M::Gpu, "the dock never builds a software device on its own");
-        assert_eq!(renderer_mode(P::Cpu, true), M::Cpu, "a choice made on purpose is kept");
-        assert_eq!(renderer_mode(P::Gpu, true), M::Gpu);
-        assert_eq!(renderer_mode(P::Gpu, false), M::Gpu);
-        assert_eq!(renderer_mode(P::Cpu, false), M::Cpu);
-    }
 
     #[test]
     fn details_moves_to_adaptive_once() {
@@ -1855,7 +1850,6 @@ mod independent_access_tests {
         assert_eq!(s.columns.width_ratios[3], def.width_ratios[3]);
         assert_eq!(s.columns.recent_ratios[0], 0.4, "dragged recent name width 380px migrates to 0.40 ratio");
         assert_eq!(s.columns.recent_ratios[1], def.recent_ratios[1]);
-        assert_eq!(s.columns.properties, vec!["System.Media.Duration:0.2"]);
         let serialized = toml::to_string_pretty(&s).unwrap();
         assert!(serialized.contains("width_ratios"), "writes relative ratios");
         assert!(!serialized.contains("\nwidths ="), "does not write legacy pixel widths");

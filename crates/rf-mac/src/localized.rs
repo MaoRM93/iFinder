@@ -1,4 +1,4 @@
-//! Finder-localized folder names, the macOS half of `rf-win::localized`.
+//! Finder-localized folder names.
 //!
 //! macOS localizes the standard folders (Desktop, Downloads…) through the system, not through
 //! a `desktop.ini` next to the folder: there is nothing extra to read for them, and folders

@@ -307,7 +307,7 @@ mod tests {
     fn the_functions_of_a_click_do_not_touch_the_disk() {
         let folder_view = include_str!("folder_view.rs");
         let workspace = include_str!("workspace.rs");
-        let heads: [(&str, &str, &str); 14] = [
+        let heads = [
             ("folder_view", folder_view, "pub fn navigate(&mut self, to: Location"),
             ("folder_view", folder_view, "pub fn back(&mut self"),
             ("folder_view", folder_view, "pub fn up(&mut self"),
@@ -321,7 +321,6 @@ mod tests {
             ("workspace", workspace, "    fn navigate(&mut self, loc: Location"),
             ("workspace", workspace, "fn render_breadcrumb(&mut self"),
             ("workspace", workspace, "fn breadcrumbs(path: &Path)"),
-            ("workspace", workspace, "fn update_jump_list(places"),
         ];
         for (file, src, head) in heads {
             let body = body_of(src, head);
@@ -373,7 +372,6 @@ mod probe {
                 let t = Instant::now();
                 let _ = crate::archive_view::is_browsable_path(p);
                 let _ = super::may_hold_archive(p);
-                let _ = rf_mac::network::server_root(p);
                 let _ = rf_mac::ftp::is_ftp(p);
                 let _ = rf_core::history::Location::Path(p.to_path_buf()).cleaned();
                 println!("{name:5} {round:6} name-only checks              {:9.2} ms", ms(t));

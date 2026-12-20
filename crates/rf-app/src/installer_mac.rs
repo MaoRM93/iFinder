@@ -73,16 +73,43 @@ fn version(value: &str) -> Option<[u32; 4]> {
 }
 
 fn package_version(name: &str) -> Option<[u32; 4]> {
-    version(name.strip_prefix("iFinder-")?.strip_suffix(".dmg")?)
+    let stem = name.strip_prefix("iFinder-")?.strip_suffix(".dmg")?;
+    // Supports:
+    // - iFinder-<ver>.dmg
+    // - iFinder-<ver>-<arch>.dmg
+    // - iFinder-<ver>-<system>-<platform>.dmg (e.g. iFinder-102.0.0.105-macos-arm64.dmg)
+    let ver_part = stem.split('-').next()?;
+    version(ver_part)
+}
+
+fn asset_score(name: &str, v: [u32; 4]) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".dmg") {
+        return None;
+    }
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let other_arch = if cfg!(target_arch = "aarch64") { "x64" } else { "arm64" };
+    if lower.contains(other_arch) && !lower.contains("universal") {
+        return None;
+    }
+    if package_version(name) == Some(v) {
+        if lower.contains("macos") && lower.contains(arch) {
+            return Some(4);
+        }
+        if lower.contains(arch) {
+            return Some(3);
+        }
+        return Some(2);
+    }
+    Some(1)
 }
 
 fn latest_package(body: &str) -> Option<[u32; 4]> {
     let prefix = "/Roaming593/iFinder/-/releases/download/";
     body.split(prefix).skip(1).filter_map(|suffix| {
         let url = suffix.split(['"', '\'', '<', '>', '?', '#']).next()?;
-        let (tag, name) = url.split_once('/')?;
-        let asset = package_version(name)?;
-        (version(tag)? == asset).then_some(asset)
+        let (tag, _name) = url.split_once('/')?;
+        version(tag)
     }).max()
 }
 
@@ -113,12 +140,25 @@ impl Release {
             (r["tag_name"].as_str()?, GITHUB, r["published_at"].as_str()?)
         };
         let v = version(tag)?;
-        let asset = r["assets"].as_array()?.iter().find(|a| a["name"].as_str().and_then(package_version) == Some(v))?;
-        let name = asset["name"].as_str()?;
-        Some(Self { version: v, page, download: format!("{page}/download/{tag}/{name}"),
+        let asset = r["assets"].as_array().and_then(|assets| {
+            assets
+                .iter()
+                .filter_map(|a| Some((asset_score(a["name"].as_str()?, v)?, a)))
+                .max_by_key(|(score, _)| *score)
+                .map(|(_, a)| a)
+        });
+        let (download, size) = match asset {
+            Some(a) => {
+                let name = a["name"].as_str()?;
+                let sz = a[if cnb { "size_in_byte" } else { "size" }].as_u64().unwrap_or(0);
+                (format!("{page}/download/{tag}/{name}"), sz)
+            }
+            None => (format!("{page}/tag/{tag}"), 0),
+        };
+        Some(Self { version: v, page, download,
             date: chrono::DateTime::parse_from_rfc3339(date).ok()?.with_timezone(&chrono::Local).format("%Y/%m/%d %H:%M").to_string(),
             notes: r["body"].as_str().unwrap_or_default().into(),
-            size: asset[if cnb { "size_in_byte" } else { "size" }].as_u64()?, })
+            size, })
     }
 }
 

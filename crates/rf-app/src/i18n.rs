@@ -181,7 +181,10 @@ pub fn active() -> Lang {
 }
 
 static EN: LazyLock<HashMap<&'static str, &'static str>> =
-    LazyLock::new(|| crate::i18n_en::EN.iter().copied().collect());
+    LazyLock::new(|| crate::i18n_en::EN.iter().map(|&(key, text)| {
+        let value = if text.contains("{shortcut}") { crate::shortcuts::localized(key_id(key), text.to_owned()) } else { text };
+        (key, value)
+    }).collect());
 
 /// Parsed locale files, each on first use. Texts are leaked once (a few hundred per language).
 static TABLES: LazyLock<Vec<OnceLock<HashMap<u32, &'static str>>>> = LazyLock::new(|| LOCALES.iter().map(|_| OnceLock::new()).collect());
@@ -194,7 +197,10 @@ fn table(i: u16) -> Option<&'static HashMap<u32, &'static str>> {
             HashMap::new()
         });
         raw.into_iter()
-            .filter_map(|(k, v)| Some((u32::from_str_radix(&k, 16).ok()?, &*Box::leak(v.into_boxed_str()))))
+            .filter_map(|(k, v)| {
+                let id = u32::from_str_radix(&k, 16).ok()?;
+                Some((id, crate::shortcuts::localized(id, v)))
+            })
             .collect()
     }))
 }

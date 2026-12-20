@@ -1,4 +1,4 @@
-//! Directory listing, the macOS half of `rf-win::listing`.
+//! Directory listing.
 //!
 //! The list is built from `readdir` + `lstat`, with the same `rf_core::Entry` shape the UI
 //! already understands. Hidden includes dot names and the macOS UF_HIDDEN flag; macOS has no

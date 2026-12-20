@@ -3,11 +3,12 @@
 mod actions;
 mod background;
 mod maceverything;
-mod fast_start;
 mod archive_view;
 mod bulk_rename;
+mod cloud_dl;
 mod command_palette;
 mod conflict_dialog;
+mod converter;
 mod ctx_menu;
 mod disk_usage;
 mod dual_icons;
@@ -18,8 +19,9 @@ mod flyout;
 mod glass;
 mod native_glass;
 mod glass_watch;
-pub(crate) mod gpui_windows;
+pub(crate) mod gpui_compat;
 mod liquid;
+mod motion;
 mod layout_panel;
 mod git_ui;
 mod prompt;
@@ -34,14 +36,14 @@ mod keymap_editor;
 mod last_window;
 mod logfile;
 mod layouts;
+mod editor;
+mod text_document;
 pub mod look;
 mod image_cache;
 mod menu_mac;
 #[path = "installer_mac.rs"]
 mod installer;
 mod ops;
-#[path = "picker_mac.rs"]
-mod picker;
 mod nav_touch;
 mod ui_stall;
 mod places;
@@ -107,14 +109,7 @@ pub(crate) fn install_panic_log() {
     }));
 }
 
-/// Whether Brysk is registered as the default file manager.
-pub static DEFAULT_FM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Brysk answers other apps' Open/Save dialogs.
-pub static FILE_DIALOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn dialog_dll() -> Option<String> {
-    None
-}
+pub(crate) const NEW_WINDOW_ARG: &str = "--new-window";
 
 /// Opens a Brysk window. `start = None` restores the session (first window) or opens Home.
 pub fn open_main_window(
@@ -275,6 +270,7 @@ fn save_and_quit(cx: &mut App) {
     }
     let settings = cx.global::<settings::Settings>().clone();
     let finish = cx.background_spawn(async move {
+        archive_view::expire_passwords(true);
         settings.save();
         maceverything::shutdown();
     });
@@ -332,16 +328,6 @@ pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<b
     rx.recv_timeout(limit).ok()
 }
 
-/// A shell namespace argument resolved to a folder we list ourselves that is not on the file
-/// system (see `rf_mac::shellfolder::browsable`), within `limit`.
-fn shell_place_bounded(arg: &str, limit: std::time::Duration) -> Option<rf_mac::shellfolder::Place> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let arg = arg.to_string();
-    std::thread::spawn(move || {
-        let _ = tx.send(rf_mac::shellfolder::browsable(&arg));
-    });
-    rx.recv_timeout(limit).ok().flatten().filter(|p| p.fs_path.is_none())
-}
 
 /// Brysk'ın girişi.
 /// Start-up timing (`RUSTYFILES_TRACE_START=1`, logged at info): milliseconds since the process
@@ -386,13 +372,8 @@ pub fn main() {
     start_mark("main");
     extend_macos_path();
     wait_for_the_old_one();
-    // Not in the installation folder: the updater renames it, and Windows refuses while it is a working directory of this process
-    // or of anything this process starts (`rf_mac::ownfolder`). Before everything else, so that every child inherits the way out.
-    rf_mac::ownfolder::leave();
     // Velopack (installer / updater): first, it may run an install hook and exit
     installer::startup();
-    // the id Velopack gives the Start menu / taskbar shortcuts: a pin survives updates
-    rf_mac::window::set_app_id(installer::APP_ID);
     install_panic_log();
     if std::env::var_os("RUSTYFILES_WINDOW_DUMP").is_some() {
         std::thread::spawn(|| {
@@ -416,12 +397,8 @@ pub fn main() {
             }
         });
     }
-    rf_mac::shell::suppress_critical_error_dialogs();
-    // before any shell icon/thumbnail work: see keep_gdiplus_alive (loader-lock deadlock)
-    rf_mac::thumbs::keep_gdiplus_alive();
     // Logs go to stderr and to brysk.log in the settings folder; override the level with
-    // RUST_LOG. The hybrid renderer (gpui_windows) logs its GPU/CPU switches at info level.
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,gpui_windows=info"))
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
         .target(env_logger::Target::Pipe(Box::new(logfile::Tee::new())))
         .format_timestamp_millis()
         .init();
@@ -436,8 +413,6 @@ pub fn main() {
     // `--settings=dock`: straight to Settings → Dock
     let settings_arg = std::env::args().nth(1).and_then(|a| a.strip_prefix("--settings=").map(str::to_string));
     let open_look_settings = settings_arg.is_some();
-    // `--pick <pipe>`: an app's Open/Save dialog (rustyfiles_dialog.dll) asks for a file
-    let pick = (std::env::args().nth(1).as_deref() == Some("--pick")).then(|| std::env::args().nth(2)).flatten();
     let desktop_preview = false;
     let switcher_preview = false;
     let bar_preview = desktop_preview || switcher_preview || std::env::args().nth(1).as_deref() == Some("--bar-preview");
@@ -448,9 +423,8 @@ pub fn main() {
         background::DOCK_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let arg = std::env::args().nth(1).map(|a| a.trim().trim_matches('"').to_string()).filter(|a| !a.is_empty());
-    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !dock && !snip_only);
-    // jump list task "New window"
-    let new_window = arg.as_deref() == Some(rf_mac::jumplist::NEW_WINDOW_ARG);
+    let arg = arg.filter(|_| !open_look_settings && !bar_preview && !dock && !snip_only);
+    let new_window = arg.as_deref() == Some(crate::NEW_WINDOW_ARG);
     let arg = arg.filter(|_| !new_window);
     let mut start: Option<Location> = None;
     // Explorer's `/select,<file>`: its folder, with the file selected
@@ -478,19 +452,8 @@ pub fn main() {
         start = Some(loc);
     } else if let Some(arg) = arg {
         let shell_namespace = arg.starts_with("::") || arg.to_ascii_lowercase().starts_with("shell:");
-        // a namespace folder we can list ourselves (a phone, Network, a library…) opens here;
-        // Control Panel and other applets (and anything that does not enumerate) stay with Explorer.
-        // Bounded like the folder check: a device that hangs must not keep the window away.
-        let shell_place = if shell_namespace { shell_place_bounded(&arg, std::time::Duration::from_secs(3)) } else { None };
-        if let Some(place) = shell_place {
-            start = Some(Location::Shell { parsing: place.parsing, name: place.name });
-        } else {
-            // a network server root (\\nas) isn't a "directory" to Rust, but we browse its shares
-            let server = rf_mac::network::server_root(std::path::Path::new(&arg)).is_some();
             let is_dir = if shell_namespace {
                 Some(false)
-            } else if server {
-                Some(true)
             } else {
                 is_dir_bounded(PathBuf::from(&arg), std::time::Duration::from_secs(2))
             };
@@ -510,77 +473,21 @@ pub fn main() {
             if start.is_none() {
                 start = Some(Location::Path(PathBuf::from(arg)));
             }
-        }
     }
-    // Cache the registry state for the settings page (read once, off the hot path).
-    // A picker started for another app's Open/Save (--pick) only reads: whichever rustyfiles.exe
-    // the dialog DLL started (a test build too) must not re-point the user's registrations.
-    // The dock is a side process that only reads: it neither re-points the registrations nor cleans the main app's temp copies.
-    // (nor from the switcher preview, a try-out of one window: it re-points nothing in the registry, config directory or not)
-    let registers = pick.is_none() && !dock && !switcher_preview && std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none();
     std::thread::spawn(move || {
         // copies opened/copied out of archives days ago
         if !dock {
             crate::archive_view::clean_temp();
         }
-        // default file manager whose registered exe vanished (moved / rebuilt elsewhere):
-        // re-point it here, or Windows can't open any folder. Not from test instances.
-        if registers {
-            if let Ok(me) = std::env::current_exe() {
-                if rf_mac::default_fm::heal(&me.display().to_string(), rf_mac::default_fm::CLASSES) {
-                    log::warn!("default file manager re-registered to {}", me.display());
-                }
-                if rf_mac::default_fm::add_archives(&me.display().to_string(), rf_mac::default_fm::CLASSES) {
-                    log::warn!("default file manager: archive registration updated");
-                }
-            }
-        }
-        // Open/Save dialogs: a registration whose DLL moved is pointed here (not from tests)
-        if registers {
-            if rf_mac::dialog_reg::is_enabled(rf_mac::dialog_reg::CLASSES) {
-                if let Some(dll) = dialog_dll() {
-                    if rf_mac::dialog_reg::point_to(&dll, rf_mac::dialog_reg::CLASSES) {
-                        log::warn!("file dialogs now use {dll}");
-                    }
-                }
-            }
-        }
-        FILE_DIALOGS.store(rf_mac::dialog_reg::is_enabled(rf_mac::dialog_reg::CLASSES), std::sync::atomic::Ordering::Relaxed);
-        DEFAULT_FM.store(
-            rf_mac::default_fm::is_enabled(rf_mac::default_fm::CLASSES),
-            std::sync::atomic::Ordering::Relaxed,
-        )
     });
-
-    // "Show in folder" from other apps (SHOpenFolderAndSelectItems: Telegram, browsers) while we
-    // are the default file manager: Windows opens the folder through our verb and names the
-    // file afterwards, to a window it finds in its window list (see rf_mac::shell_window). The
-    // folder opens at once; the file, if one comes, is selected in it.
-    const SHELL_SELECT_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
-    let shell_select = match &start {
-        Some(Location::Path(dir)) if select.is_none() && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && std::env::var_os("RUSTYFILES_INSTANCE").is_none() && rf_mac::default_fm::is_enabled(rf_mac::default_fm::CLASSES) => {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let dir = dir.clone();
-            std::thread::spawn(move || {
-                let _ = (&dir, &tx);
-            });
-            Some(rx)
-        }
-        _ => None,
-    };
-    let shell_selected = move |rx: std::sync::mpsc::Receiver<Option<PathBuf>>| {
-        rx.recv_timeout(SHELL_SELECT_WAIT + std::time::Duration::from_secs(1)).ok().flatten().map(|f| format!("{}{}", workspace::SELECT_HERE_PREFIX, f.display()))
-    };
 
     // Single instance: a second launch opens its folder as a tab in the running window.
     let message = match &start {
         _ if open_look_settings => look::ipc::ToApp::OpenSettings.encode(),
-        _ if pick.is_some() => format!("{}{}", picker::PICK_PREFIX, pick.as_deref().unwrap_or_default()),
-        _ if new_window => rf_mac::jumplist::NEW_WINDOW_ARG.to_string(),
+        _ if new_window => crate::NEW_WINDOW_ARG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
         Some(Location::Path(p)) => p.to_string_lossy().into_owned(),
         Some(Location::RecycleBin) => "shell:RecycleBinFolder".to_string(),
-        Some(Location::Shell { parsing, .. }) => format!("{}{parsing}", workspace::SHELL_PREFIX),
         // a search link goes on to the running window as a search link
         Some(Location::Search { root, query }) => {
             let enc = |s: &str| s.replace('%', "%25").replace('&', "%26");
@@ -602,35 +509,21 @@ pub fn main() {
         // (the hand-over waits for the running instance's answer, and shows the folder here when that one is leaving: see rf_mac::handover)
         match rf_mac::handover::acquire(&message) {
             rf_mac::single_instance::Role::Forwarded => {
-                // the folder is on its way to the running window; the file to select follows
-                if let Some(msg) = shell_select.and_then(shell_selected) {
-                    rf_mac::handover::send_followup(&msg);
-                }
                 return;
             }
             rf_mac::single_instance::Role::Primary(guard) => Some(guard),
         }
     };
-    let _primary_instance = _instance.is_some() && pick.is_none() && !bar_preview && !dock;
+    let _primary_instance = _instance.is_some() && !bar_preview && !dock;
     let (ipc_tx, ipc_rx) = futures::channel::mpsc::unbounded::<String>();
     // second launches: each comes with the acknowledgement it waits for (the other senders of ipc_tx need none)
     let (launch_tx, launch_rx) = futures::channel::mpsc::unbounded::<(String, rf_mac::handover::Ack)>();
-    if let Some(rx) = shell_select {
-        let tx = ipc_tx.clone();
-        std::thread::spawn(move || {
-            if let Some(msg) = shell_selected(rx) {
-                let _ = tx.unbounded_send(msg);
-            }
-        });
-    }
     if !multi {
         rf_mac::handover::serve(move |m, ack| {
             let _ = launch_tx.unbounded_send((m, ack));
         });
     }
 
-    // (the first window on the CPU renderer or on the card: what this machine was like the last time, see `fast_start`)
-    fast_start::before_app(!dock && !bar_preview && pick.is_none() && !snip_only && !open_look_settings);
     start_mark("before the app");
     let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     // macOS: closing the window with "run in the background" on leaves the app alive;
@@ -668,6 +561,8 @@ pub fn main() {
     let initialize = move |settings: settings::Settings, cx: &mut App| {
         settings.apply_side_effects();
         cx.set_global(settings);
+        // OS "Reduce Motion" (macOS) and the GPUI reduce-motion flag have to be in place before the first window opens
+        motion::refresh_system(cx);
         start_mark("settings loaded");
         rf_core::sort::set_turkish_collation(rf_mac::encoding::user_locale_is_turkish());
         // eski kod sayfalı metinlerin tahmini: Türkçe olmayan sistemde Türkçe ipucu verilmez
@@ -680,7 +575,6 @@ pub fn main() {
         // the Status Center flyout is its own Acrylic window, opened/closed with `open`
         cx.observe(&ops, |ops, cx| {
             status_center::sync_popup(&ops, cx);
-            status_center::sync_taskbar(&ops, cx);
         })
         .detach();
         cx.set_global(status_center::OpsGlobal(ops));
@@ -708,21 +602,21 @@ pub fn main() {
         // The macOS window opens centred on the screen, like a freshly launched app, not at
         // the place the last session left it.
         let bounds = None;
-        match pick.clone() {
-            // started only to answer a dialog: no main window
-            Some(pipe) => picker::begin(pipe, cx),
-            None => {
+        {
                 let first_run = cx.global::<settings::Settings>().first_start_ms == 0;
                 installer::count_start(cx);
                 start_mark("opening the window");
                 open_main_window(if open_look_settings { Some(Location::Settings) } else { start }, None, bounds, cx);
                 start_mark("window opened");
-                fast_start::remember(cx);
                 maceverything::start_background();
                 quick_search::init(cx);
+                cx.spawn(async move |cx| loop {
+                    cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
+                    cx.background_executor().spawn(async { archive_view::expire_passwords(false) }).await;
+                }).detach();
                 // a copy or move cut off last time: ask to carry it on
                 status_center::offer_resume(cx);
-                if first_run && pick.is_none() && !cfg!(debug_assertions) {
+                if first_run && !cfg!(debug_assertions) {
                     crate::settings::update(cx, |s| s.first_start_ms = chrono::Utc::now().timestamp_millis());
                     cx.spawn(async move |cx| {
                         cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
@@ -732,7 +626,6 @@ pub fn main() {
                     .detach();
                 }
             }
-        }
         if snip_only {
             // nothing else of the app runs in this process; the snip quits it when it is over
             cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
@@ -747,21 +640,6 @@ pub fn main() {
         // updates from GitHub Releases (installed copies only)
         installer::set_beta_updates(cx.global::<settings::Settings>().beta_updates);
         installer::spawn_checks(cx, |cx| cx.refresh_windows());
-        // "Safely remove" / eject: let go of a drive when Windows asks (see rf_mac::removal)
-        {
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(char, std::sync::mpsc::Sender<()>)>();
-            rf_mac::removal::start(move |letter, ack| {
-                let _ = tx.unbounded_send((letter, ack));
-            });
-            cx.spawn(async move |cx| {
-                use futures::StreamExt;
-                while let Some((letter, ack)) = rx.next().await {
-                    cx.update(|cx| workspace::release_drive(letter, cx));
-                    let _ = ack.send(());
-                }
-            })
-            .detach();
-        }
         // Second launches arrive here and go to whichever window is still open.
         let mut ipc_rx = ipc_rx;
         cx.spawn(async move |cx| {
@@ -824,8 +702,7 @@ pub fn main() {
                 background::quit_app(cx);
             });
         }
-        // GPUI would quit by itself when the last window closes (QuitMode::Default on Windows):
-        // that cut running copies in half and makes background mode impossible. We decide.
+        // Keep background transfers alive after closing the last window.
         cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
         cx.on_window_closed(move |cx, _| last_window::settle(cx, switcher_preview))
         .detach();

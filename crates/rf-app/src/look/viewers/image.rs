@@ -28,7 +28,8 @@ pub const EXTENSIONS: &[&str] = &[
 ];
 
 /// Tam görüntünün en uzun kenarı (GPU doku sınırının altında).
-const MAX_SIDE: u32 = 8192;
+// One square BGRA preview occupies at most 64 MiB before GPU upload.
+const MAX_SIDE: u32 = 4096;
 
 #[derive(Default)]
 pub struct ImageViewer {
@@ -191,17 +192,17 @@ fn decode_requested(path: PathBuf) -> futures::channel::mpsc::UnboundedReceiver<
     type Request = (PathBuf, futures::channel::mpsc::UnboundedSender<anyhow::Result<Ready>>);
     static WORKER: std::sync::OnceLock<crossbeam_channel::Sender<Request>> = std::sync::OnceLock::new();
     let worker = WORKER.get_or_init(|| {
-        let (tx, rx) = crossbeam_channel::unbounded::<Request>();
-        let (original_tx, original_rx) = crossbeam_channel::unbounded::<Request>();
-        std::thread::Builder::new().name("directlook-original".into()).spawn(move || {
+        let (tx, rx) = crossbeam_channel::bounded::<Request>(32);
+        let (original_tx, original_rx) = crossbeam_channel::bounded::<Request>(8);
+        if let Err(e) = std::thread::Builder::new().name("directlook-original".into()).spawn(move || {
             rf_mac::look::decode::prioritize_worker();
             while let Ok((path, reply)) = original_rx.recv() {
                 if !reply.is_closed() {
                     let _ = reply.unbounded_send(rf_mac::look::decode::decode_full(&path, MAX_SIDE).map(ready));
                 }
             }
-        }).expect("Direct Look original worker");
-        std::thread::Builder::new().name("directlook-image".into()).spawn(move || {
+        }) { log::warn!("Preview refinement unavailable: {e}"); }
+        if let Err(e) = std::thread::Builder::new().name("directlook-image".into()).spawn(move || {
             rf_mac::look::decode::prioritize_worker();
             while let Ok((path, reply)) = rx.recv() {
                 if !reply.is_closed() {
@@ -210,15 +211,19 @@ fn decode_requested(path: PathBuf) -> futures::channel::mpsc::UnboundedReceiver<
                     // Only decode a second MAX_SIDE full-resolution pass for single-frame still images.
                     let needs_original = result.as_ref().is_ok_and(|d| d.frames.len() == 1 && (d.width > side || d.height > side));
                     if reply.unbounded_send(result).is_ok() && needs_original {
-                        let _ = original_tx.send((path, reply));
+                        // A saturated refinement queue must never delay first paint.
+                        let _ = original_tx.try_send((path, reply));
                     }
                 }
             }
-        }).expect("Direct Look image worker");
+        }) { log::warn!("Preview decoding unavailable: {e}"); }
         tx
     });
     let (tx, rx) = futures::channel::mpsc::unbounded();
-    let _ = worker.send((path, tx));
+    if let Err(e) = worker.try_send((path, tx)) {
+        let (_, reply) = e.into_inner();
+        let _ = reply.unbounded_send(Err(anyhow::anyhow!("Preview queue unavailable")));
+    }
     rx
 }
 

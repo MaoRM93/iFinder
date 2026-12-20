@@ -111,6 +111,7 @@ fn on_tray(e: rf_mac::tray::TrayEvent, cx: &mut App) {
             crate::workspace::show_settings(cx);
         }
         TrayEvent::Quit => {
+            if crate::workspace::guard_editors(cx) { return; }
             QUITTING.store(true, Ordering::Relaxed);
             let windows = cx.windows();
             if !crate::workspace::any_main_window(cx) {
@@ -126,6 +127,10 @@ fn on_tray(e: rf_mac::tray::TrayEvent, cx: &mut App) {
 /// An operation ended: notify when it was long and Brysk is not in front.
 pub fn op_finished(ops: &Entity<Ops>, id: u64, cx: &mut App) {
     if !cx.global::<crate::settings::Settings>().notify_long_ops {
+        return;
+    }
+    // quiet work (ejecting a disk, opening with an app) never raises a notification
+    if ops.read(cx).is_quiet(id) {
         return;
     }
     let Some((title, phase, took)) = ops.read(cx).summary(id) else { return };

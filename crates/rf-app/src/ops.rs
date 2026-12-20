@@ -1,4 +1,4 @@
-﻿//! File operations, clipboard, inline rename and the native context menu for a FolderView.
+//! File operations, clipboard, inline rename and the native context menu for a FolderView.
 //! Everything that can block runs on worker threads or the shell STA thread.
 
 use crate::t;
@@ -200,28 +200,10 @@ fn shortcut_name(name: &str) -> (String, &'static str) {
 
 impl FolderView {
     pub fn current_dir(&self) -> Option<PathBuf> {
-        if let rf_core::Location::Library { file, .. } = self.location() {
-            // new items / paste go to the library's default save folder
-            return self.library_save_dir(file);
-        }
         self.location().path().map(|p| p.to_path_buf())
     }
 
-    /// Default save folder of a library (resolved in the background by `Places`).
-    fn library_save_dir(&self, file: &std::path::Path) -> Option<PathBuf> {
-        self.library_save.as_ref().filter(|(f, _)| f == file).map(|(_, d)| d.clone())
-    }
-
-    /// A shell folder (a phone…) is read-only here: says so and returns true.
-    pub(crate) fn shell_read_only(&self, _cx: &mut Context<Self>) -> bool {
-        matches!(self.location(), rf_core::Location::Shell { .. })
-    }
-
     pub fn copy_to_clipboard(&mut self, kind: Transfer, _window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.location(), rf_core::Location::Shell { .. }) {
-            let _ = cx;
-            return;
-        }
         let paths = self.selection_paths();
         if paths.is_empty() {
             return;
@@ -234,8 +216,8 @@ impl FolderView {
             return;
         }
         // OpenClipboard can wait on other apps: never on the UI thread.
-        rf_mac::sta::run(move |owner| {
-            if let Err(e) = rf_mac::clipboard::set_files(owner, &paths, kind) {
+        rf_mac::platform::spawn_blocking(move || {
+            if let Err(e) = rf_mac::clipboard::set_files(&paths, kind) {
                 log::warn!("clipboard: {e:#}");
             }
         });
@@ -300,21 +282,22 @@ impl FolderView {
         .detach();
     }
 
+    pub(crate) fn operation_dir(&self) -> Option<PathBuf> {
+        if !matches!(self.location(), rf_core::Location::Home) { return self.current_dir(); }
+        let paths = self.selection_paths();
+        let dir = paths.first()?.parent()?;
+        paths.iter().all(|p| p.parent() == Some(dir)).then(|| dir.to_owned())
+    }
+
     pub fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shell_read_only(cx) {
-            return;
-        }
-        let Some(dir) = self.current_dir() else { return };
+        let Some(dir) = self.operation_dir() else { return };
         self.paste_to(dir, window, cx);
     }
 
     /// Ctrl+Shift+V: paste into the selected folder (falls back to the current one).
     pub fn paste_into_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shell_read_only(cx) {
-            return;
-        }
         let target = if self.selected_is_single_dir() && !self.selected_is_single_package() { self.selection_paths().into_iter().next() } else { None };
-        match target.or_else(|| self.current_dir()) {
+        match target.or_else(|| self.operation_dir()) {
             Some(dir) => self.paste_to(dir, window, cx),
             None => {}
         }
@@ -323,16 +306,13 @@ impl FolderView {
     /// Creates shortcuts to the clipboard items in the current folder: Windows' `.lnk` files,
     /// symlinks named "<name> bağlantısı" on macOS.
     pub fn paste_shortcuts(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.shell_read_only(cx) {
-            return;
-        }
         let Some(dir) = self.current_dir() else { return };
         if rf_mac::ftp::is_ftp(&dir) {
             return;
         }
         let (tx, rx) = oneshot::channel();
-        rf_mac::sta::run(move |owner| {
-            let _ = tx.send(rf_mac::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
+        rf_mac::platform::spawn_blocking(move || {
+            let _ = tx.send(rf_mac::clipboard::get_files().map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
         });
         cx.spawn(async move |this, cx| {
             let Ok(Some((paths, _))) = rx.await else { return };
@@ -358,12 +338,10 @@ impl FolderView {
     }
 
     pub fn move_here(&mut self, cx: &mut Context<Self>) {
-        if self.shell_read_only(cx) { return; }
-        if let Some(dir) = self.current_dir() { self.paste_to_kind(dir, Some(Transfer::Move), cx); }
+        if let Some(dir) = self.operation_dir() { self.paste_to_kind(dir, Some(Transfer::Move), cx); }
     }
 
     pub fn duplicate_items(&mut self, cx: &mut Context<Self>) {
-        if self.shell_read_only(cx) { return; }
         let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
         for p in self.selection_paths() {
             if let Some(parent) = p.parent() { groups.entry(parent.to_path_buf()).or_default().push(p); }
@@ -374,8 +352,8 @@ impl FolderView {
     fn paste_to_kind(&mut self, dir: PathBuf, force: Option<Transfer>, cx: &mut Context<Self>) {
         // GetClipboardData can block on a slow source app (delayed rendering).
         let (tx, rx) = oneshot::channel();
-        rf_mac::sta::run(move |owner| {
-            let _ = tx.send(rf_mac::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
+        rf_mac::platform::spawn_blocking(move || {
+            let _ = tx.send(rf_mac::clipboard::get_files().map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
         });
         if rf_mac::ftp::is_ftp(&dir) {
             // FTP: upload the clipboard files (folders are skipped), then refresh
@@ -398,17 +376,10 @@ impl FolderView {
         }
         cx.spawn(async move |this, cx| {
             let clip = rx.await.ok().flatten();
-            // No files with paths: files that live only in the program that copied them (a remote desktop session, a tool that
-            // carries the clipboard between PCs) are pasted from that program's own data (`rf_mac::vfiles`).
-            if clip.is_none() && !rf_mac::vfiles::clipboard_has() {
-                return;
-            }
+            let Some((paths, kind)) = clip else { return };
             let _ = cx.update(|cx| {
                 let _ = &this;
-                match clip {
-                    Some((paths, kind)) => crate::status_center::transfer(cx, force.unwrap_or(kind), paths, dir),
-                    None => crate::status_center::paste_virtual(cx, dir, |_, _| {}),
-                }
+                crate::status_center::transfer(cx, force.unwrap_or(kind), paths, dir);
             });
         })
         .detach();
@@ -416,9 +387,6 @@ impl FolderView {
 
     /// Deletes the selection, asking first per Settings → "Confirm before deleting".
     pub fn delete_selected(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shell_read_only(cx) {
-            return;
-        }
         let paths = self.selection_paths();
         self.delete_paths(paths, permanent, window, cx);
     }
@@ -497,9 +465,6 @@ impl FolderView {
             self.create_new_file(NewFileKind::Txt, cx);
             return;
         }
-        if self.shell_read_only(cx) {
-            return;
-        }
         let Some(dir) = self.current_dir() else { return };
         if let Some((archive, inner)) = crate::archive_view::split(&dir) {
             let taken: Vec<String> = self.entries.iter().map(|e| e.name.to_string()).collect();
@@ -525,9 +490,6 @@ impl FolderView {
     }
 
     pub fn create_new_file(&mut self, kind: NewFileKind, cx: &mut Context<Self>) {
-        if self.shell_read_only(cx) {
-            return;
-        }
         let Some(dir) = self.current_dir() else { return };
         let (stem, ext) = kind.stem_and_ext();
         if let Some((archive, inner)) = crate::archive_view::split(&dir) {
@@ -572,7 +534,7 @@ impl FolderView {
     /// "Create folder with selection": a new folder here, the selected items moved into it,
     /// then rename the folder inline.
     pub fn folder_with_selection(&mut self, items: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(dir) = self.current_dir() else { return };
+        let Some(dir) = self.operation_dir() else { return };
         if items.is_empty() {
             return;
         }
@@ -619,9 +581,6 @@ impl FolderView {
     }
 
     pub fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shell_read_only(cx) {
-            return;
-        }
         let Some(ei) = self.cursor_entry() else { return };
         let e = self.entry(ei);
         // Extensions hidden: edit only the name and keep the extension (as Explorer does)
@@ -697,9 +656,10 @@ impl FolderView {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
                 let from = dir.join(&old);
                 let to = dir.join(&new_name);
-                self.set_reselect(new_name.clone());
-                // (the row shows the new name at once, not the old one until the watcher has seen the rename)
-                self.show_renamed(&old, &new_name);
+                if !matches!(self.location(), rf_core::Location::Home) {
+                    self.set_reselect(new_name.clone());
+                    self.show_renamed(&old, &new_name);
+                }
                 // Explorer-style warning when a file's extension changes.
                 let ext = |n: &str| std::path::Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
                 let warn = cx.global::<crate::settings::Settings>().warn_extension_change;
@@ -747,6 +707,7 @@ impl FolderView {
                                 crate::tags::update(cx, |t| t.moved(&from, &to));
                                 // a pinned folder renamed in the list: its pin follows it
                                 crate::places::pins_follow(cx, &from, Some(&to));
+                                crate::workspace::recent_changes(vec![(from, Some(to))], cx);
                             });
                         }
                         other => {
@@ -766,7 +727,7 @@ impl FolderView {
 
     /// The classic Explorer context menu (Shift+right-click) for the selection or background.
     pub fn show_native_menu(&mut self, background: bool, cx: &mut Context<Self>) {
-        let Some(dir) = self.current_dir() else { return };
+        let Some(dir) = self.operation_dir() else { return };
         let items = if background { Vec::new() } else { self.selection_paths() };
         let background = background || items.is_empty();
         // From the listing, not the disk: a stat here could hang on an offline network path.
@@ -822,12 +783,12 @@ impl FolderView {
         let (tx, rx) = oneshot::channel::<(MenuOutcome, Option<(Vec<PathBuf>, Transfer)>)>();
         // Read Shift here: the shell thread has its own input state.
         let extended = rf_mac::input::shift_down();
-        rf_mac::sta::run(move |owner| {
+        rf_mac::platform::spawn_blocking(move || {
             let pt = rf_mac::input::cursor_pos();
             let r = if background {
-                rf_mac::ctxmenu::show_for_background(owner, &dir, pt, extended, &extra)
+                rf_mac::ctxmenu::show_for_background(&dir, pt, extended, &extra)
             } else {
-                rf_mac::ctxmenu::show_for_items(owner, &items, pt, extended, &extra)
+                rf_mac::ctxmenu::show_for_items(&items, pt, extended, &extra)
             };
             let r = r.unwrap_or_else(|e| {
                 log::warn!("context menu: {e:#}");
@@ -835,7 +796,7 @@ impl FolderView {
             });
             // Read the clipboard right here on the shell thread; the UI starts the transfer.
             let clip = if r == MenuOutcome::Custom(MENU_PASTE) {
-                rf_mac::clipboard::get_files(owner).ok().flatten()
+                rf_mac::clipboard::get_files().ok().flatten()
             } else {
                 None
             };
@@ -847,8 +808,6 @@ impl FolderView {
                 MenuOutcome::Custom(MENU_PASTE) => {
                     if let Some((paths, kind)) = clip {
                         crate::status_center::transfer(cx, kind, paths, paste_dir_ui.clone());
-                    } else if rf_mac::vfiles::clipboard_has() {
-                        crate::status_center::paste_virtual(cx, paste_dir_ui.clone(), |_, _| {});
                     }
                 }
                 MenuOutcome::Rename => {
@@ -912,33 +871,11 @@ impl FolderView {
         .detach();
     }
 
-    /// Starts an OLE drag of the selection (to Explorer, the desktop, another tab…).
-    pub fn start_drag_out(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        drag_paths_out(self.selection_paths());
-    }
-}
-
-/// An OLE drag of `items` out of the window (the selection, or a recent item of the Home page).
-pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
-    {
-        if items.is_empty() {
-            return;
-        }
-        let ui_thread = 0u32;
-        rf_mac::sta::run(move |owner| {
-            if let Err(e) = rf_mac::dnd::drag_out(owner, ui_thread, &items) {
-                log::warn!("drag: {e:#}");
-            }
-        });
-    }
-}
-
-impl FolderView {
     /// Files dropped onto `dest` (a folder row or the current folder background).
     pub fn drop_into(&mut self, dest: PathBuf, paths: &ExternalPaths, cx: &mut Context<Self>) {
-        let sources: Vec<PathBuf> = paths.paths().to_vec();
+        let sources = rf_mac::dnd::dropped_paths(paths.paths());
         if dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) {
-            crate::status_center::start(cx, t!("Şununla aç").into(), move |_| {
+            crate::status_center::start_quiet(cx, t!("Şununla aç").into(), move |_| {
                 for path in sources { rf_mac::shell::open_with_app(&path, &dest)?; }
                 Ok(true)
             });
@@ -947,9 +884,7 @@ impl FolderView {
         if sources.is_empty() || rf_mac::dnd::is_invalid_drop(&sources, &dest) {
             return;
         }
-        let (ctrl, shift) = (rf_mac::input::alt_down(), rf_mac::input::cmd_down());
-        let kind = rf_mac::dnd::default_transfer(&sources, &dest, ctrl, shift);
-        crate::status_center::transfer(cx, kind, sources, dest);
+        crate::status_center::transfer_drop(cx, sources, dest);
     }
 
     /// Second popup listing tags (● = every selected item has it); picking toggles the tag.
@@ -965,9 +900,9 @@ impl FolderView {
             })
             .collect();
         let (tx, rx) = oneshot::channel::<Option<u32>>();
-        rf_mac::sta::run(move |owner| {
+        rf_mac::platform::spawn_blocking(move || {
             let pt = rf_mac::input::cursor_pos();
-            let _ = tx.send(rf_mac::ctxmenu::show_simple(owner, pt, &items));
+            let _ = tx.send(rf_mac::ctxmenu::show_simple(pt, &items));
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Some(id)) = rx.await {
@@ -1017,17 +952,35 @@ impl FolderView {
             crate::places::record_access(&file, is_dir, cx);
         }
         let started = program.clone();
-        std::thread::spawn(move || {
-            let mut failed = None;
-            for f in &files {
-                if let Err(e) = rf_mac::shell::open_with_app(f, std::path::Path::new(&started)) {
+        if files.len() == 1 && rf_mac::cloud::is_dataless(&files[0]) {
+            let file = files.into_iter().next().unwrap();
+            crate::cloud_dl::download_then(file, cx, move |f| {
+                let failed = rf_mac::shell::open_with_app(&f, std::path::Path::new(&started)).err().map(|e| {
                     log::warn!("open with {started:?}: {e:#}");
-                    failed = Some(format!("{e:#}"));
-                    break;
+                    format!("{e:#}")
+                });
+                let _ = tx.send(failed);
+            });
+        } else {
+            std::thread::spawn(move || {
+                let mut failed = None;
+                for f in &files {
+                    if rf_mac::cloud::is_dataless(f) {
+                        if let Err(e) = rf_mac::cloud::ensure_downloaded(f, |_| {}) {
+                            log::warn!("cloud download {f:?}: {e:#}");
+                            failed = Some(format!("{e:#}"));
+                            break;
+                        }
+                    }
+                    if let Err(e) = rf_mac::shell::open_with_app(f, std::path::Path::new(&started)) {
+                        log::warn!("open with {started:?}: {e:#}");
+                        failed = Some(format!("{e:#}"));
+                        break;
+                    }
                 }
-            }
-            let _ = tx.send(failed);
-        });
+                let _ = tx.send(failed);
+            });
+        }
         cx.spawn_in(window, async move |_, cx| {
             if let Ok(Some(why)) = rx.await {
                 let _ = cx.update(|window, cx| {
@@ -1045,9 +998,9 @@ impl FolderView {
         .detach();
     }
 
-    pub fn open_with(&self) {
+    pub fn open_with(&self, cx: &mut App) {
         if let Some(p) = self.selection_paths().into_iter().next() {
-            rf_mac::sta::run(move |_| {
+            crate::cloud_dl::download_then(p, cx, |p| {
                 let _ = rf_mac::shell::open_with(&p);
             });
         }

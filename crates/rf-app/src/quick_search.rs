@@ -36,8 +36,8 @@ static LAST_ERROR: Mutex<Option<HotkeyError>> = Mutex::new(None);
 static RECORDING_PAUSED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
-    fn ifinder_search_toggle(callback: extern "C" fn(i32, u64, *const c_char, i32));
-    fn ifinder_search_hide();
+    fn ifinder_search_toggle(callback: extern "C" fn(i32, u64, *const c_char, i32), animate: u8);
+    fn ifinder_search_hide(animate: u8);
     fn ifinder_search_update(revision: u64, data: *const c_char, status: *const c_char);
 }
 
@@ -533,12 +533,12 @@ pub fn init(cx: &mut App) {
 pub(crate) fn toggle(cx: &mut App) {
     let settings = cx.global::<Settings>();
     if settings.quick_search && settings.mac_everything_enabled && cx.has_global::<PanelResults>() {
-        unsafe { ifinder_search_toggle(panel_event) };
+        unsafe { ifinder_search_toggle(panel_event, u8::from(crate::motion::on())) };
     }
 }
 
 pub(crate) fn hide() {
-    unsafe { ifinder_search_hide() };
+    unsafe { ifinder_search_hide(u8::from(crate::motion::on())) };
 }
 
 pub fn sync_from_settings(s: &Settings) {

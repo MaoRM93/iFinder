@@ -1,4 +1,4 @@
-//! HyperGlass, the macOS half of `rf-win::glass`.
+//! HyperGlass.
 //!
 //! The Windows version captures the desktop and bends it behind the window (a GPU pass and a
 //! screen-capture engine). macOS has the system's own material — an `NSVisualEffectView`

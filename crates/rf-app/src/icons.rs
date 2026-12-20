@@ -1,5 +1,5 @@
 //! File categorization → symbol icon (Lucide) + type label.
-//! Native shell icons/thumbnails come later via rf-win; this is the instant, zero-I/O fallback.
+//! Immediate fallback while the native icon loads.
 
 use crate::t;
 use gpui_kit::assets::IconName as L;

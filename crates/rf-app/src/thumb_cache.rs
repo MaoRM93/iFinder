@@ -7,10 +7,6 @@
 //! how much it holds through a pair of counters, so "how big is it now" is two atomic loads per
 //! cache: nothing is walked or read from a disk, and nothing waits.
 //!
-//! WHAT IT IS NOT: Windows' own thumbnail cache (the shell's database files in the user's Explorer folder) is
-//! asked for pictures through the shell like any program does; its database files are never opened,
-//! measured, emptied or deleted here. "Önbelleği temizle" empties the memory caches only; it
-//! touches no file.
 //!
 //! The limit is a setting (`thumb_cache_mb`, absent from the settings file while it is the default
 //! 64 MB), applied to each cache, so the total can be that much per cache that exists (the page
@@ -140,7 +136,7 @@ pub fn cards(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
 #[cfg(test)]
 mod tests {
     /// The cache is memory only, and the clear must stay that way: none of the code that makes,
-    /// measures or empties it may delete, create or open a file, or name Windows' thumbnail cache.
+    /// measures or empties it may delete, create or open a file.
     #[test]
     fn the_cache_code_touches_no_file() {
         // (built from pieces so that this test does not contain what it forbids)
@@ -153,13 +149,6 @@ mod tests {
             ["File::", "open"].concat(),
             ["Open", "Options"].concat(),
             ["read", "_dir"].concat(),
-            ["Create", "File"].concat(),
-            ["Delete", "File"].concat(),
-            ["SHFile", "Operation"].concat(),
-            ["thumb", "cache_"].concat(),
-            // the shell's thumbnail database folder, as a path would spell it in a string
-            ["Windows", "\\\\", "Explorer"].concat(),
-            ["Windows", "/", "Explorer"].concat(),
         ];
         for (name, src) in [("thumb_cache.rs", include_str!("thumb_cache.rs")), ("image_cache.rs", include_str!("image_cache.rs"))] {
             // (this test module names the needles; the code above it must not)

@@ -299,7 +299,7 @@ fn button(id: &'static str, icon: L, label: &'static str, enabled: bool, p: &Pal
         .bg(p.hover)
         .when(enabled, |d| d.hover(|s| s.bg(p.pressed)).cursor_pointer())
         .when(!enabled, |d| d.opacity(0.5))
-        .child(Icon::new(icon).size(px(14.)))
+        .child(crate::dual_icons::render(icon, px(15.), enabled, p.dark, None))
         .child(label)
 }
 
@@ -387,7 +387,7 @@ impl Render for RecycleView {
             .items_center()
             .border_b_1()
             .border_color(p.divider)
-            .child(Icon::new(L::Trash).size(px(18.)).text_color(p.text_secondary))
+            .child(crate::dual_icons::render(L::Trash, px(18.), true, p.dark, None))
             .child(
                 v_flex()
                     .flex_1()
@@ -421,6 +421,7 @@ impl Render for RecycleView {
                     .on_click(cx.listener(|this, _, window, cx| this.empty_bin(window, cx))),
             );
 
+        let fda_granted = crate::background::full_disk_access(cx) == Some(true);
         let body: AnyElement = if self.loading && self.items.is_empty() {
             div().p_6().text_sm().text_color(p.text_secondary).child(t!("Yükleniyor…")).into_any_element()
         } else if self.items.is_empty() {
@@ -429,14 +430,16 @@ impl Render for RecycleView {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(Icon::new(L::Trash).size(px(40.)).text_color(p.text_tertiary))
+                .child(crate::dual_icons::render(L::Trash, px(40.), false, p.dark, Some(p.text_tertiary)))
                 .child(div().text_color(p.text_secondary).child(t!("Çöp sepeti boş")))
-                .child(div().pt_2().text_xs().text_color(p.text_tertiary).child(t!("Başka uygulamaların çöp sepetine attığı öğeler yalnızca Tam Disk Erişimi verildiğinde listelenir.")))
-                .child(
-                    button("rb-fda", L::Settings, t!("Tam Disk Erişimi ayarlarını aç"), true, &p).on_click(|_, _, _| {
-                        rf_mac::open_full_disk_access_settings();
-                    }),
-                )
+                .when(!fda_granted, |d| {
+                    d.child(div().pt_2().text_xs().text_color(p.text_tertiary).child(t!("Başka uygulamaların çöp sepetine attığı öğeler yalnızca Tam Disk Erişimi verildiğinde listelenir.")))
+                        .child(
+                            button("rb-fda", L::Settings, t!("Tam Disk Erişimi ayarlarını aç"), true, &p).on_click(|_, _, _| {
+                                rf_mac::open_full_disk_access_settings();
+                            }),
+                        )
+                })
                 .into_any_element()
         } else if self.order.is_empty() {
             div().p_6().text_sm().text_color(p.text_secondary).child(t!("Eşleşen öğe yok")).into_any_element()

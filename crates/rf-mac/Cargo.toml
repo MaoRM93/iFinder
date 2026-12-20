@@ -38,7 +38,7 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSPropertyList", "NSURL", "NSArray", "NSFileManager", "NSFileCoordinator", "NSItemProvider", "NSProgress", "NSOperation", "NSDate", "NSError", "NSData", "NSValue", "NSThread"] }
 objc2-quick-look-thumbnailing = "0.3"
 objc2-pdf-kit = "0.3"
-objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication", "NSImage", "NSBitmapImageRep", "NSScreen", "NSApplication", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSSharingService", "NSOpenPanel", "NSSavePanel", "NSAlert", "NSEvent", "NSWindow", "NSButton", "NSResponder", "NSGraphicsContext", "NSColor", "NSFont", "NSView"] }
+objc2-app-kit = { version = "0.3", features = ["NSAccessibility", "NSWorkspace", "NSRunningApplication", "NSImage", "NSBitmapImageRep", "NSScreen", "NSApplication", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSSharingService", "NSOpenPanel", "NSSavePanel", "NSAlert", "NSEvent", "NSWindow", "NSButton", "NSResponder", "NSGraphicsContext", "NSColor", "NSFont", "NSView"] }
 block2 = "0.6"
 dispatch2 = "0.3"
 core-foundation = "0.10"

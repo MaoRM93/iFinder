@@ -1,4 +1,4 @@
-//! The menu-bar icon, the macOS half of `rf-win::tray`.
+//! The menu-bar icon.
 //!
 //! `NSStatusItem` with a menu: Open, New Window, Settings, Quit. The menu's actions go through
 //! a small Objective-C target object, which calls the handler the app registered. Everything

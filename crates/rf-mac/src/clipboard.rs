@@ -1,4 +1,4 @@
-//! The file clipboard, the macOS half of `rf-win::clipboard`.
+//! The file clipboard.
 //!
 //! Files are put on the general pasteboard as `public.file-url` items, which the Finder and
 //! every other app read; a paste reads them back. macOS has no "cut" marker on the pasteboard,
@@ -15,7 +15,7 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, 
 use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 
 use crate::fileops::Transfer;
-use crate::HWND;
+
 
 static SEQUENCE: AtomicU32 = AtomicU32::new(1);
 
@@ -26,8 +26,8 @@ fn cut() -> &'static Mutex<Option<(isize, Vec<PathBuf>)>> {
     CUT.get_or_init(|| Mutex::new(None))
 }
 
-/// Clears the pasteboard (the owner window is a Windows concept; unused here).
-pub fn clear(_owner: HWND) -> anyhow::Result<()> {
+/// Clear the general pasteboard and local cut state.
+pub fn clear() -> anyhow::Result<()> {
     objc2::rc::autoreleasepool(|_| {
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
@@ -44,7 +44,7 @@ pub fn sequence() -> u32 {
 
 /// Puts `paths` on the pasteboard as file URLs. A `Move` is remembered until the pasteboard is
 /// written again, so Brysk's own paste moves the files the user cut.
-pub fn set_files(_owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
+pub fn set_files(paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
     let (ok, change_count) = objc2::rc::autoreleasepool(|_| {
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
@@ -78,7 +78,7 @@ pub fn can_paste() -> bool {
 }
 
 /// The files on the pasteboard and whether Brysk cut them (a move) or they are a copy.
-pub fn get_files(_owner: HWND) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> {
+pub fn get_files() -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> {
     let (out, change_count) = objc2::rc::autoreleasepool(|_| {
         let pb = NSPasteboard::generalPasteboard();
         let Some(items) = pb.pasteboardItems() else { return (Vec::new(), 0) };
@@ -131,7 +131,7 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 }
 
 /// Puts a picture (PNG bytes) on the pasteboard.
-pub fn set_image(_owner: HWND, _w: u32, _h: u32, _rgba: &[u8], png: &[u8]) -> anyhow::Result<()> {
+pub fn set_image(_w: u32, _h: u32, _rgba: &[u8], png: &[u8]) -> anyhow::Result<()> {
     let ok = objc2::rc::autoreleasepool(|_| {
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();

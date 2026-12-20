@@ -1,7 +1,7 @@
-//! File and folder pickers, the macOS half of `rf-win::dialogs`.
+//! File and folder pickers.
 //!
 //! AppKit's `NSOpenPanel`/`NSSavePanel` must run on the main thread; the callers run their
-//! pickers on a worker (the Windows shell thread), so the panel is dispatched to the main
+//! pickers on a worker, so the panel is dispatched to the main
 //! queue and the caller waits for its answer.
 
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSSavePanel};
 use objc2_foundation::{MainThreadMarker, NSString};
 
-use crate::HWND;
+
 
 pub enum Pick<'a> {
     /// Open an existing file; filters are (label, pattern) pairs like ("Ayar dosyası", "*.toml").
@@ -22,7 +22,7 @@ pub enum Pick<'a> {
 
 /// Shows the panel; `None` when cancelled. The AppKit panel is application-modal, so the owner
 /// handle is not needed.
-pub fn pick(_owner: HWND, title: &str, kind: Pick<'_>) -> Option<PathBuf> {
+pub fn pick(title: &str, kind: Pick<'_>) -> Option<PathBuf> {
     let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
     let title = title.to_string();
     let (save, folder, default_name) = match &kind {

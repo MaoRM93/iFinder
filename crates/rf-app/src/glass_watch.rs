@@ -160,7 +160,7 @@ impl PopupGlass {
         Self::start_with_options(hwnd, dark, round, None)
     }
 
-    fn start_with_options(hwnd: isize, dark: bool, round: bool, shaped: Option<rf_mac::glass::GlassOptions>) -> PopupGlass {
+    fn start_with_options(hwnd: isize, dark: bool, _round: bool, shaped: Option<rf_mac::glass::GlassOptions>) -> PopupGlass {
         let mut g = PopupGlass { hwnd, machine: Machine::default(), started: Instant::now(), attached: false, gave_up: false };
         // (no glass at all on a Windows without materials: the popup is its plain fill, see `dock/backdrop.rs`)
         if hwnd == 0 || !crate::settings::materials_available() {
@@ -169,13 +169,6 @@ impl PopupGlass {
             return g;
         }
         crate::glass::set_liquid_popup(hwnd, true);
-        if shaped.is_some() {
-            // (the window cuts its own corners)
-        } else if round {
-            rf_mac::window::set_round_corners(hwnd);
-        } else {
-            rf_mac::window::set_small_corners(hwnd);
-        }
         let attached = match shaped {
             Some(opts) => rf_mac::glass::attach_with(hwnd, opts),
             None => rf_mac::glass::attach(hwnd, dark),

@@ -76,7 +76,7 @@ pub fn liquid(hwnd: isize) -> bool {
     liquid_decision(shown(hwnd), popup)
 }
 
-/// A popup, menu or flyout of ours (its HWND at hand) stays out of the screen capture while some window has glass. Otherwise the glass
+/// A popup, menu or flyout of ours (its WindowHandle at hand) stays out of the screen capture while some window has glass. Otherwise the glass
 /// would show a copy of the popup, bent, behind the popup itself. Called for every such window, glass or not: the engine remembers it,
 /// applies the exclusion when glass starts (also for a window that is already open) and lifts it when the last glass goes.
 pub(crate) fn keep_out_of_capture(hwnd: isize) {
@@ -95,8 +95,10 @@ pub const SLOT_SETTINGS: u8 = 1;
 pub const SLOT_TAB: u8 = 2;
 pub const SLOT_NEW_TAB: u8 = 3;
 
-/// A selection pill is at most this round (logical px); a row lower than twice this gets a capsule.
-const LENS_MAX_RADIUS: f32 = 14.0;
+// Single rows include the 36-point sidebar rail. Taller selections span multiple rows.
+fn row_radius(height: f32) -> f32 {
+    if height <= 36. { height / 2. } else { 14. }
+}
 
 /// A stable number for "this entry": the same value gives the same key, so the engine knows the selection did not move and only the
 /// place did (a scroll, a resize); another entry gives another key and the lens slides to it.
@@ -110,7 +112,7 @@ pub fn key_of<T: Hash + ?Sized>(what: &T) -> u64 {
 /// What a lens looks like on the box its probe sits in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LensShape {
-    /// The selected row of a list: a capsule for a low row, `LENS_MAX_RADIUS` for a tall one.
+    /// The selected row of a list: a capsule for a low row, 14 points for a tall one.
     Row,
     /// The selected tab. The glass takes the tab's own rectangle, made taller downwards by the corner radius, and the clip (the tab
     /// strip) cuts the extra part off: the top corners are round and the bottom is flat, where the tab meets the toolbar. `radius` is the
@@ -120,11 +122,9 @@ pub enum LensShape {
     Circle,
 }
 
-/// A tab's corner is at most this round (logical px); the glass never gets rounder than the tab it sits in.
-const TAB_MAX_RADIUS: f32 = 12.0;
 
 /// The lens for a row, in the engine's units (`shape_spec` with the row shape; the probes call that one). `rect` and `clip` are x, y, w, h in the window's logical px, the scale factor turns them
-/// into device px. The corner radius is a capsule for a low row and `LENS_MAX_RADIUS` for a tall one. `None` when the numbers cannot
+/// into device px. The corner radius is a capsule for a low row and 14 points for a tall one. `None` when the numbers cannot
 /// be drawn (not finite, no size, no scale).
 #[cfg(test)]
 pub(crate) fn lens_spec(key: u64, rect: [f32; 4], clip: [f32; 4], scale: f32) -> Option<LensSpec> {
@@ -138,12 +138,12 @@ pub(crate) fn shape_spec(shape: LensShape, key: u64, rect: [f32; 4], clip: [f32;
         return None;
     }
     let (rect, radius) = match shape {
-        LensShape::Row => (rect, (rect[3] / 2.0).min(LENS_MAX_RADIUS)),
+        LensShape::Row => (rect, row_radius(rect[3]).min(rect[2] / 2.)),
         LensShape::Tab { radius } => {
             if !radius.is_finite() {
                 return None;
             }
-            let r = radius.clamp(0.0, TAB_MAX_RADIUS).min(rect[2] / 2.0);
+            let r = radius.clamp(0.0, rect[3] / 2.0).min(rect[2] / 2.0);
             ([rect[0], rect[1], rect[2], rect[3] + r], r)
         }
         LensShape::Circle => {
@@ -273,7 +273,7 @@ pub fn lens_stand_in(dark: bool, height: f32) -> impl IntoElement {
         .top_0()
         .left_0()
         .size_full()
-        .rounded(px((height / 2.0).min(LENS_MAX_RADIUS)))
+        .rounded(gpui_kit::px(row_radius(height)))
         .bg(gpui_kit::hsla(0., 0., 1., fill))
         .border_1()
         .border_color(gpui_kit::hsla(0., 0., 1., edge))
@@ -675,8 +675,8 @@ mod tests {
         // device px
         let l = shape_spec(LensShape::Tab { radius: 8.0 }, 5, [50.0, 8.0, 140.0, 32.0], strip, 1.5).unwrap();
         assert_eq!((l.rect, l.clip[3], l.radius), ([75.0, 12.0, 210.0, 60.0], 60.0, 12.0));
-        // the tab's own radius, at most 12
-        assert_eq!(shape_spec(LensShape::Tab { radius: 20.0 }, 5, [0.0, 0.0, 100.0, 32.0], strip, 1.0).unwrap().radius, 12.0);
+        // Fluent tabs retain their flat bottom and cannot exceed half the height.
+        assert_eq!(shape_spec(LensShape::Tab { radius: 20.0 }, 5, [0.0, 0.0, 100.0, 32.0], strip, 1.0).unwrap().radius, 16.0);
         assert_eq!(shape_spec(LensShape::Tab { radius: 0.0 }, 5, [0.0, 0.0, 100.0, 32.0], strip, 1.0).unwrap().rect[3], 32.0);
         // never rounder than half the width
         assert_eq!(shape_spec(LensShape::Tab { radius: 12.0 }, 5, [0.0, 0.0, 10.0, 32.0], strip, 1.0).unwrap().radius, 5.0);

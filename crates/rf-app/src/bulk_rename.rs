@@ -33,10 +33,10 @@ enum Tab {
 }
 
 pub struct BulkRename {
-    dir: PathBuf,
+    groups: std::collections::BTreeMap<PathBuf, Vec<usize>>,
     names: Vec<String>,
     items: Vec<RenameItem>,
-    siblings: Vec<String>,
+    siblings: std::collections::HashMap<PathBuf, Vec<String>>,
     tab: Tab,
     find: Entity<InputState>,
     replace: Entity<InputState>,
@@ -64,14 +64,17 @@ pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<BulkRename
 
 impl BulkRename {
     pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let dir = paths.first().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_default();
+        let mut groups = std::collections::BTreeMap::<PathBuf, Vec<usize>>::new();
+        for (i, path) in paths.iter().enumerate() {
+            if let Some(parent) = path.parent() { groups.entry(parent.into()).or_default().push(i); }
+        }
         // Names are known immediately; metadata (dates) and siblings (conflict checks) are read
         // in the background so opening the dialog never touches the disk on the UI thread.
         let names: Vec<String> =
             paths.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let items: Vec<RenameItem> = names.iter().map(|n| RenameItem::new(n.clone(), false, 0)).collect();
-        let siblings: Vec<String> = Vec::new();
-        let (paths2, dir2, names2) = (paths.clone(), dir.clone(), names.clone());
+        let siblings = Default::default();
+        let (paths2, dir2, names2) = (paths, groups.clone(), names.clone());
         let meta = cx.background_spawn(async move {
             let items: Vec<RenameItem> = paths2
                 .iter()
@@ -91,15 +94,13 @@ impl BulkRename {
                     RenameItem::new(name.clone(), is_dir, ms)
                 })
                 .collect();
-            let batch: HashSet<String> = names2.iter().map(|n| n.to_lowercase()).collect();
-            let siblings: Vec<String> = std::fs::read_dir(&dir2)
-                .map(|rd| {
-                    rd.flatten()
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .filter(|n| !batch.contains(&n.to_lowercase()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let siblings = dir2.into_iter().map(|(dir, indices)| {
+                let batch: HashSet<_> = indices.iter().map(|&i| names2[i].to_lowercase()).collect();
+                let others = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| !batch.contains(&n.to_lowercase())).collect();
+                (dir, others)
+            }).collect();
             (items, siblings)
         });
         cx.spawn(async move |this, cx| {
@@ -134,7 +135,7 @@ impl BulkRename {
         find.update(cx, |s, cx| s.focus(window, cx));
 
         let mut this = Self {
-            dir,
+            groups,
             names,
             items,
             siblings,
@@ -174,12 +175,18 @@ impl BulkRename {
             Tab::Case => Mode::Case(self.case_kind),
             Tab::Affix => Mode::PrefixSuffix { prefix: text(&self.prefix), suffix: text(&self.suffix) },
         };
-        RenameSpec { mode, include_ext: self.include_ext, existing: self.siblings.clone() }
+        RenameSpec { mode, include_ext: self.include_ext, existing: Vec::new() }
     }
 
     fn recompute(&mut self, cx: &mut Context<Self>) {
-        let spec = self.spec(cx);
-        self.results = rename::compute(&self.items, &spec);
+        let mut spec = self.spec(cx);
+        self.results = self.names.iter().cloned().map(Ok).collect();
+        for (dir, indices) in &self.groups {
+            spec.existing = self.siblings.get(dir).cloned().unwrap_or_default();
+            let items: Vec<_> = indices.iter().map(|&i| self.items[i].clone()).collect();
+            let results = rename::compute_indexed(&items, &spec, |i| indices[i]);
+            for (&index, result) in indices.iter().zip(results) { self.results[index] = result; }
+        }
         cx.notify();
     }
 
@@ -205,11 +212,20 @@ impl BulkRename {
             .zip(&self.results)
             .filter_map(|(o, r)| r.as_ref().ok().map(|n| (o.clone(), n.clone())))
             .collect();
-        let dir = self.dir.clone();
+        let groups = self.groups.clone();
         self.applying = true;
-        let work = cx.background_spawn(async move { run_plan(&dir, &pairs) });
+        let work = cx.background_spawn(async move {
+            let mut errors = Vec::new();
+            let mut changes = Vec::new();
+            for (dir, indices) in groups {
+                let local: Vec<_> = indices.into_iter().map(|i| pairs[i].clone()).collect();
+                errors.extend(run_plan(&dir, &local, &mut changes));
+            }
+            (errors, changes)
+        });
         self._task = Some(cx.spawn(async move |this, cx| {
-            let errors = work.await;
+            let (errors, changes) = work.await;
+            cx.update(|cx| crate::workspace::recent_changes(changes, cx));
             let _ = this.update(cx, |v, cx| {
                 v.applying = false;
                 if errors.is_empty() {
@@ -225,7 +241,7 @@ impl BulkRename {
 }
 
 /// Executes the swap-safe plan; returns one message per failure.
-fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec<String> {
+fn run_plan(dir: &std::path::Path, pairs: &[(String, String)], changes: &mut Vec<(PathBuf, Option<PathBuf>)>) -> Vec<String> {
     let pid = std::process::id();
     let tmp = |i: usize| {
         let mut n = 0;
@@ -263,6 +279,7 @@ fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec<String> {
             }
         } else if !temp_names.contains(&s.to) {
             let from = orig_of_tmp.get(&s.from).cloned().unwrap_or_else(|| s.from.clone());
+            changes.push((dir.join(&from), Some(dir.join(&s.to))));
             crate::undo::push(crate::undo::UndoOp::Renamed { from: dir.join(from), to: dir.join(&s.to) });
         }
     }
@@ -283,25 +300,29 @@ fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Sta
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded(crate::theme::RADIUS_THUMB)
                 .border_1()
                 .border_color(if on { p.accent } else { p.text_tertiary })
                 .when(on, |d| {
-                    d.child(
-                        div()
-                            .size_full()
-                            .rounded(px(3.))
-                            .bg(p.accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))
-                            .with_animation(
-                                SharedString::from(format!("br-chk-in-{id}")),
-                                Animation::new(std::time::Duration::from_millis(140)).with_easing(ease_out_quint()),
-                                |el, t| el.opacity(t),
-                            ),
-                    )
+                    if crate::motion::on() {
+                        d.overflow_hidden().child(
+                            div()
+                                .size_full()
+                                .rounded(crate::theme::RADIUS_BADGE)
+                                .bg(p.accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))
+                                .with_animation(
+                                    SharedString::from(format!("br-chk-in-{id}")),
+                                    crate::motion::enter(crate::motion::SHORT),
+                                    |el, t| el.opacity(t),
+                                ),
+                        )
+                    } else {
+                        d.bg(p.accent).child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))
+                    }
                 }),
         )
         .child(label)
@@ -581,7 +602,7 @@ impl Render for BulkRename {
         v_flex()
             .w(px(720.))
             .h(px(520.))
-            .rounded(px(12.))
+            .rounded(crate::theme::RADIUS)
             .overflow_hidden()
             .bg(p.card_bg)
             .border_1()

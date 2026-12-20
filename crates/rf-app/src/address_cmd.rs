@@ -64,13 +64,13 @@ impl Workspace {
         };
         let tab = self.active_tab().clone();
         let open_dir = match tab.read(cx).location() {
-            Location::Path(p) if !rf_mac::ftp::is_ftp(p) && rf_mac::network::server_root(p).is_none() && crate::archive_view::split(p).is_none() => Some(p.clone()),
+            Location::Path(p) if !rf_mac::ftp::is_ftp(p) && crate::archive_view::split(p).is_none() => Some(p.clone()),
             _ => None,
         };
         let command_possible = command_possible(
             matches!(loc, Location::Path(_)),
             from_completion,
-            self.picker.is_some(),
+            false,
             cx.global::<crate::settings::Settings>().address_commands,
             &text,
             typed.is_relative() && open_dir.is_some(),
