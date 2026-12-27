@@ -168,7 +168,7 @@ pub(crate) fn ring_layer(st: &RingState, accent: Hsla, track: Hsla, animate: boo
                 .child(track_layer())
                 .child(layer().with_animation(
                     "sc-ring-spin",
-                    Animation::new(Duration::from_millis(xfer::SPIN_MS)).repeat().with_max_fps(xfer::SPIN_FPS),
+                    Animation::new(Duration::from_millis(xfer::SPIN_MS)).repeat_synced().with_max_fps(xfer::SPIN_FPS),
                     move |el, t| {
                         let start = ((t * xfer::RING_STEPS as f32) as usize) % xfer::RING_STEPS;
                         el.child(ring_img(accent, start, xfer::SPIN_SWEEP))
@@ -643,17 +643,20 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
 }
 
 pub(crate) fn spinner_icon(id: (&'static str, usize), size: Pixels, color: Hsla, spinning: bool) -> AnyElement {
-    let icon = Icon::new(L::LoaderCircle).size(size).text_color(color);
-    if spinning && crate::motion::on() {
-        icon.with_animation(
-            id,
-            Animation::new(Duration::from_millis(xfer::SPIN_MS)).repeat().with_max_fps(30.),
-            |i, t| i.rotate(radians(t * std::f32::consts::TAU)),
-        )
-        .into_any_element()
-    } else {
-        icon.into_any_element()
+    if !spinning || !crate::motion::on() {
+        return Icon::new(L::LoaderCircle).size(size).text_color(color).into_any_element();
     }
+    // Card updates and folding can remount the element. Keep phase on GPUI's
+    // monotonic clock and paint a distinct arc instead of transforming an SVG.
+    div().size(size).flex_shrink_0().with_animation(
+        id,
+        Animation::new(Duration::from_millis(xfer::SPIN_MS)).repeat_synced(),
+        move |el, t| el.child(ring_img(color, spinner_step(t), xfer::RING_STEPS * 3 / 4)),
+    ).into_any_element()
+}
+
+fn spinner_step(t: f32) -> usize {
+    (t * xfer::RING_STEPS as f32) as usize % xfer::RING_STEPS
 }
 
 #[cfg(test)]
@@ -664,6 +667,38 @@ mod tests {
     use gpui_kit::rgb;
     use rf_core::{format, transfer as xfer};
     use std::sync::Arc;
+
+    #[gpui::test]
+    fn running_card_repaints_across_remounts(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, IntoElement, Render, Window, px, size};
+        struct Probe(usize);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0 += 1;
+                // Force a new element identity like folding/unfolding the card.
+                super::spinner_icon(("card-spin", self.0), px(14.), rgb(0x2379b4).into(), true)
+            }
+        }
+        let window = cx.open_window(size(px(80.), px(80.)), |_, _| Probe(0));
+        cx.run_until_parked();
+        for _ in 0..4 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(200));
+            assert!(window.update(cx, |_, w, cx| w.simulate_next_frame(cx)).unwrap() > 0);
+            cx.run_until_parked();
+        }
+        let cache = super::RING_PICTURES.lock().unwrap();
+        let frames = cache.pictures.keys().filter(|(color,_,sweep)|
+            *color == 0x2379b4 && *sweep == (xfer::RING_STEPS * 3 / 4) as u8).count();
+        drop(cache);
+        assert!(frames >= 4, "only {frames} arc positions rendered");
+    }
+
+    #[test]
+    fn spinner_moves_and_wraps() {
+        assert_eq!([0., 0.25, 0.5, 0.75, 1.].map(super::spinner_step), [0, 10, 20, 30, 0]);
+        let arc = |start| xfer::ring_coverage(64, 3., 4., start, xfer::RING_STEPS * 3 / 4);
+        assert_ne!(arc(0), arc(10));
+    }
 
     #[test]
     fn the_setting_picks_where_the_progress_goes() {

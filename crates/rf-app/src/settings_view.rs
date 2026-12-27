@@ -1221,7 +1221,7 @@ fn macos_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         tx("未授予", "Not granted")
     };
     let mut cards = vec![
-        section(p, tx("权限", "Permissions")),
+        section(p, "权限"),
         card(
             p,
             L::ShieldCheck,

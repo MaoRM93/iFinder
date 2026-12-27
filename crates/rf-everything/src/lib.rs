@@ -77,6 +77,9 @@ unsafe extern "C" {
         handle: *mut RfEverythingEngine,
         query: *const c_char,
         limit: u32,
+        cancelled: extern "C" fn(*const c_void) -> bool,
+        accept: extern "C" fn(*mut c_void, *const c_char) -> bool,
+        filter_ctx: *mut c_void,
         cb: HitCb,
         ctx: *mut c_void,
     ) -> i32;
@@ -512,7 +515,25 @@ pub fn search_filtered(query: &str, limit: u32, use_trigram: bool,
     if rc < 0 { None } else { Some(hits) }
 }
 
-pub fn search_content(query: &str, limit: u32) -> Option<Vec<SearchHit>> {
+pub fn search_content(query: &str, limit: u32, cancelled: &dyn Fn() -> bool,
+    accept: &mut dyn FnMut(&std::path::Path) -> bool) -> Option<Vec<SearchHit>> {
+    // The C++ visitor is synchronous, serial and never retains the context.
+    struct Filter<'a> {
+        cancelled: &'a dyn Fn() -> bool,
+        accept: &'a mut dyn FnMut(&std::path::Path) -> bool,
+    }
+    extern "C" fn stop(ctx: *const c_void) -> bool {
+        let f = unsafe { &*ctx.cast::<Filter>() };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f.cancelled)).unwrap_or(true)
+    }
+    extern "C" fn keep(ctx: *mut c_void, path: *const c_char) -> bool {
+        let f = unsafe { &mut *ctx.cast::<Filter>() };
+        let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+            (f.accept)(std::path::Path::new(path.as_ref())))).unwrap_or(false)
+    }
+    if cancelled() || limit == 0 { return None; }
+    let mut filter = Filter { cancelled, accept };
     let eng = ensure_started()?;
     touch_activity();
     let c_query = CString::new(query).ok()?;
@@ -522,6 +543,7 @@ pub fn search_content(query: &str, limit: u32) -> Option<Vec<SearchHit>> {
             eng.0,
             c_query.as_ptr(),
             limit,
+            stop, keep, (&mut filter as *mut Filter).cast(),
             collect_hit,
             (&mut hits as *mut Vec<SearchHit>) as *mut c_void,
         )

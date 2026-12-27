@@ -447,7 +447,7 @@ impl Render for BulkRename {
                     div()
                         .text_xs()
                         .text_color(p.text_secondary)
-                        .child(t!("{n} sayaç ({n:03} sıfırla doldurur) · {name} özgün ad · {ext} uzantı · {date} değiştirme tarihi (YYYY-AA-GG)")),
+                        .child(t!("{n} sayaç ({n:03} sıfırla doldurur)  {name} özgün ad  {ext} uzantı  {date} değiştirme tarihi (YYYY-AA-GG)")),
                 )
                 .into_any_element(),
             Tab::Case => {

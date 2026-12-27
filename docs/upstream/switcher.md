@@ -1,5 +1,7 @@
 # The window switcher (`rf_win::switcher`, `rustyfiles --switcher-preview`)
 
+> Historical upstream Windows documentation. Not applicable to iFinder on macOS.
+
 Windows' own Alt+Tab, Task View and Snap flyout live in `explorer.exe` and go with it, so a shell has to bring a switcher. This one
 is a model (what is listed, in what order), a chord (the keys), a layout (where the cards go), a window (a glass panel with one card
 per window and a live picture on each) and a short sequence that brings the chosen window to the front.

@@ -1,0 +1,1045 @@
+diff --git a/MacEverything/Core/ContentIndex.cpp b/MacEverything/Core/ContentIndex.cpp
+index edd07c0..5d9060e 100644
+--- a/MacEverything/Core/ContentIndex.cpp
++++ b/MacEverything/Core/ContentIndex.cpp
+@@ -477,3 +477,4 @@ bool ContentIndex::getFileInfo(uint32_t fileIndex, ContentFileInfo& info) const
+ 
+-std::vector<ContentMatch> ContentIndex::query(const std::string& keyword, uint32_t maxResults) const {
++std::vector<ContentMatch> ContentIndex::query(const std::string& keyword, uint32_t maxResults,
++    const std::function<bool()>& cancelled, const std::function<bool(uint32_t)>& accept) const {
+     if (keyword.empty()) return {};
+@@ -526,2 +527,3 @@ std::vector<ContentMatch> ContentIndex::query(const std::string& keyword, uint32
+         for (size_t i = 1; i < postings.size() && !candidates.empty(); i++) {
++            if (cancelled && cancelled()) return {};
+             temp.clear();
+@@ -542,31 +544,11 @@ std::vector<ContentMatch> ContentIndex::query(const std::string& keyword, uint32
+ 
+-    // Verify candidates by actually reading files and generate snippets
+-    // Use dispatch_apply for parallelism
++    // Resolve paths only after releasing the index lock. Count accepted
++    // records, so excluded folders and duplicates cannot consume the limit.
+     std::vector<ContentMatch> results;
+-    std::mutex resultMutex;
+-    std::atomic<uint32_t> found{0};
+-
+-    unsigned numThreads = std::min(static_cast<unsigned>(candidates.size()),
+-                                    std::max(1u, std::thread::hardware_concurrency()));
+-    if (numThreads > 16) numThreads = 16;
+-
+-    // We need the SearchEngine to resolve fileIndex → path.
+-    // Since we can't access SearchEngine from here, the bridge layer will need to
+-    // provide path resolution. For now, store the candidates and let the bridge
+-    // layer do verification + snippet generation.
+-    //
+-    // Actually, we return candidates as ContentMatch with empty snippets.
+-    // The bridge layer fills in snippets using SearchEngine::getRecord().
+-
+     for (uint32_t fileIdx : candidates) {
+-        if (maxResults > 0 && found.load(std::memory_order_relaxed) >= maxResults) break;
+-
+-        ContentMatch match;
+-        match.fileIndex = fileIdx;
+-        match.matchOffset = 0;
+-        // snippet will be filled by the bridge layer which has access to file paths
+-        results.push_back(std::move(match));
+-        found.fetch_add(1, std::memory_order_relaxed);
++        if (cancelled && cancelled()) return {};
++        if (accept && !accept(fileIdx)) continue;
++        results.push_back(ContentMatch{fileIdx, {}, 0});
++        if (maxResults && results.size() >= maxResults) break;
+     }
+-
+     return results;
+diff --git a/MacEverything/Core/ContentIndex.h b/MacEverything/Core/ContentIndex.h
+index d8c787e..3d4bc27 100644
+--- a/MacEverything/Core/ContentIndex.h
++++ b/MacEverything/Core/ContentIndex.h
+@@ -2,2 +2,3 @@
+ #include <string>
++#include <functional>
+ #include <vector>
+@@ -54,3 +55,5 @@ public:
+     /// Uses trigram intersection for keywords >= 3 chars, brute-force for shorter.
+-    std::vector<ContentMatch> query(const std::string& keyword, uint32_t maxResults = 100) const;
++    std::vector<ContentMatch> query(const std::string& keyword, uint32_t maxResults = 100,
++        const std::function<bool()>& cancelled = {},
++        const std::function<bool(uint32_t)>& accept = {}) const;
+ 
+diff --git a/MacEverything/Core/FileSystemWatcher.cpp b/MacEverything/Core/FileSystemWatcher.cpp
+index a6f8846..7e6e821 100644
+--- a/MacEverything/Core/FileSystemWatcher.cpp
++++ b/MacEverything/Core/FileSystemWatcher.cpp
+@@ -60,4 +60,3 @@ void FileSystemWatcher::startInternal(const std::string& rootPath,
+         kFSEventStreamCreateFlagNoDefer |
+-        kFSEventStreamCreateFlagUseCFTypes |
+-        kFSEventStreamCreateFlagIgnoreSelf
++        kFSEventStreamCreateFlagUseCFTypes
+     );
+@@ -82,3 +81,14 @@ void FileSystemWatcher::startInternal(const std::string& rootPath,
+     FSEventStreamSetDispatchQueue(stream_, queue_);
+-    FSEventStreamStart(stream_);
++    lastEventId_.store(sinceEventId == kFSEventStreamEventIdSinceNow
++                           ? FSEventsGetCurrentEventId() : sinceEventId,
++                       std::memory_order_relaxed);
++    if (!FSEventStreamStart(stream_)) {
++        LOG_ERROR("FSWatcher", "Failed to start stream for " << rootPath);
++        FSEventStreamInvalidate(stream_);
++        FSEventStreamRelease(stream_);
++        stream_ = nullptr;
++        dispatch_release(queue_);
++        queue_ = nullptr;
++        return;
++    }
+ 
+@@ -90,6 +100,2 @@ void FileSystemWatcher::startInternal(const std::string& rootPath,
+     // after the scan always has a valid resume point.
+-    if (sinceEventId == kFSEventStreamEventIdSinceNow) {
+-        lastEventId_.store(FSEventsGetCurrentEventId(), std::memory_order_relaxed);
+-    }
+-
+     LOG_INFO("FSWatcher", "[" << label_ << "] Started watching: " << rootPath);
+@@ -132,7 +138,2 @@ void FileSystemWatcher::fseventsCallback(
+ 
+-    // Track the latest event ID for persistence
+-    if (numEvents > 0) {
+-        watcher->lastEventId_.store(eventIds[numEvents - 1], std::memory_order_relaxed);
+-    }
+-
+     // Accumulate total raw events received (for replay diagnostics)
+@@ -179,3 +180,4 @@ void FileSystemWatcher::fseventsCallback(
+         for (const auto& ep : watcher->exclusionPaths_) {
+-            if (pathStr.size() >= ep.size() && pathStr.compare(0, ep.size(), ep) == 0) {
++            if (pathStr.size() >= ep.size() && pathStr.compare(0, ep.size(), ep) == 0 &&
++                (pathStr.size() == ep.size() || ep.back() == '/' || pathStr[ep.size()] == '/')) {
+                 excluded = true;
+@@ -186,18 +188,5 @@ void FileSystemWatcher::fseventsCallback(
+ 
+-        // Detect journal truncation — need full rescan.
+-        // Skip MustScanSubDirs events whose path is an ancestor of an excluded
+-        // directory: these are typically triggered by the app's own cache writes
+-        // (e.g., path="/Users/.../Library/Caches/" is ancestor of the excluded
+-        // ".../Library/Application Support/com.maceverything.app").
++        // A dropped-event marker affects the whole subtree, including siblings
++        // of an excluded directory, and must never be discarded on that basis.
+         if (flags & kFSEventStreamEventFlagMustScanSubDirs) {
+-            bool isExcludedAncestor = false;
+-            for (const auto& ep : watcher->exclusionPaths_) {
+-                if (ep.size() > pathStr.size() &&
+-                    ep.compare(0, pathStr.size(), pathStr) == 0) {
+-                    isExcludedAncestor = true;
+-                    break;
+-                }
+-            }
+-            if (isExcludedAncestor) continue;
+-
+             watcher->journalTruncated_.store(true, std::memory_order_relaxed);
+@@ -217,2 +206,7 @@ void FileSystemWatcher::fseventsCallback(
+ 
++    // Publish a checkpoint only after the corresponding events were applied.
++    if (numEvents > 0) {
++        watcher->lastEventId_.store(eventIds[numEvents - 1], std::memory_order_relaxed);
++    }
++
+     // Fire replay-done callback after delivering any final events
+diff --git a/MacEverything/Core/FlatIndexWriter.cpp b/MacEverything/Core/FlatIndexWriter.cpp
+index 76d2dfd..63e55dc 100644
+--- a/MacEverything/Core/FlatIndexWriter.cpp
++++ b/MacEverything/Core/FlatIndexWriter.cpp
+@@ -443,3 +443,5 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
+ 
+-        std::vector<char> buffer(bufSize);
++        std::vector<char> buffer;
++        buffer.reserve(static_cast<size_t>(bufSize) + 65536);
++        buffer.resize(bufSize);
+         if (bufSize > 0) {
+@@ -465,3 +467,5 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
+         }
+-        std::vector<StringPool::Entry> entries(entryCount);
++        std::vector<StringPool::Entry> entries;
++        entries.reserve(static_cast<size_t>(entryCount) + 2048);
++        entries.resize(entryCount);
+         if (entryCount > 0) {
+@@ -496,2 +500,3 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
+         }
++        vec.reserve(static_cast<size_t>(expectedCount) + 2048);
+         vec.resize(expectedCount);
+@@ -535,2 +540,22 @@ bool FlatIndexWriter::load(SearchEngine& engine, IndexMetadata* outMeta) {
+ 
++    // Validate references before the engine reads any pooled strings.
++    const auto validPool = [](const StringPool& pool) {
++        for (uint32_t i = 0; i < pool.entryCount(); ++i) {
++            const auto& entry = pool.entries()[i];
++            if (entry.offset > pool.rawSize() ||
++                entry.length > pool.rawSize() - entry.offset) return false;
++        }
++        return true;
++    };
++    if (n != header.recordCount || namePool.entryCount() != n ||
++        pathPool.entryCount() != lowerPathPool.entryCount() ||
++        !validPool(origNamePool) || !validPool(namePool) ||
++        !validPool(pathPool) || !validPool(lowerPathPool) ||
++        std::any_of(pathIndices.begin(), pathIndices.end(),
++                    [&](uint32_t index) { return index >= pathPool.entryCount(); })) {
++        LOG_ERROR("FlatIndexWriter", "Invalid v6 string pool or record reference");
++        fclose(f);
++        return false;
++    }
++
+     // Metadata (optional)
+diff --git a/MacEverything/Core/HttpServer.cpp b/MacEverything/Core/HttpServer.cpp
+index e2c09ca..00d847e 100644
+--- a/MacEverything/Core/HttpServer.cpp
++++ b/MacEverything/Core/HttpServer.cpp
+@@ -371,3 +371,3 @@ std::string HttpServer::handleSearch(
+     QueryTimingInfo timing;
+-    auto indices = engine->query(keyword, limit, useTrigram, timing);
++    auto indices = engine->query(keyword, hasExcludedPaths_ && hasExcludedPaths_() ? 0 : limit, useTrigram, timing);
+ 
+@@ -377,7 +377,11 @@ std::string HttpServer::handleSearch(
+     bool first = true;
++    size_t visibleCount = 0;
+     engine->forEachRecordWithPath(indices,
+         [&](uint32_t /*idx*/, const FileRecord& r, const std::string& dirPath) {
++            if (visibleCount >= limit) return;
++            std::string fullPath = SearchEngine::makeFullPath(dirPath, r.name);
++            if (pathExcluded_ && pathExcluded_(fullPath)) return;
+             if (!first) json << ',';
+             first = false;
+-            std::string fullPath = SearchEngine::makeFullPath(dirPath, r.name);
++            ++visibleCount;
+             json << "{\"name\":\"" << jsonEscapeString(r.name) << "\""
+@@ -394,3 +398,3 @@ std::string HttpServer::handleSearch(
+     json << std::fixed << std::setprecision(2);
+-    json << "],\"count\":" << indices.size()
++    json << "],\"count\":" << visibleCount
+          << ",\"queryTimeMs\":" << ms
+@@ -439,3 +443,3 @@ std::string HttpServer::handleContentSearch(
+ 
+-    auto matches = contentIndex->query(keyword, limit);
++    auto matches = contentIndex->query(keyword, hasExcludedPaths_ && hasExcludedPaths_() ? 0 : limit);
+ 
+@@ -445,3 +449,5 @@ std::string HttpServer::handleContentSearch(
+     bool first = true;
++    size_t visibleCount = 0;
+     for (const auto& match : matches) {
++        if (visibleCount >= limit) break;
+         FileRecord rec = engine->getRecord(match.fileIndex);
+@@ -450,2 +456,3 @@ std::string HttpServer::handleContentSearch(
+         std::string fullPath = SearchEngine::makeFullPath(dirPath, rec.name);
++        if (pathExcluded_ && pathExcluded_(fullPath)) continue;
+ 
+@@ -453,2 +460,3 @@ std::string HttpServer::handleContentSearch(
+         first = false;
++        ++visibleCount;
+         json << "{\"fileName\":\"" << jsonEscapeString(rec.name) << "\""
+@@ -460,3 +468,3 @@ std::string HttpServer::handleContentSearch(
+ 
+-    json << "],\"count\":" << matches.size() << "}";
++    json << "],\"count\":" << visibleCount << "}";
+     return jsonResponse(200, json.str());
+@@ -483,7 +491,10 @@ std::string HttpServer::handleRecent(
+     bool first = true;
++    size_t visibleCount = 0;
+     engine->forEachRecordWithPath(indices,
+         [&](uint32_t /*idx*/, const FileRecord& r, const std::string& dirPath) {
++            std::string fullPath = SearchEngine::makeFullPath(dirPath, r.name);
++            if (pathExcluded_ && pathExcluded_(fullPath)) return;
+             if (!first) json << ',';
+             first = false;
+-            std::string fullPath = SearchEngine::makeFullPath(dirPath, r.name);
++            ++visibleCount;
+             json << "{\"name\":\"" << jsonEscapeString(r.name) << "\""
+@@ -496,3 +507,3 @@ std::string HttpServer::handleRecent(
+ 
+-    json << "],\"count\":" << indices.size() << "}";
++    json << "],\"count\":" << visibleCount << "}";
+     return jsonResponse(200, json.str());
+diff --git a/MacEverything/Core/HttpServer.h b/MacEverything/Core/HttpServer.h
+index fcd0c90..4694f77 100644
+--- a/MacEverything/Core/HttpServer.h
++++ b/MacEverything/Core/HttpServer.h
+@@ -40,2 +40,4 @@ public:
+     void setAdminCallbacks(AdminCallbacks callbacks);
++    void setPathExcluded(std::function<bool(const std::string&)> predicate) { pathExcluded_ = std::move(predicate); }
++    void setHasExcludedPaths(std::function<bool()> predicate) { hasExcludedPaths_ = std::move(predicate); }
+ 
+@@ -45,2 +47,12 @@ private:
+ 
++public:
++    // Single connection from an external listener. Takes ownership of fd.
++    void serveOnce(int fd, EngineGetter engine, ContentIndexGetter content) {
++        getEngine_ = std::move(engine);
++        getContentIndex_ = std::move(content);
++        handleConnection(fd);
++    }
++
++private:
++
+     struct HttpRequest {
+@@ -72,2 +84,4 @@ private:
+     ContentIndexGetter getContentIndex_;
++    std::function<bool(const std::string&)> pathExcluded_;
++    std::function<bool()> hasExcludedPaths_;
+     AdminCallbacks adminCallbacks_;
+diff --git a/MacEverything/Core/IndexPersistence.cpp b/MacEverything/Core/IndexPersistence.cpp
+index c9e7dc9..2011f1c 100644
+--- a/MacEverything/Core/IndexPersistence.cpp
++++ b/MacEverything/Core/IndexPersistence.cpp
+@@ -6,2 +6,5 @@
+ #include <cmath>
++#ifdef __APPLE__
++#include <malloc/malloc.h>
++#endif
+ 
+@@ -307,2 +310,5 @@ void IndexPersistence::fullCompact(const IndexMetadata& metadata) {
+     if (oldWal) oldWal->close();
++#ifdef __APPLE__
++    malloc_zone_pressure_relief(nullptr, 0);
++#endif
+ }
+@@ -339,2 +345,7 @@ double IndexPersistence::computeAdaptiveInterval() const {
+ 
++    if (engine_ && engine_->isLowMemoryMode()) {
++        // Embedded mode: avoid rewriting index.v6 every 30s (causes COW doubling + SSD/CPU burn)
++        interval = std::max(interval, 600.0);
++    }
++
+     return interval;
+diff --git a/MacEverything/Core/SearchEngine.cpp b/MacEverything/Core/SearchEngine.cpp
+index 3b0e27b..4200826 100644
+--- a/MacEverything/Core/SearchEngine.cpp
++++ b/MacEverything/Core/SearchEngine.cpp
+@@ -9,2 +9,5 @@
+ #include <cstring>
++#ifdef __APPLE__
++#include <malloc/malloc.h>
++#endif
+ 
+@@ -178,2 +181,6 @@ void SearchEngine::loadRecords(std::vector<FileRecord>&& records) {
+     fullRewriteNeeded_.store(false, std::memory_order_relaxed);
++    compactionGen_.fetch_add(1, std::memory_order_relaxed);
++#ifdef __APPLE__
++    malloc_zone_pressure_relief(nullptr, 0);
++#endif
+ }
+@@ -396,2 +403,3 @@ uint32_t SearchEngine::removeByPathPrefix(const std::string& pathPrefix) {
+     std::string lowerPrefix = me::toLower(pathPrefix);
++    const bool matchAll = (lowerPrefix == "/");
+     uint32_t removed = 0;
+@@ -399,5 +407,8 @@ uint32_t SearchEngine::removeByPathPrefix(const std::string& pathPrefix) {
+         const auto& path = it->first;
+-        if (path.size() >= lowerPrefix.size() &&
+-            path.compare(0, lowerPrefix.size(), lowerPrefix) == 0 &&
+-            (path.size() == lowerPrefix.size() || path[lowerPrefix.size()] == '/')) {
++        const bool matches = matchAll
++            ? (!path.empty() && path[0] == '/')
++            : (path.size() >= lowerPrefix.size() &&
++               path.compare(0, lowerPrefix.size(), lowerPrefix) == 0 &&
++               (path.size() == lowerPrefix.size() || path[lowerPrefix.size()] == '/'));
++        if (matches) {
+             uint32_t idx = it->second;
+@@ -435,2 +446,3 @@ uint32_t SearchEngine::batchRescanPrefix(const std::string& pathPrefix,
+     std::string lowerPrefix = me::toLower(pathPrefix);
++    const bool matchAll = (lowerPrefix == "/");
+     uint32_t removed = 0;
+@@ -438,5 +450,8 @@ uint32_t SearchEngine::batchRescanPrefix(const std::string& pathPrefix,
+         const auto& path = it->first;
+-        if (path.size() >= lowerPrefix.size() &&
+-            path.compare(0, lowerPrefix.size(), lowerPrefix) == 0 &&
+-            (path.size() == lowerPrefix.size() || path[lowerPrefix.size()] == '/')) {
++        const bool matches = matchAll
++            ? (!path.empty() && path[0] == '/')
++            : (path.size() >= lowerPrefix.size() &&
++               path.compare(0, lowerPrefix.size(), lowerPrefix) == 0 &&
++               (path.size() == lowerPrefix.size() || path[lowerPrefix.size()] == '/'));
++        if (matches) {
+             uint32_t idx = it->second;
+@@ -657,6 +672,12 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
+     // Build trigram index, path trigram index, extension index, and recent cache outside any lock
+-    auto cdTrigramIndex = buildTrigramIndexFromData(cdTypes, cdNamePool);
+-    auto cdPathTrigramIndex = buildPathTrigramIndexFromData(cdLowerPathPool);
+-    auto cdPathIdxToRecords = buildPathIdxToRecordsFromData(cdTypes, cdPathIndices, cdPathPool.entryCount());
+-    auto cdExtensionIndex = buildExtensionIndexFromData(cdTypes, cdNamePool);
++    std::unordered_map<Trigram, std::vector<uint32_t>> cdTrigramIndex;
++    std::unordered_map<Trigram, std::vector<uint32_t>> cdPathTrigramIndex;
++    std::vector<std::vector<uint32_t>> cdPathIdxToRecords;
++    std::unordered_map<std::string, std::vector<uint32_t>> cdExtensionIndex;
++    if (!lowMemoryMode_) {
++        cdTrigramIndex = buildTrigramIndexFromData(cdTypes, cdNamePool);
++        cdPathTrigramIndex = buildPathTrigramIndexFromData(cdLowerPathPool);
++        cdPathIdxToRecords = buildPathIdxToRecordsFromData(cdTypes, cdPathIndices, cdPathPool.entryCount());
++        cdExtensionIndex = buildExtensionIndexFromData(cdTypes, cdNamePool);
++    }
+     auto cdRecentCache = buildRecentCacheFromData(cdTypes, cdModTimes, kRecentCacheSize);
+@@ -767,2 +788,5 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
+     phase2Pending_.store(false, std::memory_order_release);
++#ifdef __APPLE__
++    malloc_zone_pressure_relief(nullptr, 0);
++#endif
+ 
+diff --git a/MacEverything/Core/SearchEngine.h b/MacEverything/Core/SearchEngine.h
+index d82d152..a4b49fc 100644
+--- a/MacEverything/Core/SearchEngine.h
++++ b/MacEverything/Core/SearchEngine.h
+@@ -5,2 +5,3 @@
+ #include "SIMDSearch.h"
++#include <functional>
+ #include <vector>
+@@ -105,2 +106,7 @@ class SearchEngine {
+ public:
++    /// Low-memory mode: skips secondary trigram/extension/path-map indices (saves ~60-70% RAM
++    /// and avoids O(N) posting-list churn on FSEvents; queries use fast NEON SIMD linear scan).
++    void setLowMemoryMode(bool enabled) { lowMemoryMode_ = enabled; }
++    bool isLowMemoryMode() const { return lowMemoryMode_; }
++
+     /// Takes ownership of scanned records and pre-computes lowercase names.
+@@ -158,2 +164,8 @@ public:
+ 
++    // Callbacks may run on concurrent scan workers under a shared index lock.
++    // They must be thread-safe, non-reentrant, and live through the synchronous call.
++    struct QueryOptions {
++        std::function<bool()> cancelled;
++        std::function<bool(const std::string&, const std::string&)> accept;
++    };
+     /// Same as query() but also populates timing breakdown.
+@@ -161,3 +173,3 @@ public:
+                                 bool useTrigram, QueryTimingInfo& timing,
+-                                uint64_t sessionId = 0) const;
++                                uint64_t sessionId = 0, const QueryOptions* options = nullptr) const;
+ 
+@@ -170,3 +182,4 @@ public:
+                                          uint64_t myGen = 0,
+-                                         const std::atomic<uint64_t>* genPtr = nullptr) const;
++                                         const std::atomic<uint64_t>* genPtr = nullptr,
++                                         const QueryOptions* options = nullptr) const;
+ 
+@@ -444,2 +457,3 @@ private:
+     struct Match { uint32_t idx; uint8_t priority; uint32_t pathLen; };
++    bool filterMatches(std::vector<Match>& matches, const QueryOptions* options) const;
+ 
+@@ -495,2 +509,3 @@ private:
+     uint32_t phase2StartRecordCount_{0};
++    bool lowMemoryMode_{false};
+ 
+diff --git a/MacEverything/Core/SearchEngineAdvancedQuery.cpp b/MacEverything/Core/SearchEngineAdvancedQuery.cpp
+index b161963..e266ea5 100644
+--- a/MacEverything/Core/SearchEngineAdvancedQuery.cpp
++++ b/MacEverything/Core/SearchEngineAdvancedQuery.cpp
+@@ -592,3 +592,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                                                    uint64_t myGen,
+-                                                   const std::atomic<uint64_t>* genPtr) const {
++                                                   const std::atomic<uint64_t>* genPtr, const QueryOptions* options) const {
+     // If no external generation pointer, create a local dummy (no cancellation)
+@@ -596,3 +596,6 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+     if (!genPtr) genPtr = &dummyGen;
+-
++    // dispatch_apply joins before return. Predicates must be thread-safe and must not reenter the index.
++    const auto accepted = [this, options](uint32_t idx) {
++        return !options || !options->accept || options->accept(origNamePool_.str(idx), pathPool_.str(pathIndices_[idx]));
++    };
+     auto queryStart = std::chrono::steady_clock::now();
+@@ -706,3 +709,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                     for (uint32_t pi : pathIdxCands) {
+-                        if (genPtr->load(std::memory_order_relaxed) != myGen) return {};
++                        if ((genPtr->load(std::memory_order_relaxed) != myGen || (options && options->cancelled && options->cancelled()))) return {};
+                         if (pi >= pathIdxToRecords_.size()) continue;
+@@ -818,3 +821,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                 for (size_t ci = start; ci < end; ci++) {
+-                    if ((ci & 1023) == 0 && genPtr->load(std::memory_order_relaxed) != capturedGen) return;
++                    if ((ci & 1023) == 0 && (genPtr->load(std::memory_order_relaxed) != capturedGen || (options && options->cancelled && options->cancelled()))) return;
+                     if (ci + PREFETCH_DIST < end) {
+@@ -847,2 +850,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                     }
++                    if (!accepted(idx)) continue;
+                     local.push_back({idx, priority, static_cast<uint32_t>(pl + 1 + nl)});
+@@ -851,3 +855,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+ 
+-            if (genPtr->load(std::memory_order_relaxed) != myGen) return {};
++            if ((genPtr->load(std::memory_order_relaxed) != myGen || (options && options->cancelled && options->cancelled()))) return {};
+             for (auto& v : threadResults) {
+@@ -862,3 +866,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+             for (size_t ci = 0; ci < candidateCount; ci++) {
+-                if ((ci & 1023) == 0 && genPtr->load(std::memory_order_relaxed) != myGen) return {};
++                if ((ci & 1023) == 0 && (genPtr->load(std::memory_order_relaxed) != myGen || (options && options->cancelled && options->cancelled()))) return {};
+                 if (ci + PREFETCH_DIST < candidateCount) {
+@@ -891,2 +895,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                 }
++                if (!accepted(idx)) continue;
+                 merged.push_back({idx, priority, static_cast<uint32_t>(pl + 1 + nl)});
+@@ -967,2 +972,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                                   localPathBuf, regCache)) continue;
++                    if (!accepted(idx)) continue;
+                     local.push_back({static_cast<uint32_t>(idx), 2, 0});
+@@ -973,3 +979,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                 for (; idx + 16 <= end; idx += 16) {
+-                    if ((idx & 4095) == 0 && genPtr->load(std::memory_order_relaxed) != capturedGen) return;
++                    if ((idx & 4095) == 0 && (genPtr->load(std::memory_order_relaxed) != capturedGen || (options && options->cancelled && options->cancelled()))) return;
+                     if (hitCap > 0 && hitPtr->load(std::memory_order_relaxed) >= hitCap) return;
+@@ -985,3 +991,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                                      nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
+-                                     localPathBuf, regCache)) {
++                                     localPathBuf, regCache) && accepted(ri)) {
+                             local.push_back({static_cast<uint32_t>(ri), 2, 0});
+@@ -1001,2 +1007,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                                   localPathBuf, regCache)) continue;
++                    if (!accepted(idx)) continue;
+                     local.push_back({static_cast<uint32_t>(idx), 2, 0});
+@@ -1011,3 +1018,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                 for (size_t idx = t; idx < totalSize; idx += numThreads, ++iters) {
+-                    if ((iters & 1023) == 0 && genPtr->load(std::memory_order_relaxed) != capturedGen) return;
++                    if ((iters & 1023) == 0 && (genPtr->load(std::memory_order_relaxed) != capturedGen || (options && options->cancelled && options->cancelled()))) return;
+                     if (hitCap > 0 && hitPtr->load(std::memory_order_relaxed) >= hitCap) return;
+@@ -1038,2 +1045,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+                     uint32_t pLen = static_cast<uint32_t>(pl + 1 + nl);
++                    if (!accepted(idx)) continue;
+                     local.push_back({static_cast<uint32_t>(idx), priority, pLen});
+@@ -1045,3 +1053,3 @@ std::vector<uint32_t> SearchEngine::queryAdvanced(const std::string& input,
+         // Check if superseded after dispatch_apply
+-        if (genPtr->load(std::memory_order_relaxed) != myGen) return {};
++        if ((genPtr->load(std::memory_order_relaxed) != myGen || (options && options->cancelled && options->cancelled()))) return {};
+ 
+diff --git a/MacEverything/Core/SearchEngineIndex.cpp b/MacEverything/Core/SearchEngineIndex.cpp
+index 4a4d775..ab50154 100644
+--- a/MacEverything/Core/SearchEngineIndex.cpp
++++ b/MacEverything/Core/SearchEngineIndex.cpp
+@@ -133,2 +133,3 @@ SearchEngine::buildTrigramIndexFromData(const std::vector<uint8_t>& types,
+ void SearchEngine::buildTrigramIndex() {
++    if (lowMemoryMode_) { nameTrigramIndex_.clear(); return; }
+     nameTrigramIndex_ = buildTrigramIndexFromData(types_, namePool_);
+@@ -137,2 +138,3 @@ void SearchEngine::buildTrigramIndex() {
+ void SearchEngine::addTrigramsForRecord(uint32_t idx, const char* data, uint16_t len) {
++    if (lowMemoryMode_) return;
+     auto trigrams = ContentIndex::extractTrigrams(std::string(data, len));
+@@ -151,2 +153,3 @@ void SearchEngine::addTrigramsForRecord(uint32_t idx, const char* data, uint16_t
+ void SearchEngine::removeTrigramsForRecord(uint32_t idx) {
++    if (lowMemoryMode_) return;
+     if (idx >= namePool_.entryCount() || !namePool_.isLive(idx)) return;
+@@ -203,2 +206,3 @@ SearchEngine::buildExtensionIndexFromData(const std::vector<uint8_t>& types,
+ void SearchEngine::buildExtensionIndex() {
++    if (lowMemoryMode_) { extensionIndex_.clear(); return; }
+     extensionIndex_ = buildExtensionIndexFromData(types_, namePool_);
+@@ -207,2 +211,3 @@ void SearchEngine::buildExtensionIndex() {
+ void SearchEngine::addExtensionForRecord(uint32_t idx) {
++    if (lowMemoryMode_) return;
+     if (idx >= namePool_.entryCount() || !namePool_.isLive(idx)) return;
+@@ -216,2 +221,3 @@ void SearchEngine::addExtensionForRecord(uint32_t idx) {
+ void SearchEngine::removeExtensionForRecord(uint32_t idx) {
++    if (lowMemoryMode_) return;
+     if (idx >= namePool_.entryCount() || !namePool_.isLive(idx)) return;
+@@ -274,2 +280,3 @@ SearchEngine::buildPathIdxToRecordsFromData(const std::vector<uint8_t>& types,
+ void SearchEngine::buildPathTrigramIndex() {
++    if (lowMemoryMode_) { pathTrigramIndex_.clear(); return; }
+     pathTrigramIndex_ = buildPathTrigramIndexFromData(lowerPathPool_);
+@@ -278,2 +285,3 @@ void SearchEngine::buildPathTrigramIndex() {
+ void SearchEngine::rebuildPathIdxToRecords() {
++    if (lowMemoryMode_) { pathIdxToRecords_.clear(); return; }
+     pathIdxToRecords_ = buildPathIdxToRecordsFromData(types_, pathIndices_, pathPool_.entryCount());
+@@ -282,2 +290,3 @@ void SearchEngine::rebuildPathIdxToRecords() {
+ void SearchEngine::addPathTrigramsForRecord(uint32_t idx) {
++    if (lowMemoryMode_) return;
+     if (idx >= pathIndices_.size()) return;
+@@ -294,2 +303,3 @@ void SearchEngine::addPathTrigramsForRecord(uint32_t idx) {
+ void SearchEngine::removePathTrigramsForRecord(uint32_t idx) {
++    if (lowMemoryMode_) return;
+     if (idx >= pathIndices_.size()) return;
+@@ -305,2 +315,3 @@ void SearchEngine::removePathTrigramsForRecord(uint32_t idx) {
+ void SearchEngine::ensurePathTrigramsForPathIdx(uint32_t pathIdx) {
++    if (lowMemoryMode_) return;
+     // Check if this pathIdx already has entries in pathTrigramIndex_
+diff --git a/MacEverything/Core/SearchEngineQuery.cpp b/MacEverything/Core/SearchEngineQuery.cpp
+index f832f19..747c5a6 100644
+--- a/MacEverything/Core/SearchEngineQuery.cpp
++++ b/MacEverything/Core/SearchEngineQuery.cpp
+@@ -186,5 +186,19 @@ std::vector<uint32_t> SearchEngine::query(const std::string& keyword, uint32_t m
+ 
++// Called under the index read lock, before ranking or truncation.
++bool SearchEngine::filterMatches(std::vector<Match>& matches, const QueryOptions* options) const {
++    if (!options) return true;
++    size_t kept = 0;
++    for (size_t i = 0; i < matches.size(); ++i) {
++        if ((i & 511) == 0 && options->cancelled && options->cancelled()) return false;
++        const auto idx = matches[i].idx;
++        if (options->accept && !options->accept(origNamePool_.str(idx), pathPool_.str(pathIndices_[idx]))) continue;
++        matches[kept++] = matches[i];
++    }
++    matches.resize(kept);
++    return true;
++}
++
+ std::vector<uint32_t> SearchEngine::query(const std::string& keyword, uint32_t maxResults,
+                                           bool useTrigram, QueryTimingInfo& timing,
+-                                          uint64_t sessionId) const {
++                                          uint64_t sessionId, const QueryOptions* options) const {
+     // Acquire per-session generation so only same-session queries cancel each other.
+@@ -213,2 +227,3 @@ std::vector<uint32_t> SearchEngine::query(const std::string& keyword, uint32_t m
+         if (genAtom->load(std::memory_order_relaxed) != myGen) return {};
++        if (!filterMatches(merged, options)) return {};
+ 
+@@ -251,3 +266,3 @@ std::vector<uint32_t> SearchEngine::query(const std::string& keyword, uint32_t m
+     // All non-DIR_LIST queries go through the unified Advanced path
+-    return queryAdvanced(pq.original, maxResults, useTrigram, timing, myGen, genAtom.get());
++    return queryAdvanced(pq.original, maxResults, useTrigram, timing, myGen, genAtom.get(), options);
+ }
+diff --git a/MacEverything/Core/SearchEngineV6.cpp b/MacEverything/Core/SearchEngineV6.cpp
+index c32d051..edb12ec 100644
+--- a/MacEverything/Core/SearchEngineV6.cpp
++++ b/MacEverything/Core/SearchEngineV6.cpp
+@@ -48,51 +48,25 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
+ 
+-    // Build pathIndex_ (lowercase full path -> record index)
+-    // Parallelize full-path construction using string_view to avoid allocations
+-    unsigned numThreads = std::thread::hardware_concurrency();
+-    if (numThreads < 1) numThreads = 1;
+-    if (numThreads > 32) numThreads = 32;
+-    size_t chunkSize = (n + numThreads - 1) / numThreads;
+-    std::vector<std::string> loweredPaths(n);
+-    {
+-        std::vector<std::thread> pathThreads;
+-        pathThreads.reserve(numThreads);
+-        for (unsigned t = 0; t < numThreads; t++) {
+-            size_t start = t * chunkSize;
+-            size_t end = std::min(start + chunkSize, static_cast<size_t>(n));
+-            if (start >= end) break;
+-            pathThreads.emplace_back([this, &loweredPaths, start, end] {
+-                for (size_t i = start; i < end; i++) {
+-                    uint32_t idx = static_cast<uint32_t>(i);
+-                    loweredPaths[i] = makeFullPath(lowerPathPool_.view(pathIndices_[idx]),
+-                                                   namePool_.view(idx));
+-                }
+-            });
+-        }
+-        for (auto& th : pathThreads) th.join();
+-    }
+-
+-    // Insert into pathIndex_ and merge tombstone dedup (last-wins overwrites)
++    // Insert each live path directly into its final storage. A full-sized
++    // staging vector kept every string object alive until the load finished.
+     pathIndex_.clear();
+-    pathIndex_.reserve(n);
+-    for (uint32_t i = 0; i < n; i++) {
++    pathIndex_.reserve(std::count_if(types_.begin(), types_.end(),
++                                    [](uint8_t type) { return type != 0; }));
++    uint32_t duplicateCount = 0;
++    for (uint32_t i = 0; i < n; ++i) {
+         if (types_[i] == 0) continue;
+-        pathIndex_[std::move(loweredPaths[i])] = i;
++        auto [entry, inserted] = pathIndex_.try_emplace(
++            makeFullPath(lowerPathPool_.view(pathIndices_[i]), namePool_.view(i)), i);
++        if (!inserted) {
++            tombstoneAt(entry->second);
++            entry->second = i;
++            ++duplicateCount;
++        }
+     }
++    const uint32_t actualLive = static_cast<uint32_t>(pathIndex_.size());
+ 
+-    // Tombstone orphaned duplicates: records not in pathIndex_ as winners
+-    uint32_t actualLive = 0;
+-    {
+-        // Collect winner indices from pathIndex_ values
+-        std::vector<bool> isWinner(n, false);
+-        for (const auto& [_, idx] : pathIndex_) {
+-            isWinner[idx] = true;
+-        }
+-        for (uint32_t i = 0; i < n; i++) {
+-            if (types_[i] == 0) continue;
+-            if (isWinner[i]) {
+-                actualLive++;
+-            } else {
+-                tombstoneAt(i);
+-            }
+-        }
++    if (duplicateCount != 0) {
++        const double duplicateRatio = static_cast<double>(duplicateCount) /
++            (actualLive + duplicateCount);
++        LOG_WARN("SearchEngine", "v6 duplicate paths: " << duplicateCount
++                 << ", duplicate ratio: " << duplicateRatio);
+     }
+@@ -101,4 +75,9 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
+ 
+-    // Phase 2: defer trigram index building to background
+-    phase2Pending_.store(true, std::memory_order_release);
++    if (lowMemoryMode_) {
++        rebuildRecentCache();
++        phase2Pending_.store(false, std::memory_order_release);
++    } else {
++        // Phase 2: defer trigram index building to background
++        phase2Pending_.store(true, std::memory_order_release);
++    }
+     phase2StartRecordCount_ = static_cast<uint32_t>(types_.size());
+@@ -108,6 +87,6 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
+     dirtyPages_.assign(pageCount, false);
+-    fullRewriteNeeded_.store(false, std::memory_order_relaxed);
++    fullRewriteNeeded_.store(duplicateCount != 0, std::memory_order_relaxed);
+ 
+     LOG_INFO("SearchEngine", "loadRecordsV6: loaded " << n << " records (" << actualLive
+-             << " live), Phase 2 pending");
++             << " live), Phase 2 " << (lowMemoryMode_ ? "skipped (low-memory)" : "pending"));
+ }
+@@ -115,2 +94,6 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
+ void SearchEngine::completePhase2() {
++    if (lowMemoryMode_) {
++        phase2Pending_.store(false, std::memory_order_release);
++        return;
++    }
+     if (!phase2Pending_.load(std::memory_order_acquire)) return;
+diff --git a/MacEverything/Core/ServiceEngine+Content.cpp b/MacEverything/Core/ServiceEngine+Content.cpp
+index 925efb5..1316616 100644
+--- a/MacEverything/Core/ServiceEngine+Content.cpp
++++ b/MacEverything/Core/ServiceEngine+Content.cpp
+@@ -28,5 +28,4 @@ void ServiceEngine::setupContentPersistence() {
+     // Prune content entries whose fileIndex no longer points to a regular file
+-    // in the search engine.  This handles accumulated drift from search engine
+-    // compactions that remapped indices after the content base file was saved.
+-    {
++    // in the search engine. Skip the O(N) scan + hash set when nothing is indexed.
++    if (contentIndex->indexedFileCount() > 0) {
+         uint32_t total = engine->recordCount();
+@@ -238,2 +237,3 @@ void ServiceEngine::updateContentForPath(
+     if (!engine || !contentIndex) return;
++    if (contentIndex->getExtensions().empty() && contentIndex->indexedFileCount() == 0) return;
+ 
+diff --git a/MacEverything/Core/ServiceEngine+FSEvents.cpp b/MacEverything/Core/ServiceEngine+FSEvents.cpp
+index d043fc7..dd3b766 100644
+--- a/MacEverything/Core/ServiceEngine+FSEvents.cpp
++++ b/MacEverything/Core/ServiceEngine+FSEvents.cpp
+@@ -88,3 +88,4 @@ void ServiceEngine::applyFSEvents(
+ 
+-void ServiceEngine::startMonitoring() {
++void ServiceEngine::startMonitoring(uint64_t sinceEventId) {
++    if (shuttingDown_.load(std::memory_order_acquire)) return;
+     if (isMonitoring_.load(std::memory_order_relaxed)) return;
+@@ -109,3 +110,3 @@ void ServiceEngine::startMonitoring() {
+ 
+-    watcher_->start(root, [this](std::vector<FileSystemWatcher::Event> events) {
++    auto callback = [this](std::vector<FileSystemWatcher::Event> events) {
+         if (shuttingDown_.load(std::memory_order_relaxed)) return;
+@@ -126,2 +127,3 @@ void ServiceEngine::startMonitoring() {
+             if (isInsideAppBundle(path)) continue;
++            if (isExcludedPath(path)) continue;
+ 
+@@ -192,5 +194,17 @@ void ServiceEngine::startMonitoring() {
+         }
+-    });
+-
+-    isMonitoring_.store(true, std::memory_order_relaxed);
++    };
++    if (sinceEventId > 0) watcher_->start(root, sinceEventId, std::move(callback));
++    else watcher_->start(root, std::move(callback));
++
++    isMonitoring_.store(watcher_->isRunning(), std::memory_order_relaxed);
++    if (watcher_->isRunning()) {
++        std::vector<std::string> pending;
++        {
++            std::unique_lock lock(excludedMutex_);
++            pending.swap(pendingRestoredPaths_);
++        }
++        for (const auto& path : pending) {
++            if (!isExcludedPath(path)) rescanSubtree(path);
++        }
++    }
+ }
+@@ -204,2 +218,3 @@ void ServiceEngine::stopMonitoring() {
+             dispatch_source_cancel(rescanDebounceTimer_);
++            dispatch_release(rescanDebounceTimer_);
+             rescanDebounceTimer_ = nullptr;
+@@ -228,2 +243,3 @@ void ServiceEngine::scheduleRescanForPaths(const std::vector<std::string>& paths
+ 
++    if (shuttingDown_.load(std::memory_order_acquire)) return;
+     pendingRescanPaths_ = mergeRescanPaths(pendingRescanPaths_, paths);
+@@ -235,2 +251,3 @@ void ServiceEngine::scheduleRescanForPaths(const std::vector<std::string>& paths
+         dispatch_source_cancel(rescanDebounceTimer_);
++        dispatch_release(rescanDebounceTimer_);
+         rescanDebounceTimer_ = nullptr;
+@@ -269,2 +286,3 @@ void ServiceEngine::flushPendingRescans() {
+             dispatch_source_cancel(rescanDebounceTimer_);
++            dispatch_release(rescanDebounceTimer_);
+             rescanDebounceTimer_ = nullptr;
+@@ -302,3 +320,3 @@ void ServiceEngine::flushPendingRescans() {
+         std::lock_guard<std::mutex> lock(pendingRescanMutex_);
+-        if (!rescanDebounceTimer_) {
++        if (!rescanDebounceTimer_ && !shuttingDown_.load(std::memory_order_acquire)) {
+             rescanDebounceTimer_ = dispatch_source_create(
+@@ -321,2 +339,5 @@ void ServiceEngine::rescanSubtree(const std::string& dir) {
+     if (isExcludedPath(dir)) return;
++    // The caller may pass a temporary string. The asynchronous block must
++    // own its path rather than retain a reference to the caller's argument.
++    const std::string directory = dir;
+ 
+@@ -327,4 +348,9 @@ void ServiceEngine::rescanSubtree(const std::string& dir) {
+         scanner->setExcludedPaths(this->excludedPathsSnapshot());
+-        scanner->scan(dir);
++        scanner->scan(directory);
+         auto freshRecords = scanner->takeResults();
++        std::vector<std::string> filesToIndex;
++        for (const auto& record : freshRecords) {
++            if (record.type == 1)
++                filesToIndex.push_back(SearchEngine::makeFullPath(record.path, record.name));
++        }
+ 
+@@ -332,3 +358,11 @@ void ServiceEngine::rescanSubtree(const std::string& dir) {
+ 
+-        engine->batchRescanPrefix(dir, std::move(freshRecords));
++        if (directory == "/" || directory == config_.scanRoot) {
++            engine->loadRecords(std::move(freshRecords));
++        } else {
++            engine->batchRescanPrefix(directory, std::move(freshRecords));
++        }
++        for (const auto& path : filesToIndex) {
++            if (shuttingDown_.load(std::memory_order_relaxed)) return;
++            if (!isExcludedPath(path)) updateContentForPath(path, false, engine);
++        }
+ 
+diff --git a/MacEverything/Core/ServiceEngine.cpp b/MacEverything/Core/ServiceEngine.cpp
+index 1eab9c7..a6488e4 100644
+--- a/MacEverything/Core/ServiceEngine.cpp
++++ b/MacEverything/Core/ServiceEngine.cpp
+@@ -7,2 +7,5 @@
+ #include <filesystem>
++#ifdef __APPLE__
++#include <malloc/malloc.h>
++#endif
+ 
+@@ -22,3 +25,5 @@ ServiceEngine::ServiceEngine(const ServiceConfig& config)
+     // allocation that matters, hence the very top of the constructor.
+-    me::installHeapArena();
++    if (!config_.lowMemoryMode) {
++        me::installHeapArena();
++    }
+ 
+@@ -34,2 +39,3 @@ ServiceEngine::ServiceEngine(const ServiceConfig& config)
+     engine_ = std::make_shared<SearchEngine>();
++    if (config_.lowMemoryMode) engine_->setLowMemoryMode(true);
+     watcher_ = std::make_shared<FileSystemWatcher>("live");
+@@ -124,2 +130,3 @@ void ServiceEngine::startFullScan(StartupCallback completion) {
+         auto scanStart = std::chrono::steady_clock::now();
++        const auto scanEventId = FileSystemWatcher::getCurrentSystemEventId();
+         auto scanner = std::make_shared<DirectoryScanner>();
+@@ -149,2 +156,3 @@ void ServiceEngine::startFullScan(StartupCallback completion) {
+         auto engine = std::make_shared<SearchEngine>();
++        if (this->config_.lowMemoryMode) engine->setLowMemoryMode(true);
+         engine->loadRecords(std::move(results));
+@@ -163,3 +171,3 @@ void ServiceEngine::startFullScan(StartupCallback completion) {
+         // to a full scan.
+-        this->startMonitoring();
++        this->startMonitoring(scanEventId);
+ 
+@@ -167,8 +175,10 @@ void ServiceEngine::startFullScan(StartupCallback completion) {
+ 
+-        // Content indexing in background
+-        dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+-            if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+-            this->setupContentPersistence();
+-            this->startContentIndexing();
+-        });
++        // Content indexing in background (skip in lowMemoryMode unless explicitly rebuilt)
++        if (!this->config_.lowMemoryMode) {
++            dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++                if (this->shuttingDown_.load(std::memory_order_acquire)) return;
++                this->setupContentPersistence();
++                this->startContentIndexing();
++            });
++        }
+     });
+@@ -192,3 +202,6 @@ void ServiceEngine::startIncremental(StartupCallback completion) {
+         if (!instanceLock_.tryLock(lockPath)) {
+-            LOG_WARN("ServiceEngine", "Another instance may be running — proceeding with caution");
++            LOG_ERROR("ServiceEngine", "Cannot acquire index lock; refusing concurrent index access");
++            isScanning_.store(false, std::memory_order_relaxed);
++            if (completion) completion(UINT32_MAX, false);
++            return;
+         }
+@@ -201,2 +214,3 @@ void ServiceEngine::startIncremental(StartupCallback completion) {
+         auto engine = std::make_shared<SearchEngine>();
++        if (this->config_.lowMemoryMode) engine->setLowMemoryMode(true);
+ 
+@@ -242,3 +256,3 @@ void ServiceEngine::startIncremental(StartupCallback completion) {
+             // Dispatch Phase 2: build trigram indices in background
+-            if (engine->isPhase2Pending()) {
++            if (!this->config_.lowMemoryMode && engine->isPhase2Pending()) {
+                 dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+@@ -273,3 +287,3 @@ void ServiceEngine::startIncremental(StartupCallback completion) {
+             newPersistence->setContentIndex(this->safeContentIndex());
+-            newPersistence->startAutoCompaction(300.0, this->watcher_);
++            newPersistence->startAutoCompaction(this->config_.lowMemoryMode ? 1800.0 : 300.0, this->watcher_);
+ 
+@@ -329,2 +343,3 @@ void ServiceEngine::backgroundSyncEngine(
+             watcherForReplay->stop();
++            const auto replayEventId = watcherForReplay->getLastEventId();
+ 
+@@ -343,10 +358,12 @@ void ServiceEngine::backgroundSyncEngine(
+                 this->isSyncing_.store(false, std::memory_order_relaxed);
+-                this->startMonitoring();
+-                sharedPersistence->startAutoCompaction(300.0, this->watcher_);
+-
+-                dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+-                    if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+-                    this->setupContentPersistence();
+-                    this->startContentIndexing();
+-                });
++                this->startMonitoring(replayEventId > 0 ? replayEventId : lastEventId);
++                sharedPersistence->startAutoCompaction(this->config_.lowMemoryMode ? 1800.0 : 300.0, this->watcher_);
++
++                if (!this->config_.lowMemoryMode) {
++                    dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++                        if (this->shuttingDown_.load(std::memory_order_acquire)) return;
++                        this->setupContentPersistence();
++                        this->startContentIndexing();
++                    });
++                }
+                 if (this->onIndexChanged) this->onIndexChanged();
+@@ -360,2 +377,3 @@ void ServiceEngine::backgroundSyncEngine(
+ 
++        const auto scanEventId = FileSystemWatcher::getCurrentSystemEventId();
+         auto scanner = std::make_shared<DirectoryScanner>();
+@@ -413,4 +431,4 @@ void ServiceEngine::backgroundSyncEngine(
+ 
+-        this->startMonitoring();
+-        newPersistence->startAutoCompaction(300.0, this->watcher_);
++        this->startMonitoring(scanEventId);
++        newPersistence->startAutoCompaction(this->config_.lowMemoryMode ? 1800.0 : 300.0, this->watcher_);
+ 
+@@ -419,7 +437,9 @@ void ServiceEngine::backgroundSyncEngine(
+ 
+-        dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+-            if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+-            this->setupContentPersistence();
+-            this->startContentIndexing();
+-        });
++        if (!this->config_.lowMemoryMode) {
++            dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++                if (this->shuttingDown_.load(std::memory_order_acquire)) return;
++                this->setupContentPersistence();
++                this->startContentIndexing();
++            });
++        }
+         if (this->onIndexChanged) this->onIndexChanged();
+@@ -443,4 +463,22 @@ void ServiceEngine::setExcludedPaths(const std::vector<std::string>& paths) {
+     }
+-    std::unique_lock lock(excludedMutex_);
+-    excludedPaths_ = std::move(normalized);
++    std::vector<std::string> restored;
++    {
++        std::unique_lock lock(excludedMutex_);
++        for (const auto& oldPath : excludedPaths_) {
++            if (std::find(normalized.begin(), normalized.end(), oldPath) == normalized.end())
++                restored.push_back(oldPath);
++        }
++        excludedPaths_ = std::move(normalized);
++        if (!isMonitoring_.load(std::memory_order_relaxed)) {
++            pendingRestoredPaths_.insert(pendingRestoredPaths_.end(), restored.begin(), restored.end());
++            restored.clear();
++        }
++    }
++    // Changes to excluded trees were deliberately ignored. Re-scan them when
++    // they become visible again; remaining nested exclusions still apply.
++    if (isMonitoring_.load(std::memory_order_relaxed)) {
++        for (const auto& path : restored) {
++            if (!isExcludedPath(path)) rescanSubtree(path);
++        }
++    }
+ }
+@@ -459,2 +497,31 @@ bool ServiceEngine::isExcludedPath(const std::string& path) const {
+ 
++bool ServiceEngine::hasExcludedPaths() const {
++    std::shared_lock lock(excludedMutex_);
++    return !excludedPaths_.empty();
++}
++
++std::vector<uint32_t> ServiceEngine::queryVisible(const std::string& query,
++                                                  uint32_t limit,
++                                                  uint64_t sessionId) {
++    auto engine = safeEngine();
++    if (!engine) return {};
++    const auto exclusions = excludedPathsSnapshot();
++    if (exclusions.empty()) return engine->query(query, limit, true, sessionId);
++    // Filtering must precede the caller's limit. A capped query can contain
++    // nothing but excluded records even when visible matches exist later.
++    auto candidates = engine->query(query, 0, true, sessionId);
++    std::vector<uint32_t> visible;
++    engine->forEachRecordWithPath(candidates, [&](uint32_t index, const FileRecord& record,
++                                                   const std::string& directory) {
++        if (limit && visible.size() >= limit) return;
++        const auto fullPath = SearchEngine::makeFullPath(directory, record.name);
++        for (const auto& prefix : exclusions) {
++            if (fullPath.size() >= prefix.size() && fullPath.compare(0, prefix.size(), prefix) == 0 &&
++                (fullPath.size() == prefix.size() || fullPath[prefix.size()] == '/')) return;
++        }
++        visible.push_back(index);
++    });
++    return visible;
++}
++
+ std::vector<std::string> ServiceEngine::excludedPathsSnapshot() const {
+@@ -488,2 +555,4 @@ void ServiceEngine::startHttpServer(uint16_t port) {
+         httpServer_ = std::make_shared<HttpServer>();
++        httpServer_->setPathExcluded([this](const std::string& path) { return this->isExcludedPath(path); });
++        httpServer_->setHasExcludedPaths([this] { return this->hasExcludedPaths(); });
+     }
+@@ -525,12 +594,11 @@ void ServiceEngine::shutdown() {
+ 
+-    // Wait for background GCD blocks with a timeout.
+-    // Background blocks check shuttingDown_ and bail quickly, so this typically completes in < 500ms.
+-    // The 3s timeout prevents infinite hangs if a block is stuck in I/O, ensuring the critical
+-    // flush below can proceed before macOS's termination watchdog kills the process.
+-    long waitResult = dispatch_group_wait(backgroundGroup_,
+-        dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+-    if (waitResult != 0) {
+-        LOG_WARN("ServiceEngine", "Background tasks did not complete within 3s — proceeding with flush");
+-    }
+-
++    // Workers can still own this and install a watcher. A timeout is
++    // diagnostic only: never destroy the group underneath a live block.
++    auto drainWorkers = [&] {
++        if (dispatch_group_wait(backgroundGroup_, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC))) {
++            LOG_WARN("ServiceEngine", "Waiting for outstanding index workers");
++            dispatch_group_wait(backgroundGroup_, DISPATCH_TIME_FOREVER);
++        }
++    };
++    drainWorkers();
+     uint64_t lastEventId = watcher_ ? watcher_->getLastEventId() : 0;
+@@ -538,2 +606,6 @@ void ServiceEngine::shutdown() {
+     stopMonitoring();
++    // FileSystemWatcher::stop drains the producer. Finish already queued
++    // mutations and any indexing they submitted before persisting the snapshot.
++    dispatch_sync(mutationQueue_, ^{});
++    drainWorkers();
+ 
+@@ -565,2 +637,14 @@ void ServiceEngine::shutdown() {
+ 
++    // Drop heavy in-memory engine structures and return freed large regions to macOS
++    setPersistence(nullptr);
++    setContentPersistence(nullptr);
++    setEngine(nullptr);
++    {
++        std::unique_lock lock(contentMutex_);
++        contentIndex_.reset();
++    }
++#ifdef __APPLE__
++    malloc_zone_pressure_relief(nullptr, 0);
++#endif
++
+     LOG_INFO("ServiceEngine", "shutdown completed");
+diff --git a/MacEverything/Core/ServiceEngine.h b/MacEverything/Core/ServiceEngine.h
+index 07234c7..38dbf0b 100644
+--- a/MacEverything/Core/ServiceEngine.h
++++ b/MacEverything/Core/ServiceEngine.h
+@@ -25,2 +25,3 @@ struct ServiceConfig {
+     uint16_t httpPort = 0;   // 0 = no HTTP server; >0 = auto-start after index is ready
++    bool lowMemoryMode = false; // Embedded mode: no HeapArena, no trigram bloat, no eager content scan
+ };
+@@ -62,2 +63,5 @@ public:
+     bool isExcludedPath(const std::string& path) const;
++    bool hasExcludedPaths() const;
++    std::vector<uint32_t> queryVisible(const std::string& query, uint32_t limit,
++                                       uint64_t sessionId = 0);
+ 
+@@ -101,3 +105,3 @@ private:
+                        std::shared_ptr<SearchEngine> engine);
+-    void startMonitoring();
++    void startMonitoring(uint64_t sinceEventId = 0);
+     void stopMonitoring();
+@@ -135,2 +139,3 @@ private:
+     std::vector<std::string> excludedPaths_;
++    std::vector<std::string> pendingRestoredPaths_;
+ 

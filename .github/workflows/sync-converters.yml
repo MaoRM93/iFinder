@@ -1,0 +1,50 @@
+name: Sync Converter Components
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "filee-cli release version (without leading v)"
+        required: true
+        default: "2.5.0-1"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and verify filee-cli macOS packages
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/filee && cd /tmp/filee
+          BASE="https://github.com/NomaDamas/filee-cli/releases/download/v${VERSION}"
+          curl -fsSL -O "${BASE}/SHA256SUMS"
+          curl -fsSL -O "${BASE}/filee-cli-${VERSION}-osx-arm64.tar.gz"
+          curl -fsSL -O "${BASE}/filee-cli-${VERSION}-osx-x64.tar.gz"
+          grep -E 'osx-(arm64|x64)' SHA256SUMS | sha256sum -c -
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cd /tmp/filee
+          TAG="converters-filee-cli-v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber \
+              "filee-cli-${VERSION}-osx-arm64.tar.gz" \
+              "filee-cli-${VERSION}-osx-x64.tar.gz" \
+              SHA256SUMS
+          else
+            gh release create "$TAG" \
+              --title "Converter Component: filee-cli v${VERSION}" \
+              --notes "On-demand format conversion backend for iFinder (upstream: NomaDamas/filee-cli v${VERSION})." \
+              "filee-cli-${VERSION}-osx-arm64.tar.gz" \
+              "filee-cli-${VERSION}-osx-x64.tar.gz" \
+              SHA256SUMS
+          fi

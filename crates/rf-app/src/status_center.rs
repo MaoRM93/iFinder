@@ -509,7 +509,7 @@ const TICK_MS: u64 = 1000;
 
 /// While something runs, wakes the windows once a second. The speed and the time left are worked
 /// out from the clock each time a window draws, and a window draws on progress reports: when a
-/// disk or a share stops answering no report comes, and without this the last "45 MB/sn · ~12 sn"
+/// disk or a share stops answering no report comes, and without this the last "45 MB/sn ~12 sn"
 /// would stay on screen. Stops by itself once nothing runs (nothing wakes anything when idle).
 fn keep_ticking(cx: &mut App, ops: &Entity<Ops>) {
     let ops = ops.clone();

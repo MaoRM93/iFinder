@@ -66,6 +66,20 @@ pub fn retry() {
     }
 }
 
+/// Verify the tap thread can service its run loop without restarting a healthy tap.
+pub(crate) fn when_responsive(reply: impl Fn() + Send + Sync + 'static) {
+    if status() == Status::Active && let Some(runloop) = RUNLOOP.get() {
+        let probe = block2::RcBlock::new(reply);
+        unsafe {
+            CFRunLoopPerformBlock(runloop.as_concrete_TypeRef(), kCFRunLoopCommonModes.cast(), &*probe);
+            CFRunLoopWakeUp(runloop.as_concrete_TypeRef());
+        }
+    } else {
+        // No tap is expected while waiting for Accessibility permission.
+        reply();
+    }
+}
+
 fn wake_worker() {
     if status() == Status::Active
         && let Some(runloop) = RUNLOOP.get()
@@ -101,29 +115,38 @@ pub fn start(
     WORKER.get_or_init(|| {
         std::thread::spawn(move || {
             let _ = RUNLOOP.set(CFRunLoop::get_current());
+            let mut failures = 0;
             loop {
                 let available = executable.is_file();
                 APP_AVAILABLE.store(available, Ordering::SeqCst);
                 if !ENABLED.load(Ordering::SeqCst) {
                     publish(Status::Off, &changed);
                     std::thread::park();
+                    failures = 0;
+                    continue;
                 } else if !available {
+                    // Bundle replacement can remove the executable and its watcher together.
                     publish(Status::AppUnavailable, &changed);
-                    std::thread::park();
                 } else if !trusted() {
                     publish(Status::NeedsAccessibility, &changed);
                     // Permission grants do not reliably send a notification to this agent.
-                    std::thread::park_timeout(Duration::from_secs(2));
                 } else if !run_tap(&executable, &*open, &changed) {
                     publish(Status::TapUnavailable, &changed);
-                    // Recover after login/wake or a transient WindowServer failure.
-                    std::thread::park_timeout(Duration::from_secs(2));
+                } else {
+                    failures = 0;
+                    continue;
                 }
+                std::thread::park_timeout(recovery_delay(failures));
+                failures = (failures + 1).min(5);
             }
         })
         .thread()
         .clone()
     });
+}
+
+fn recovery_delay(failures: u32) -> Duration {
+    Duration::from_millis((100_u64 << failures.min(5)).min(2000))
 }
 
 fn publish(status: Status, changed: &dyn Fn(Status)) {
@@ -679,6 +702,13 @@ fn screen_point(point: CGPoint, displays: &[CGRect]) -> CGPoint {
 mod tests {
     use super::*;
     use core_foundation::url::kCFURLPOSIXPathStyle;
+
+    #[test]
+    fn recovery_starts_fast_and_caps_background_polling() {
+        assert_eq!(recovery_delay(0), Duration::from_millis(100));
+        assert_eq!(recovery_delay(3), Duration::from_millis(800));
+        assert_eq!(recovery_delay(u32::MAX), Duration::from_secs(2));
+    }
 
     #[test]
     fn file_notifications_report_executable_deletion_and_whole_app_move() {

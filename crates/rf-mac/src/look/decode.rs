@@ -42,7 +42,7 @@ fn properties(source: &CFType) -> Option<(u32, u32, u8)> {
 }
 
 /// Native codecs decode directly at the requested resolution and apply the EXIF transform.
-fn native(path: &Path, max_side: u32) -> Option<(Bgra, u32, u32, u8)> {
+pub(crate) fn native(path: &Path, max_side: u32) -> Option<(Bgra, u32, u32, u8)> {
     let source = source(path)?;
     let (w, h, orientation) = properties(&source)?;
     unsafe {

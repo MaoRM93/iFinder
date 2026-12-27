@@ -289,6 +289,18 @@ pub(super) fn source(icon: L, menu: bool, theme: usize, state: usize) -> Option<
             [include_str!("../assets/command-icons/menu-windows.selectall-2.svg"); 5],
             [include_str!("../assets/command-icons/menu-windows.selectall-3.svg"); 5],
         ],
+        (true, L::CopyCheck) => [
+            [include_str!("../assets/command-icons/menu-windows.selectall-0.svg"); 5],
+            [include_str!("../assets/command-icons/menu-windows.selectall-1.svg"); 5],
+            [include_str!("../assets/command-icons/menu-windows.selectall-2.svg"); 5],
+            [include_str!("../assets/command-icons/menu-windows.selectall-3.svg"); 5],
+        ],
+        (true, L::Folder) => [
+            [include_str!("../assets/command-icons/menu-windows.openfolder-0.svg"); 5],
+            [include_str!("../assets/command-icons/menu-windows.openfolder-1.svg"); 5],
+            [include_str!("../assets/command-icons/menu-windows.openfolder-2.svg"); 5],
+            [include_str!("../assets/command-icons/menu-windows.openfolder-3.svg"); 5],
+        ],
         _ => return None,
     };
     Some(variants[theme][state])

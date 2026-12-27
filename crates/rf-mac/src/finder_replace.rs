@@ -19,7 +19,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PLIST: &str = "com.ifinder.app.finder-agent.plist";
@@ -27,9 +27,6 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
 static STATUS: AtomicU8 = AtomicU8::new(0);
 static CONTROL: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
-static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
-static ENABLED_FILE: OnceLock<PathBuf> = OnceLock::new();
-static MARKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -46,6 +43,52 @@ pub enum Status {
 struct Snapshot {
     pid: i32,
     status: Status,
+    // Paths and modification dates can survive an app bundle replacement.
+    image: (u64, u64),
+}
+
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+const REGISTERED: isize = 1;
+const APPROVAL: isize = 2;
+const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Only a live, matching helper completes startup. File notifications can speed
+/// this up, but launchd can reject the executable before it writes any file.
+#[derive(Default)]
+struct Recovery {
+    retry_at: Option<Instant>,
+    attempts: u32,
+}
+
+impl Recovery {
+    fn due(&mut self, now: Instant, registered: bool) -> bool {
+        // Give a helper already being launched at login time to take the lock.
+        if registered && self.retry_at.is_none() {
+            self.retry_at = Some(now + Duration::from_millis(750));
+        }
+        self.retry_at.is_none_or(|when| now >= when)
+    }
+
+    fn attempted(&mut self, now: Instant) {
+        let seconds = (2u64 << self.attempts.min(6)).min(120);
+        self.attempts = self.attempts.saturating_add(1);
+        self.retry_at = Some(now + Duration::from_secs(seconds));
+    }
+
+    fn next_check(&self, now: Instant) -> Duration {
+        let poll = if self.attempts <= 2 {
+            Duration::from_millis(250)
+        } else {
+            HEALTH_INTERVAL
+        };
+        self.retry_at.map_or(HEALTH_INTERVAL, |t| {
+            t.saturating_duration_since(now).min(poll)
+        })
+    }
 }
 enum Command {
     Refresh,
@@ -65,14 +108,8 @@ pub fn status() -> Status {
     }
 }
 pub fn set_enabled(enabled: bool) {
-    if ENABLED.swap(enabled, Ordering::Relaxed) != enabled {
-        if !enabled && let Some(directory) = DIRECTORY.get() {
-            if let Some(marker) = ENABLED_FILE.get() {
-                let _ = write_enabled(marker);
-            }
-            let _ = UnixDatagram::unbound()
-                .and_then(|s| s.send_to(b"s", directory.join("control.sock")));
-        }
+    if ENABLED.swap(enabled, Ordering::AcqRel) != enabled {
+        // Marker writes and IPC are serialized by the service worker.
         retry();
     }
 }
@@ -140,18 +177,64 @@ impl AgentPaths {
             return None;
         }
         let state: Snapshot = serde_json::from_slice(&bytes).ok()?;
-        (crate::single_instance::process_is_stale(state.pid, &self.helper) == Some(false))
-            .then_some(state)
+        (Some(state.image) == file_id(&self.helper)
+            && crate::single_instance::process_is_stale(state.pid, &self.helper) == Some(false))
+        .then_some(state)
     }
     fn send(&self, command: u8) -> bool {
         UnixDatagram::unbound()
-            .and_then(|s| s.send_to(&[command], self.directory.join("control.sock")))
+            .and_then(|s| {
+                s.set_nonblocking(true)?;
+                s.send_to(&[command], self.directory.join("control.sock"))
+            })
             .is_ok()
     }
-    fn publish(&self, state: Status) {
+    // A PID alone does not prove that the launch and click loops can still run.
+    fn responsive(&self, pid: i32) -> bool {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let address = self.directory.join(format!(
+            "probe-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let Ok(socket) = UnixDatagram::bind(&address) else {
+            return false;
+        };
+        let mut reply = [0; 8];
+        let result = socket
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .and_then(|_| socket.set_write_timeout(Some(Duration::from_millis(100))))
+            .and_then(|_| socket.send_to(b"?", self.directory.join("control.sock")))
+            .and_then(|_| socket.recv(&mut reply));
+        let _ = fs::remove_file(address);
+        matches!(result, Ok(4)) && reply[..4] == pid.to_le_bytes()
+    }
+
+    fn wait_for_exit(&self) -> anyhow::Result<()> {
+        use std::os::fd::AsRawFd;
+        let lock = match fs::File::open(self.directory.join("agent.lock")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::WouldBlock || Instant::now() >= until {
+                return Err(err.into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn publish(&self, state: Status, image: (u64, u64)) {
         if let Ok(data) = serde_json::to_vec(&Snapshot {
             pid: std::process::id() as i32,
             status: state,
+            image,
         }) {
             let temporary = self.directory.join("status.tmp");
             if fs::write(&temporary, data).is_ok() {
@@ -220,17 +303,9 @@ fn secure_directory(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_enabled(marker: &Path) -> std::io::Result<()> {
-    let _guard = MARKER.lock().unwrap();
+fn write_enabled(marker: &Path, enabled: bool) -> std::io::Result<()> {
     let temporary = marker.with_extension("tmp");
-    fs::write(
-        &temporary,
-        if ENABLED.load(Ordering::Relaxed) {
-            b"1"
-        } else {
-            b"0"
-        },
-    )?;
+    fs::write(&temporary, if enabled { b"1" } else { b"0" })?;
     fs::rename(temporary, marker)
 }
 
@@ -286,7 +361,9 @@ fn unregister(service: &AnyObject) -> anyhow::Result<()> {
     unsafe {
         let _: () = msg_send![service, unregisterWithCompletionHandler: &*done];
     }
-    if let Some(error) = rx.recv_timeout(Duration::from_secs(10))? {
+    if let Some(error) = rx.recv_timeout(Duration::from_secs(3))?
+        && service_status(service) != 0
+    {
         anyhow::bail!("{error}");
     }
     Ok(())
@@ -325,15 +402,10 @@ pub fn start(changed: impl Fn() + Send + 'static) {
                         return;
                     }
                 };
-                let _ = DIRECTORY.set(paths.directory.clone());
-                let _ = ENABLED_FILE.set(paths.marker.clone());
-                let service = match service() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        log::warn!("Finder service: {e:#}");
-                        publish(Status::TapUnavailable);
-                        return;
-                    }
+                let main = paths.bundle.join("Contents/MacOS/ifinder");
+                let Some(original) = file_id(&main) else {
+                    publish(Status::AppUnavailable);
+                    return;
                 };
                 use notify::Watcher;
                 let watcher =
@@ -346,82 +418,107 @@ pub fn start(changed: impl Fn() + Send + 'static) {
                             let _ = watcher_tx.send(Command::Refresh);
                         }
                     });
-                let mut watcher = match watcher {
-                    Ok(w) => w,
-                    Err(e) => {
-                        log::warn!("Finder status watch: {e}");
-                        publish(Status::TapUnavailable);
-                        return;
-                    }
-                };
-                if watcher
-                    .watch(&paths.directory, notify::RecursiveMode::NonRecursive)
-                    .is_err()
-                {
-                    publish(Status::TapUnavailable);
-                    return;
-                }
+                let _watcher = watcher.and_then(|mut w| {
+                    w.watch(&paths.directory, notify::RecursiveMode::NonRecursive)?;
+                    Ok(w)
+                }).map_err(|e| log::warn!("Finder status watch unavailable, polling: {e}"));
                 let mut permission = false;
-                let mut registered_here = false;
-                while let Ok(command) = rx.recv() {
+                let mut recovery = Recovery::default();
+                let mut next_check = None;
+                let mut marker = None;
+                loop {
+                    let command = match next_check {
+                        None => match rx.recv() { Ok(c) => c, Err(_) => break },
+                        Some(delay) => match rx.recv_timeout(delay) {
+                            Ok(c) => c,
+                            Err(mpsc::RecvTimeoutError::Timeout) => Command::Refresh,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        },
+                    };
+                    // A previous installation must never unregister its successor.
+                    if file_id(&main) != Some(original) {
+                        publish(Status::AppUnavailable);
+                        break;
+                    }
                     objc2::rc::autoreleasepool(|_| {
                         if let Command::Suspend(done) = command {
-                            SUSPENDED.store(true, Ordering::Relaxed);
-                            if let Err(e) = unregister(&service) {
+                            SUSPENDED.store(true, Ordering::Release);
+                            next_check = None;
+                            if let Err(e) = service().and_then(|s| unregister(&s)) {
                                 log::warn!("Finder helper shutdown: {e:#}");
                             }
                             let _ = done.send(());
                             return;
                         }
+                        if SUSPENDED.load(Ordering::Acquire) { return; }
                         if matches!(command, Command::Permission) {
                             permission = true;
+                            recovery = Recovery::default();
                         }
-                        if SUSPENDED.load(Ordering::Relaxed) {
-                            return;
-                        }
+                        next_check = Some(HEALTH_INTERVAL);
                         let state = (|| -> anyhow::Result<Status> {
-                            write_enabled(&paths.marker)?;
-                            if !ENABLED.load(Ordering::Relaxed) {
+                            let enabled = ENABLED.load(Ordering::Acquire);
+                            if marker != Some(enabled) {
+                                write_enabled(&paths.marker, enabled)?;
+                                marker = Some(enabled);
+                                recovery = Recovery::default();
+                            }
+                            let svc = service()?;
+                            if !enabled {
                                 permission = false;
-                                unregister(&service)?;
+                                paths.send(b's');
+                                unregister(&svc)?;
+                                next_check = None;
                                 return Ok(Status::Off);
                             }
-                            anyhow::ensure!(
-                                paths.helper.is_file(),
-                                "The Finder helper is missing from this app bundle"
-                            );
-                            let snapshot = paths.snapshot();
-                            if snapshot.is_some() {
-                                registered_here = false;
-                            }
-                            if service_status(&service) == 1 && snapshot.is_none() && !registered_here {
-                                unregister(&service)?;
-                            }
-                            if service_status(&service) != 1 {
-                                registered_here = true;
-                                register(&service)?;
-                            }
-                            if service_status(&service) == 2 {
+                            anyhow::ensure!(paths.helper.is_file(), "Missing Finder helper");
+                            let registration = service_status(&svc);
+                            if registration == APPROVAL {
+                                recovery = Recovery::default();
                                 return Ok(Status::NeedsBackgroundApproval);
                             }
-                            if permission && snapshot.is_some() && paths.send(b'p') {
-                                permission = false;
-                            } else if snapshot.is_some() {
-                                paths.send(b'r');
+                            if registration == REGISTERED
+                                && let Some(s) = paths.snapshot()
+                                && paths.responsive(s.pid)
+                            {
+                                recovery = Recovery::default();
+                                if permission && paths.send(b'p') {
+                                    permission = false;
+                                } else if s.status != Status::Active {
+                                    paths.send(b'r');
+                                }
+                                return Ok(s.status);
                             }
-                            Ok(paths.snapshot().map_or(Status::Starting, |s| s.status))
+
+                            if recovery.due(Instant::now(), registration == REGISTERED) {
+                                recovery.attempted(Instant::now());
+                                if registration == REGISTERED {
+                                    log::warn!("Finder helper unavailable, renewing registration (attempt {})", recovery.attempts);
+                                    unregister(&svc)?;
+                                    paths.wait_for_exit()?;
+                                }
+                                if !ENABLED.load(Ordering::Acquire) || file_id(&main) != Some(original) {
+                                    return Ok(Status::Off);
+                                }
+                                let fresh = service()?;
+                                if service_status(&fresh) == APPROVAL {
+                                    return Ok(Status::NeedsBackgroundApproval);
+                                }
+                                register(&fresh)?;
+                                if service_status(&fresh) == APPROVAL {
+                                    return Ok(Status::NeedsBackgroundApproval);
+                                }
+                            }
+                            Ok(if recovery.attempts >= 3 { Status::TapUnavailable } else { Status::Starting })
                         })();
-                        match state {
-                            Ok(state) => publish(state),
-                            Err(e) => {
-                                log::warn!("Finder service: {e:#}");
-                                publish(if service_status(&service) == 2 {
-                                    Status::NeedsBackgroundApproval
-                                } else {
-                                    Status::TapUnavailable
-                                });
-                            }
+                        let state = state.unwrap_or_else(|e| {
+                            log::warn!("Finder service: {e:#}");
+                            Status::TapUnavailable
+                        });
+                        if recovery.retry_at.is_some() {
+                            next_check = Some(recovery.next_check(Instant::now()));
                         }
+                        publish(state);
                     });
                 }
             })
@@ -467,6 +564,9 @@ pub fn run_agent() -> anyhow::Result<()> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Ok(());
     }
+    let image =
+        file_id(&paths.helper).ok_or_else(|| anyhow::anyhow!("Missing Finder helper image"))?;
+    let directory = paths.directory.clone();
     let socket = paths.directory.join("control.sock");
     let _ = fs::remove_file(&socket);
     let control = UnixDatagram::bind(socket)?;
@@ -479,15 +579,52 @@ pub fn run_agent() -> anyhow::Result<()> {
         while let Ok(generation) = requests.recv() {
             let bundle = bundle.clone();
             let launch_flag = launch_flag.clone();
-            dispatch2::DispatchQueue::main()
-                .exec_async(move || open_ifinder(&bundle, launch_flag, generation));
+            // Arm the deadline before dispatch. A stuck main queue cannot
+            // otherwise start the watchdog or release subsequent clicks.
+            let pending = launch_flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                if pending
+                    .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    log::warn!("Finder redirect launch timed out; restoring Finder");
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg("/System/Library/CoreServices/Finder.app")
+                        .status();
+                }
+            });
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                if launch_flag.load(Ordering::Acquire) == generation {
+                    open_ifinder(&bundle, launch_flag, generation);
+                }
+            });
         }
     });
     std::thread::spawn(move || {
         let mut command = [0u8; 8];
-        while let Ok(size) = control.recv(&mut command) {
+        while let Ok((size, sender)) = control.recv_from(&mut command) {
             if size == 1 {
                 match command[0] {
+                    b'?' => {
+                        if let Some(address) = sender.as_pathname()
+                            && address.parent() == Some(directory.as_path())
+                            && address
+                                .file_name()
+                                .is_some_and(|n| n.as_encoded_bytes().starts_with(b"probe-"))
+                        {
+                            let address = address.to_owned();
+                            dispatch2::DispatchQueue::main().exec_async(move || {
+                                crate::finder_hook::when_responsive(move || {
+                                    if let Ok(s) = UnixDatagram::unbound() {
+                                        let _ = s.set_nonblocking(true);
+                                        let _ =
+                                            s.send_to(&std::process::id().to_le_bytes(), &address);
+                                    }
+                                });
+                            });
+                        }
+                    }
                     b'p' => crate::finder_hook::request_permission(),
                     b'r' => crate::finder_hook::retry(),
                     b's' => std::process::exit(0),
@@ -528,7 +665,7 @@ pub fn run_agent() -> anyhow::Result<()> {
                 crate::finder_hook::Status::TapUnavailable => Status::TapUnavailable,
                 crate::finder_hook::Status::AppUnavailable => Status::AppUnavailable,
             };
-            paths.publish(state);
+            paths.publish(state, image);
             if state == Status::AppUnavailable {
                 std::process::exit(0);
             }
@@ -577,7 +714,12 @@ fn open_ifinder(bundle: &Path, pending: std::sync::Arc<AtomicU64>, generation: u
     config.setCreatesNewApplicationInstance(false);
     let pending_done = pending.clone();
     let done = block2::RcBlock::new(move |_: *mut NSRunningApplication, error: *mut NSError| {
-        let _ = pending_done.compare_exchange(generation, 0, Ordering::Release, Ordering::Relaxed);
+        if pending_done
+            .compare_exchange(generation, 0, Ordering::Release, Ordering::Relaxed)
+            .is_err()
+        {
+            return; // Timeout already handed this click back to Finder.
+        }
         if let Some(error) = unsafe { error.as_ref() } {
             log::warn!("Finder redirect launch failed: {error}");
             match std::process::Command::new("/usr/bin/open")
@@ -588,12 +730,14 @@ fn open_ifinder(bundle: &Path, pending: std::sync::Arc<AtomicU64>, generation: u
                     std::thread::spawn(move || {
                         if !child.wait().is_ok_and(|s| s.success()) {
                             let _ = std::process::Command::new("/usr/bin/open")
-                                .arg("/System/Library/CoreServices/Finder.app").status();
+                                .arg("/System/Library/CoreServices/Finder.app")
+                                .status();
                         }
                     });
                 }
                 Err(_) => {
-                    let _ = crate::shell::open(Path::new("/System/Library/CoreServices/Finder.app"));
+                    let _ =
+                        crate::shell::open(Path::new("/System/Library/CoreServices/Finder.app"));
                 }
             }
         }
@@ -604,27 +748,110 @@ fn open_ifinder(bundle: &Path, pending: std::sync::Arc<AtomicU64>, generation: u
         &config,
         Some(&done),
     );
-    // Guard against NSWorkspace never invoking completionHandler in a headless agent.
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        if pending.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            log::warn!("Finder redirect launch timed out; restoring Finder");
-            let _ = std::process::Command::new("/usr/bin/open")
-                .arg("/System/Library/CoreServices/Finder.app").status();
-        }
-    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{runtime_directory, secure_directory};
+    #[test]
+    fn registration_without_a_status_event_recovers_and_backs_off() {
+        use super::{Duration, Instant, Recovery};
+        let now = Instant::now();
+        let mut r = Recovery::default();
+        assert!(!r.due(now, true));
+        assert!(!r.due(now + Duration::from_millis(749), true));
+        let first = now + Duration::from_millis(750);
+        assert!(r.due(first, true));
+        r.attempted(first);
+        for _ in 0..20 {
+            assert!(!r.due(first, true));
+        }
+        assert!(r.due(first + Duration::from_secs(2), true));
+        for _ in 0..100 {
+            r.attempted(first);
+        }
+        assert!(!r.due(first + Duration::from_secs(119), true));
+        assert!(r.due(first + Duration::from_secs(120), true));
+        assert!(Recovery::default().due(now, false));
+    }
+
+    #[test]
+    fn stale_helper_cannot_confirm_a_different_process() {
+        use std::os::unix::net::UnixDatagram;
+        let directory = runtime_directory(&format!("probe-test-{}", std::process::id()));
+        secure_directory(&directory).unwrap();
+        let paths = super::AgentPaths {
+            bundle: directory.clone(),
+            helper: std::env::current_exe().unwrap(),
+            marker: directory.join("enabled"),
+            directory: directory.clone(),
+        };
+        let control = UnixDatagram::bind(directory.join("control.sock")).unwrap();
+        control
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let t = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let mut b = [0; 1];
+                let (_, peer) = control.recv_from(&mut b).unwrap();
+                assert_eq!(b, *b"?");
+                control
+                    .send_to(&42i32.to_le_bytes(), peer.as_pathname().unwrap())
+                    .unwrap();
+            }
+        });
+        assert!(!paths.responsive(99));
+        assert!(paths.responsive(42));
+        t.join().unwrap();
+        assert!(!paths.responsive(42));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn wedged_control_endpoint_has_a_deadline_and_leaves_no_reply_socket() {
+        let directory = runtime_directory(&format!("wedged-test-{}", std::process::id()));
+        secure_directory(&directory).unwrap();
+        let paths = super::AgentPaths {
+            bundle: directory.clone(),
+            helper: std::env::current_exe().unwrap(),
+            marker: directory.join("enabled"),
+            directory: directory.clone(),
+        };
+        let _busy = std::os::unix::net::UnixDatagram::bind(directory.join("control.sock")).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!paths.responsive(42));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn successor_waits_for_previous_helper_lock() {
+        use std::os::fd::AsRawFd;
+        let directory = runtime_directory(&format!("lock-test-{}", std::process::id()));
+        secure_directory(&directory).unwrap();
+        let paths = super::AgentPaths {
+            bundle: directory.clone(),
+            helper: std::env::current_exe().unwrap(),
+            marker: directory.join("enabled"),
+            directory: directory.clone(),
+        };
+        let lock = std::fs::File::create(directory.join("agent.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(75));
+            drop(lock);
+        });
+        paths.wait_for_exit().unwrap();
+        thread.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn debug_app_never_initializes_the_finder_service() {
         super::start(|| panic!("debug must not register a Finder service"));
         assert!(super::CONTROL.get().is_none());
-        assert!(super::DIRECTORY.get().is_none());
-        assert!(super::ENABLED_FILE.get().is_none());
     }
 
     #[test]
@@ -643,8 +870,7 @@ mod tests {
             "<string>com.ifinder.app</string>",
         );
         assert!(
-            super::validate_agent_identity(wrong_parent.as_bytes(), "com.ifinder.app.qa")
-                .is_err()
+            super::validate_agent_identity(wrong_parent.as_bytes(), "com.ifinder.app.qa").is_err()
         );
         for invalid in [
             b"not a plist".as_slice(),
@@ -670,11 +896,14 @@ mod tests {
             serde_json::to_vec(&super::Snapshot {
                 pid: std::process::id() as i32,
                 status: super::Status::Active,
+                image: super::file_id(&paths.helper).unwrap(),
             })
             .unwrap(),
         )
         .unwrap();
         assert_eq!(paths.snapshot().unwrap().status, super::Status::Active);
+        paths.publish(super::Status::Active, (0, 0));
+        assert!(paths.snapshot().is_none(), "old helper at the same path");
         std::fs::write(
             directory.join("status.json"),
             b"{\"pid\":-1,\"status\":\"Active\"}",

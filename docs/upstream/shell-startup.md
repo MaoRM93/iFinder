@@ -1,5 +1,7 @@
 # Start-up programs list and its dry run (`rf_win::startup`)
 
+> Historical upstream Windows documentation. Not applicable to iFinder on macOS.
+
 When rustyfiles is the Windows shell, Explorer does not run, so nobody starts the programs Windows starts at sign-in. This module
 lists them, plans a run, and holds the (never yet run) code that would do the run. Beside Explorer only the list and the dry-run
 plan are used: Explorer has already started everything.

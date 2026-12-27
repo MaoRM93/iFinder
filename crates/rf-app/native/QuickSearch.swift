@@ -46,14 +46,25 @@ private let fieldHeight: CGFloat = 64
 private let shadowMargin: CGFloat = 26
 private typealias SearchEvent = @convention(c) (Int32, UInt64, UnsafePointer<CChar>?, Int32) -> Void
 
-private struct Hit: Decodable, Identifiable {
+private struct SearchPayload: Decodable {
+    let hits: [Hit]
+    let icons: [String: [UInt8]]
+    init(from decoder: Decoder) throws {
+        var fields = try decoder.unkeyedContainer()
+        hits = try fields.decode([Hit].self)
+        icons = try fields.decode([String: [UInt8]].self)
+    }
+}
+
+private final class Hit: Decodable, Identifiable {
     let id: Int
     let name: String
+    let source: String
     let detail: String
     let directory: Bool
-    let icon: [UInt8]?
+    let iconKey: String?
 
-    var image: NSImage {
+    static func image(_ icon: [UInt8]?, directory: Bool) -> NSImage {
         guard let icon, icon.count == 64 * 64 * 4,
               let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64,
                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -79,6 +90,11 @@ private final class SearchPanel: NSPanel {
 
 private final class SearchController: NSObject, ObservableObject, NSWindowDelegate, NSTextFieldDelegate {
     @Published var hits: [Hit] = []
+    private var icons: [String: NSImage] = [:]
+    func image(for hit: Hit) -> NSImage {
+        if let key = hit.iconKey, let icon = icons[key] { return icon }
+        return Hit.image(nil, directory: hit.directory)
+    }
     @Published var selected = 0
     @Published var status = ""
     @Published var expanded = false
@@ -188,6 +204,7 @@ private final class SearchController: NSObject, ObservableObject, NSWindowDelega
         panel.makeFirstResponder(nil)
         field.stringValue = ""
         hits = []
+        icons.removeAll(keepingCapacity: true)
         selected = 0
         status = ""
         expanded = false
@@ -231,6 +248,7 @@ private final class SearchController: NSObject, ObservableObject, NSWindowDelega
         revision &+= 1
         let query = field.stringValue
         hits = []
+        icons.removeAll(keepingCapacity: true)
         selected = 0
         expanded = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         status = expanded ? "正在搜索…" : ""
@@ -263,8 +281,9 @@ private final class SearchController: NSObject, ObservableObject, NSWindowDelega
 
     func update(_ requestedRevision: UInt64, data: String, status: String) {
         guard visible, expanded, revision == requestedRevision,
-              let decoded = try? JSONDecoder().decode([Hit].self, from: Data(data.utf8)) else { return }
-        hits = decoded
+              let decoded = try? JSONDecoder().decode(SearchPayload.self, from: Data(data.utf8)) else { return }
+        icons = decoded.icons.mapValues { Hit.image($0, directory: false) }
+        hits = decoded.hits
         selected = min(selected, max(0, hits.count - 1))
         self.status = status
         resize()
@@ -346,14 +365,17 @@ private struct SearchSurface: View {
                                             controller.accept(hit.id)
                                         } label: {
                                             HStack(spacing: 12) {
-                                                Image(nsImage: hit.image)
+                                                Image(nsImage: controller.image(for: hit))
                                                     .resizable()
                                                     .scaledToFit()
                                                     .frame(width: 32, height: 32)
                                                 VStack(alignment: .leading, spacing: 3) {
                                                     Text(hit.name).lineLimit(1)
-                                                    Text(hit.detail)
-                                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                                    HStack(spacing: 8) {
+                                                        Text(hit.source).fixedSize()
+                                                        Text(verbatim: hit.detail)
+                                                    }
+                                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                                 }
                                                 Spacer(minLength: 0)
                                             }
@@ -374,7 +396,11 @@ private struct SearchSurface: View {
                             }
                         }
                     }
-                    Text(controller.status)
+                    HStack(spacing: 12) {
+                        ForEach(controller.status.components(separatedBy: "\t"), id: \.self) { part in
+                            Text(verbatim: part)
+                        }
+                    }
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(height: 32)
@@ -431,6 +457,8 @@ private final class ConcentricGlassView: NSGlassEffectView {
         case capsule
     }
 
+    private var syncingCorner = false
+
     var cornerMode: CornerMode = .fixed(8) {
         didSet {
             guard cornerMode != oldValue else { return }
@@ -461,19 +489,22 @@ private final class ConcentricGlassView: NSGlassEffectView {
     }
 
     func syncContentLayerCorner() {
-        guard let content = contentView else { return }
+        guard !syncingCorner, let content = contentView else { return }
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width >= 1, bounds.height >= 1 else { return }
+        syncingCorner = true
+        defer { syncingCorner = false }
         if content.layer?.backgroundColor != nil {
             content.wantsLayer = true
             content.layer?.masksToBounds = true
             content.layer?.cornerCurve = .continuous
             let resolved: CGFloat
-            if let radii = effectiveCornerRadii {
-                resolved = radii.topLeft
+            if let radii = effectiveCornerRadii, radii.topLeft.isFinite, radii.topLeft >= 0 {
+                resolved = min(radii.topLeft, bounds.width / 2, bounds.height / 2)
             } else {
                 switch cornerMode {
-                case .fixed(let r): resolved = min(r, bounds.width / 2, bounds.height / 2)
+                case .fixed(let r): resolved = min(max(0, r), bounds.width / 2, bounds.height / 2)
                 case .capsule: resolved = min(bounds.width, bounds.height) / 2
-                case .concentric: resolved = panelCornerRadius(window) ?? 8
+                case .concentric: resolved = min(max(0, panelCornerRadius(window) ?? 8), bounds.width / 2, bounds.height / 2)
                 }
             }
             if content.layer?.cornerRadius != resolved {
@@ -484,6 +515,49 @@ private final class ConcentricGlassView: NSGlassEffectView {
             content.layer?.cornerRadius = 0
         }
     }
+}
+
+@available(macOS 27.2, *)
+private struct GlassMaterialConfig {
+    struct Tone {
+        let white: CGFloat
+        let alpha: CGFloat
+        var color: NSColor { NSColor(white: white, alpha: alpha) }
+    }
+
+    // Keep the behindWindow .popover backdrop active so the window shell, tab strip, and panel
+    // gaps remain a cohesive frosted base instead of exposing raw text from windows underneath.
+    static let useBehindWindowPopover = true
+
+    static func windowBase(dark: Bool, blurred: Bool) -> Tone {
+        if !blurred {
+            return Tone(white: dark ? 0.11 : 0.94, alpha: 1.0)
+        }
+        return Tone(white: dark ? 0.145 : 0.92, alpha: 0.22)
+    }
+
+    static func insetTint(dark: Bool) -> Tone {
+        Tone(white: dark ? 0.13 : 1.0, alpha: dark ? 0.10 : 0.08)
+    }
+
+    static func contentWash(treatment: UInt8, dark: Bool) -> Tone? {
+        // Match the sidebar and window chrome glass translucency instead of adding an opaque wash.
+        return nil
+    }
+
+    static func glassStyle(id: UInt32, treatment: UInt8, isCard: Bool, blurred: Bool) -> NSGlassEffectView.Style {
+        // Use .regular across all glass surfaces so icons, tabs, and file text remain crisp
+        // even when positioned over dense app windows like WeChat or browsers.
+        .regular
+    }
+}
+
+@available(macOS 27.2, *)
+private struct PendingGlassSurface: Equatable {
+    let rect: NSRect
+    let cornerMode: ConcentricGlassView.CornerMode
+    let treatment: UInt8
+    let isCard: Bool
 }
 
 @available(macOS 27.2, *)
@@ -500,9 +574,14 @@ private final class WorkspaceGlass: NSView {
     let cardEffects = NSGlassEffectContainerView()
     let cardSurfaces = NSView()
     var panels: [UInt32: ConcentricGlassView] = [:]
-    var visible: Set<UInt32> = []
-    var frameGeneration: UInt64 = 0
-    private var lastBackdropState: (blurred: Bool, dark: Bool)?
+    var pendingSurfaces: [UInt32: PendingGlassSurface] = [:]
+    private var applied: [UInt32: PendingGlassSurface] = [:]
+    private var environment: (Bool, Bool, CGFloat, NSSize)?
+    var pendingEnabled = true
+    var pendingDark = false
+    var flushScheduled = false
+    private weak var hostView: NSView?
+    private var lastBackdropState: (blurred: Bool, dark: Bool, popover: Bool)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -547,6 +626,12 @@ private final class WorkspaceGlass: NSView {
                                name: NSApplication.didResignActiveNotification, object: NSApp)
             center.addObserver(self, selector: #selector(displayStateChanged(_:)),
                                name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            center.addObserver(self, selector: #selector(screenParametersChanged(_:)),
+                               name: NSWindow.didChangeScreenNotification, object: window)
+            center.addObserver(self, selector: #selector(screenParametersChanged(_:)),
+                               name: NSWindow.didChangeBackingPropertiesNotification, object: window)
+            center.addObserver(self, selector: #selector(screenParametersChanged(_:)),
+                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
             workspaceCenter.addObserver(self, selector: #selector(displayStateChanged(_:)),
                                         name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         }
@@ -557,25 +642,124 @@ private final class WorkspaceGlass: NSView {
         updateBackdrop()
     }
 
+    @objc private func screenParametersChanged(_ notification: Notification) {
+        lastBackdropState = nil
+        environment = nil
+        scheduleFlush(hostView: hostView)
+    }
+
     func updateBackdrop() {
         let workspace = NSWorkspace.shared
         let blurred = !workspace.accessibilityDisplayShouldReduceTransparency
             && !workspace.accessibilityDisplayShouldIncreaseContrast
         let dark = appearance?.name == .darkAqua
-        if let last = lastBackdropState, last.blurred == blurred, last.dark == dark {
+        let showPopover = blurred && GlassMaterialConfig.useBehindWindowPopover
+        if let last = lastBackdropState,
+           last.blurred == blurred,
+           last.dark == dark,
+           last.popover == showPopover {
             return
         }
-        lastBackdropState = (blurred, dark)
-        backdrop.isHidden = !blurred
-        backdrop.state = blurred ? .active : .inactive
-        let color = NSColor(white: dark ? (blurred ? 0.145 : 0.11) : (blurred ? 0.88 : 0.94),
-                            alpha: blurred ? 0.36 : 1)
-        layer?.backgroundColor = color.cgColor
+        lastBackdropState = (blurred, dark, showPopover)
+        backdrop.isHidden = !showPopover
+        backdrop.state = showPopover ? .active : .inactive
+        layer?.backgroundColor = GlassMaterialConfig.windowBase(dark: dark, blurred: blurred).color.cgColor
     }
 
-    func finishFrame() {
-        for id in Set(panels.keys).subtracting(visible) {
+    /// Coalesces all AppKit view hierarchy / frame mutations onto the next main run-loop turn
+    /// so they never run re-entrantly inside GPUI's `display_layer` / `CA::Transaction` cycle.
+    func scheduleFlush(hostView: NSView?) {
+        if let hostView { self.hostView = hostView }
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            self?.flushFrame()
+        }
+    }
+
+    private func flushFrame() {
+        flushScheduled = false
+        guard pendingEnabled else {
+            removeFromSuperview()
+            return
+        }
+        guard let window = self.window ?? hostView?.window else { return }
+        if let host = hostView, host.frame.width.isFinite, host.frame.height.isFinite,
+           host.frame.width >= 1, host.frame.height >= 1, frame != host.frame {
+            frame = host.frame
+        }
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width >= 1, bounds.height >= 1 else { return }
+        if window.isOpaque { window.isOpaque = false }
+        if window.backgroundColor != .clear { window.backgroundColor = .clear }
+        if let host = hostView, let layer = host.layer, layer.isOpaque {
+            layer.isOpaque = false
+        }
+        let targetAppearance: NSAppearance.Name = pendingDark ? .darkAqua : .aqua
+        if appearance?.name != targetAppearance {
+            appearance = NSAppearance(named: targetAppearance)
+        }
+        updateBackdrop()
+
+        let activeIds = Set(pendingSurfaces.keys)
+        for id in Set(panels.keys).subtracting(activeIds) {
+            applied.removeValue(forKey: id)
             panels.removeValue(forKey: id)?.removeFromSuperview()
+        }
+        let isDark = appearance?.name == .darkAqua
+        let workspace = NSWorkspace.shared
+        let blurred = !workspace.accessibilityDisplayShouldReduceTransparency
+            && !workspace.accessibilityDisplayShouldIncreaseContrast
+        let current = (isDark, blurred, window.backingScaleFactor, bounds.size)
+        if environment.map({ $0 != current }) ?? true {
+            applied.removeAll(keepingCapacity: true)
+            environment = current
+        }
+        for (id, spec) in pendingSurfaces {
+            guard spec.rect.origin.x.isFinite, spec.rect.origin.y.isFinite,
+                  spec.rect.width.isFinite, spec.rect.height.isFinite,
+                  spec.rect.width >= 1, spec.rect.height >= 1 else { continue }
+            if applied[id] == spec, panels[id]?.frame == spec.rect { continue }
+            applied[id] = spec
+            let targetStyle = GlassMaterialConfig.glassStyle(
+                id: id,
+                treatment: spec.treatment,
+                isCard: spec.isCard,
+                blurred: blurred
+            )
+            let panel: ConcentricGlassView
+            if let existing = panels[id] {
+                panel = existing
+            } else {
+                panel = ConcentricGlassView(frame: spec.rect)
+                panel.style = targetStyle
+                panel.contentView = NSView()
+                panel.cornerMode = spec.cornerMode
+                let container = spec.isCard ? cardSurfaces : surfaces
+                container.addSubview(panel)
+                panels[id] = panel
+            }
+            if panel.style != targetStyle {
+                panel.style = targetStyle
+            }
+            if panel.cornerMode != spec.cornerMode {
+                panel.cornerMode = spec.cornerMode
+            }
+            if spec.treatment == 1 {
+                let tint = GlassMaterialConfig.insetTint(dark: isDark).color
+                if panel.tintColor != tint { panel.tintColor = tint }
+                panel.contentView?.layer?.backgroundColor = nil
+            } else if let wash = GlassMaterialConfig.contentWash(treatment: spec.treatment, dark: isDark) {
+                if panel.tintColor != nil { panel.tintColor = nil }
+                panel.contentView?.wantsLayer = true
+                panel.contentView?.layer?.backgroundColor = wash.color.cgColor
+            } else {
+                if panel.tintColor != nil { panel.tintColor = nil }
+                panel.contentView?.layer?.backgroundColor = nil
+            }
+            if panel.frame != spec.rect {
+                panel.frame = spec.rect
+            }
+            panel.syncContentLayerCorner()
         }
     }
 }
@@ -608,34 +792,26 @@ func ifinderGlassBegin(_ ptr: UnsafeMutableRawPointer, _ enabled: UInt8, _ dark:
     guard let parent = view.superview else { return }
     let existing = parent.subviews.first { $0 is WorkspaceGlass } as? WorkspaceGlass
     guard enabled != 0 else {
-        existing?.removeFromSuperview()
+        if let existing {
+            existing.pendingEnabled = false
+            existing.pendingSurfaces.removeAll(keepingCapacity: true)
+            existing.scheduleFlush(hostView: view)
+        }
         return
     }
-    let glass = existing ?? WorkspaceGlass(frame: view.frame)
-    if existing == nil {
+    let glass: WorkspaceGlass
+    if let existing {
+        glass = existing
+    } else {
+        let frame = view.frame.width.isFinite && view.frame.height.isFinite && view.frame.width >= 1 && view.frame.height >= 1
+            ? view.frame : NSRect(x: 0, y: 0, width: 1, height: 1)
+        glass = WorkspaceGlass(frame: frame)
         parent.addSubview(glass, positioned: .below, relativeTo: view)
-    } else if glass.frame != view.frame {
-        glass.frame = view.frame
     }
-    if let window = view.window {
-        if window.isOpaque { window.isOpaque = false }
-        if window.backgroundColor != .clear { window.backgroundColor = .clear }
-    }
-    if let layer = view.layer, layer.isOpaque {
-        layer.isOpaque = false
-    }
-    let appearance: NSAppearance.Name = dark != 0 ? .darkAqua : .aqua
-    if glass.appearance?.name != appearance {
-        glass.appearance = NSAppearance(named: appearance)
-    }
-    glass.updateBackdrop()
-    glass.frameGeneration &+= 1
-    let gen = glass.frameGeneration
-    glass.visible.removeAll(keepingCapacity: true)
-    DispatchQueue.main.async { [weak glass] in
-        guard let glass, glass.frameGeneration == gen else { return }
-        glass.finishFrame()
-    }
+    glass.pendingEnabled = true
+    glass.pendingDark = dark != 0
+    glass.pendingSurfaces.removeAll(keepingCapacity: true)
+    glass.scheduleFlush(hostView: view)
 }
 
 @_cdecl("ifinder_glass_window_corner")
@@ -646,12 +822,13 @@ func ifinderGlassWindowCorner(_ ptr: UnsafeMutableRawPointer, _ fallback: Double
         for id: UInt32 in [9, 1] {
             if let panel = glass.panels[id],
                panel.cornerMode == .concentric,
-               let radii = panel.effectiveCornerRadii {
+               let radii = panel.effectiveCornerRadii,
+               radii.topLeft.isFinite, radii.topLeft >= 0 {
                 return Double(radii.topLeft)
             }
         }
     }
-    if let radius = panelCornerRadius(view.window) { return Double(radius) }
+    if let radius = panelCornerRadius(view.window), radius.isFinite, radius >= 0 { return Double(radius) }
     return fallback
 }
 
@@ -660,9 +837,13 @@ func ifinderGlassSurface(_ ptr: UnsafeMutableRawPointer, _ id: UInt32, _ x: Doub
                          _ width: Double, _ height: Double, _ radius: Double, _ treatment: UInt8,
                          _ cornerModeRaw: UInt8) {
     guard #available(macOS 27.2, *) else { return }
+    guard x.isFinite, y.isFinite, width.isFinite, height.isFinite, radius.isFinite,
+          width >= 1, height >= 1 else { return }
     let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
     guard let glass = view.superview?.subviews.first(where: { $0 is WorkspaceGlass }) as? WorkspaceGlass else { return }
-    let rect = NSRect(x: x, y: glass.bounds.height - y - height, width: width, height: height)
+    let refHeight = view.bounds.height.isFinite && view.bounds.height >= 1 ? view.bounds.height : glass.bounds.height
+    guard refHeight.isFinite, refHeight >= 1 else { return }
+    let rect = NSRect(x: x, y: refHeight - y - height, width: width, height: height)
     let mode: ConcentricGlassView.CornerMode
     switch cornerModeRaw {
     case 1:
@@ -670,48 +851,15 @@ func ifinderGlassSurface(_ ptr: UnsafeMutableRawPointer, _ id: UInt32, _ x: Doub
     case 2:
         mode = .capsule
     default:
-        mode = .fixed(min(radius, width / 2, height / 2))
+        mode = .fixed(min(max(0, radius), width / 2, height / 2))
     }
-    let panel: ConcentricGlassView
-    let isNew: Bool
-    if let existing = glass.panels[id] {
-        panel = existing
-        isNew = false
-    } else {
-        panel = ConcentricGlassView(frame: rect)
-        panel.style = .regular
-        panel.contentView = NSView()
-        panel.cornerMode = mode
-        let container = id & 0x8000_0000 != 0 ? glass.cardSurfaces : glass.surfaces
-        container.addSubview(panel)
-        glass.panels[id] = panel
-        isNew = true
-    }
-    if panel.cornerMode != mode {
-        panel.cornerMode = mode
-    }
-    if treatment == 1 {
-        let tint = NSColor(white: glass.appearance?.name == .darkAqua ? 0.13 : 1, alpha: 0.10)
-        if panel.tintColor != tint { panel.tintColor = tint }
-        panel.contentView?.layer?.backgroundColor = nil
-    } else if treatment == 2 || treatment == 3 {
-        let dark = glass.appearance?.name == .darkAqua
-        let alpha: CGFloat = treatment == 2 ? 0.88 : 0.62
-        let bg = NSColor(white: dark ? 0.11 : 0.97, alpha: alpha).cgColor
-        if panel.tintColor != nil { panel.tintColor = nil }
-        panel.contentView?.wantsLayer = true
-        panel.contentView?.layer?.backgroundColor = bg
-    } else {
-        if panel.tintColor != nil { panel.tintColor = nil }
-        panel.contentView?.layer?.backgroundColor = nil
-    }
-    let frameChanged = panel.frame != rect
-    if frameChanged { panel.frame = rect }
-    if isNew || frameChanged {
-        panel.layoutSubtreeIfNeeded()
-    }
-    panel.syncContentLayerCorner()
-    glass.visible.insert(id)
+    glass.pendingSurfaces[id] = PendingGlassSurface(
+        rect: rect,
+        cornerMode: mode,
+        treatment: treatment,
+        isCard: id & 0x8000_0000 != 0
+    )
+    glass.scheduleFlush(hostView: view)
 }
 
 
@@ -853,18 +1001,175 @@ private func installFileDragPreview(on window: NSWindow) {
           let types = protocol_getMethodDescription(NSDraggingSource.self, selector, false, true).types else { return }
     let begin: @convention(block) (NSWindow, NSDraggingSession, NSPoint) -> Void = { source, session, _ in
         guard fileViews.allObjects.contains(where: { $0.window === source }) else { return }
-        if let pendingClick { NSEvent.removeMonitor(pendingClick) }
-        pendingClick = nil
+        DragIntentTracker.markDragging(window: source)
         styleFileDrag(session)
     }
     let imp = imp_implementationWithBlock(begin)
     if !class_addMethod(cls, selector, imp, types) { imp_removeBlock(imp) }
 }
 
+// Per-window intent state machine distinguishing background window activation
+// from intentional file drags using hit context, distance, velocity, and path consistency.
+private enum DragIntentConfig {
+    static let normalDragThreshold: CGFloat = 5.0
+    static let selectedDragThreshold: CGFloat = 4.0
+    static let multiDragThreshold: CGFloat = 4.0
+    static let fastDirectedDistance: CGFloat = 3.5
+    static let forceDragDistance: CGFloat = 8.0
+    static let trajectoryWindow: TimeInterval = 0.080
+    static let directedVelocity: CGFloat = 120.0
+    static let fastConsistency: CGFloat = 0.8
+    static let normalConsistency: CGFloat = 0.65
+    static let maxSamples: Int = 8
+}
+
+private final class DragIntentTracker {
+    enum State {
+        case observing
+        case dragging
+        case activated
+    }
+
+    struct Sample {
+        let point: NSPoint
+        let timestamp: TimeInterval
+    }
+
+    private static var trackers: [ObjectIdentifier: DragIntentTracker] = [:]
+
+    private weak var window: NSWindow?
+    private let key: ObjectIdentifier
+    private let origin: NSPoint
+    private let dynamicThreshold: CGFloat
+    private var samples: [Sample]
+    private var state: State = .observing
+    private var monitor: Any?
+
+    private init(window: NSWindow, down: NSEvent, isSelected: Bool, isMultiSelected: Bool) {
+        self.window = window
+        self.key = ObjectIdentifier(window)
+        self.origin = down.locationInWindow
+        if isMultiSelected {
+            self.dynamicThreshold = DragIntentConfig.multiDragThreshold
+        } else if isSelected {
+            self.dynamicThreshold = DragIntentConfig.selectedDragThreshold
+        } else {
+            self.dynamicThreshold = DragIntentConfig.normalDragThreshold
+        }
+        self.samples = [Sample(point: down.locationInWindow, timestamp: down.timestamp)]
+    }
+
+    deinit {
+        stopMonitor()
+    }
+
+    private func stopMonitor() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    private func finish(newState: State) {
+        state = newState
+        stopMonitor()
+        if DragIntentTracker.trackers[key] === self {
+            DragIntentTracker.trackers.removeValue(forKey: key)
+        }
+    }
+
+    private func append(_ event: NSEvent) {
+        samples.append(Sample(point: event.locationInWindow, timestamp: event.timestamp))
+        if samples.count > DragIntentConfig.maxSamples {
+            samples.removeFirst(samples.count - DragIntentConfig.maxSamples)
+        }
+    }
+
+    private func evaluateDragIntent(latest: NSPoint, timestamp: TimeInterval) -> Bool {
+        let distance = hypot(latest.x - origin.x, latest.y - origin.y)
+        if distance >= DragIntentConfig.forceDragDistance {
+            return true
+        }
+
+        // Compute path consistency and velocity over the recent trajectory window.
+        let cutoff = timestamp - DragIntentConfig.trajectoryWindow
+        var windowSamples = samples.filter { $0.timestamp >= cutoff }
+        if windowSamples.count < 2, samples.count >= 2 {
+            windowSamples = Array(samples.suffix(2))
+        }
+        guard let first = windowSamples.first, let last = windowSamples.last else {
+            return false
+        }
+
+        var pathLength: CGFloat = 0
+        for i in 1..<windowSamples.count {
+            let a = windowSamples[i - 1].point
+            let b = windowSamples[i].point
+            pathLength += hypot(b.x - a.x, b.y - a.y)
+        }
+        let straightDist = hypot(last.point.x - first.point.x, last.point.y - first.point.y)
+        let directionConsistency: CGFloat = pathLength > 0.001 ? straightDist / pathLength : 0
+        let dt = last.timestamp - first.timestamp
+        let velocity: CGFloat = dt > 0.001 ? straightDist / CGFloat(dt) : 0
+
+        if distance >= DragIntentConfig.fastDirectedDistance
+            && velocity >= DragIntentConfig.directedVelocity
+            && directionConsistency >= DragIntentConfig.fastConsistency {
+            return true
+        }
+
+        if distance >= dynamicThreshold && directionConsistency >= DragIntentConfig.normalConsistency {
+            return true
+        }
+
+        return false
+    }
+
+    static func begin(window: NSWindow, down: NSEvent, isSelected: Bool, isMultiSelected: Bool) {
+        let key = ObjectIdentifier(window)
+        trackers[key]?.finish(newState: .activated)
+
+        let tracker = DragIntentTracker(window: window, down: down, isSelected: isSelected, isMultiSelected: isMultiSelected)
+        trackers[key] = tracker
+        tracker.monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak tracker] event in
+            guard let tracker else { return event }
+            guard let window = tracker.window else {
+                tracker.finish(newState: .activated)
+                return event
+            }
+            switch event.type {
+            case .leftMouseDragged:
+                guard event.window === window, tracker.state == .observing else { return event }
+                tracker.append(event)
+                if tracker.evaluateDragIntent(latest: event.locationInWindow, timestamp: event.timestamp) {
+                    // Lock dragging state so moving back over the origin never activates the window.
+                    tracker.finish(newState: .dragging)
+                }
+            case .leftMouseUp:
+                let shouldActivate = tracker.state == .observing && event.window === window
+                tracker.finish(newState: .activated)
+                if shouldActivate {
+                    window.makeKeyAndOrderFront(nil)
+                }
+            case .leftMouseDown:
+                tracker.finish(newState: .activated)
+            default:
+                break
+            }
+            return event
+        }
+    }
+
+    static func markDragging(window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        trackers[key]?.finish(newState: .dragging)
+    }
+}
+
 // GPUI handles drags asynchronously. Defer ordering a background file window
-// until mouse-up, and discard the pending click once a drag starts.
+// until the intent state machine resolves to activation, and lock drag state
+// once a drag begins.
 private let fileViews = NSHashTable<NSView>.weakObjects()
-private var pendingClick: Any?
 @_cdecl("ifinder_delay_ordering")
 func ifinderDelayOrdering(_ ptr: UnsafeMutableRawPointer) {
     let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
@@ -881,26 +1186,14 @@ func ifinderDelayOrdering(_ ptr: UnsafeMutableRawPointer) {
 }
 
 @_cdecl("ifinder_file_mouse_down")
-func ifinderFileMouseDown(_ ptr: UnsafeMutableRawPointer) {
+func ifinderFileMouseDown(_ ptr: UnsafeMutableRawPointer, _ isSelected: UInt8, _ isMultiSelected: UInt8) {
     let view = Unmanaged<NSView>.fromOpaque(ptr).takeUnretainedValue()
     guard let window = view.window else { return }
     // A newly created GPUI view can be detached during workspace setup.
     installFileDragPreview(on: window)
     guard !window.isKeyWindow, let down = NSApp.currentEvent, down.type == .leftMouseDown else { return }
     NSApp.preventWindowOrdering()
-    if let pendingClick { NSEvent.removeMonitor(pendingClick) }
-    pendingClick = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak window] event in
-        if event.type == .leftMouseDragged {
-            let p = event.locationInWindow, q = down.locationInWindow
-            if hypot(p.x - q.x, p.y - q.y) < 2 { return event }
-        }
-        if let pendingClick { NSEvent.removeMonitor(pendingClick) }
-        pendingClick = nil
-        if event.type == .leftMouseUp, let window, event.window === window {
-            window.makeKeyAndOrderFront(nil)
-        }
-        return event
-    }
+    DragIntentTracker.begin(window: window, down: down, isSelected: isSelected != 0, isMultiSelected: isMultiSelected != 0)
 }
 
 @_cdecl("ifinder_background_drag")
@@ -911,6 +1204,7 @@ func ifinderBackgroundDrag(_ ptr: UnsafeMutableRawPointer,
           let source = window as? NSDraggingSource,
           let event = NSApp.currentEvent, event.type == .leftMouseDragged,
           event.window === window, count > 0 else { return 0 }
+    DragIntentTracker.markDragging(window: window)
     let point = view.convert(event.locationInWindow, from: nil)
     let frame = NSRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32)
     let fallback = NSWorkspace.shared.icon(for: .data)

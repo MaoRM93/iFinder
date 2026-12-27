@@ -879,7 +879,7 @@ impl MenuView {
                             .active(|s| s.bg(p.pressed))
                             .on_click(cx.listener(move |_, _, window, cx| run_in_main(run.clone(), window, cx)))
                     })
-                    .child(crate::dual_icons::render_menu(q.icon, px(17.), q.enabled, p.dark, None))
+                    .child(crate::dual_icons::render_menu(q.icon, px(16.), q.enabled, p.dark, None))
                     .child(
                         div()
                             .text_size(px(10.))
@@ -998,28 +998,12 @@ fn row_content(label: SharedString, icon: MenuIcon, hint: Option<SharedString>, 
     // Menus are written with the Explorer keys; on macOS the same rows show Command/Option.
     let label = SharedString::from(crate::shortcuts::hint(&label));
     let hint = hint.map(|h| SharedString::from(crate::shortcuts::hint(&h)));
-    let icon_width = if matches!(&icon, MenuIcon::Format(_)) { 40. } else { 16. };
+    let icon_width = 16.;
     let icon_el: AnyElement = match icon {
-        MenuIcon::Format(ext) => {
-            let (fill, ink) = match ext {
-                "doc" | "docx" => (0x2064B6, 0xFFFFFF),
-                "ppt" | "pptx" => (0xC43E24, 0xFFFFFF),
-                "pdf" => (0xD32630, 0xFFFFFF),
-                "xls" | "xlsx" | "csv" => (0x167344, 0xFFFFFF),
-                "html" => (0xBC461B, 0xFFFFFF),
-                _ => (0xFFFFFF, 0x25282D),
-            };
-            div().w(px(icon_width)).h(px(18.)).rounded(px(4.)).flex_shrink_0()
-                .flex().items_center().justify_center().bg(rgb(fill)).text_color(rgb(ink))
-                .border_1().border_color(rgba(0x00000020)).text_size(px(10.)).line_height(px(12.))
-                .font_weight(FontWeight::BOLD).whitespace_nowrap().child(ext.to_ascii_uppercase()).into_any_element()
-        },
+        MenuIcon::Format(ext) => crate::dual_icons::render_format(ext, px(16.), enabled, p.dark),
         MenuIcon::None => div().into_any_element(),
-        MenuIcon::Lucide(L::Save) => crate::material_icons::render(
-            L::Save, px(15.), if enabled { p.text_secondary } else { p.text_tertiary },
-        ),
-        MenuIcon::Lucide(l) => crate::dual_icons::render_menu(l, px(15.), enabled, p.dark, None),
-        MenuIcon::Tinted(l, c) => Icon::new(l).size(px(15.)).text_color(c).into_any_element(),
+        MenuIcon::Lucide(l) => crate::dual_icons::render_menu(l, px(16.), enabled, p.dark, None),
+        MenuIcon::Tinted(l, c) => Icon::new(l).size(px(16.)).text_color(c).into_any_element(),
         MenuIcon::Image(img) => gpui_kit::img(img).size(px(16.)).rounded(crate::theme::RADIUS_THUMB).into_any_element(),
         MenuIcon::Dot(c) => div().size(px(10.)).rounded_full().bg(c).into_any_element(),
     };

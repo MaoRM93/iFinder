@@ -162,8 +162,8 @@ pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
 }
 
 /// Atomic no-replace rename, including a case-only change on case-insensitive APFS.
+/// Never falls back to a non-atomic `rename(2)` that could overwrite an existing target.
 pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     fn exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())?;
@@ -173,13 +173,21 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         let err = std::io::Error::last_os_error();
         if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
-            if std::fs::symlink_metadata(to).is_ok() {
-                return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
-            }
-            return std::fs::rename(from, to);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "atomic no-replace rename is not supported on this filesystem ({err}); refusing to overwrite {}",
+                    to.display()
+                ),
+            ));
         }
         Err(err)
     }
+    rename_exclusive_with(from,to,exclusive)
+}
+
+fn rename_exclusive_with(from:&Path,to:&Path,mut exclusive:impl FnMut(&Path,&Path)->std::io::Result<()>) -> std::io::Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     let same_entry = match (std::fs::symlink_metadata(from), std::fs::symlink_metadata(to)) {
         (Ok(a), Ok(b)) => {
             a.dev() == b.dev()
@@ -190,10 +198,18 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     };
     if same_entry && from.as_os_str().as_bytes() != to.as_os_str().as_bytes() {
         let parent = from.parent().unwrap_or(Path::new("."));
-        let temp = unique_name(parent, ".brysk-rename", "");
+        let temp = unique_name(parent, ".ifinder-rename", "");
         exclusive(from, &temp)?;
         if let Err(e) = exclusive(&temp, to) {
-            exclusive(&temp, from)?;
+            if let Err(rb_err) = exclusive(&temp, from) {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e}; rollback also failed ({rb_err}); original file preserved at {}",
+                        temp.display()
+                    ),
+                ));
+            }
             return Err(e);
         }
         Ok(())
@@ -402,8 +418,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unavailable_atomic_rename_preserves_source() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("source");
+        let dest = d.path().join("destination");
+        std::fs::write(&path,b"original").unwrap();
+        let err = rename_exclusive_with(&path,&dest,|_,_| Err(std::io::ErrorKind::Unsupported.into())).unwrap_err();
+        assert_eq!(err.kind(),std::io::ErrorKind::Unsupported);
+        assert_eq!(std::fs::read(path).unwrap(),b"original");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn rollback_failure_reports_recoverable_path() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("name");
+        let dest = d.path().join("NAME");
+        std::fs::write(&src,b"original").unwrap();
+        if !dest.exists() { std::fs::hard_link(&src,&dest).unwrap(); }
+        let mut saved = PathBuf::new();
+        let err = rename_exclusive_with(&src,&dest,|a,b| {
+            if a == src {
+                saved = b.to_owned();
+                rename_no_replace(a,b)?;
+                std::fs::write(&src,b"other")?;
+                Ok(())
+            } else {Err(std::io::ErrorKind::AlreadyExists.into())}
+        }).unwrap_err();
+        assert!(err.to_string().contains(saved.to_str().unwrap()));
+        assert_eq!(std::fs::read(saved).unwrap(),b"original");
+        assert_eq!(std::fs::read(src).unwrap(),b"other");
+    }
+
+    #[test]
     fn case_only_rename_works_without_replacing_a_different_file() {
-        let dir = std::env::temp_dir().join(format!("brysk-rename-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ifinder-rename-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("report.txt");

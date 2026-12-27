@@ -722,7 +722,7 @@ impl SidebarTree {
         let cursor = info.cursor && focused;
         let (expanded, can_expand, root, hidden, slow) = (info.expanded, info.can_expand, info.root, info.hidden, info.slow);
         // a customised folder (not a root) shows the icon Windows gives it, as the file list does (issue 65)
-        let own_icon = if cfg!(target_os = "macos") && root == Some(RootKind::Removable) {
+        let own_icon = if cfg!(target_os = "macos") && matches!(root, Some(RootKind::Fixed | RootKind::Removable | RootKind::Optical)) {
             self.images.update(cx, |cache, cx| cache.volume_icon(&info.path, cx))
         } else {
             (info.own_icon && root.is_none())

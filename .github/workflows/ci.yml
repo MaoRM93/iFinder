@@ -9,11 +9,32 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check macOS platform boundaries
+        run: |
+          if git grep -nE 'rf_win::|rf-win::|\bHWND\b|cfg\(windows\)|gpui_windows|RawWindowHandle::Win32|回收站|注册表' -- 'crates/*.rs' 'crates/rf-app/locales/zh-Hans.json'; then
+            exit 1
+          fi
+      - name: Forbid U+00B7 middle-dot separator
+        run: python3 scripts/check_separator.py
+      - uses: actions/checkout@v4
+        with:
+          repository: MaoRM93/EverythinginMac
+          ref: dccc495eecaeb57ea1df1a505496f66a458501ed
+          path: target/EverythinginMac
+          persist-credentials: false
+      - name: Prepare embedded search dependencies
+        run: |
+          git -C target/EverythinginMac apply "$GITHUB_WORKSPACE/crates/rf-everything/patches/embedded-core.patch"
+          echo "MACEVERYTHING_CORE_DIR=$GITHUB_WORKSPACE/target/EverythinginMac/MacEverything/Core" >> "$GITHUB_ENV"
+          brew install re2
+          echo "RE2_PREFIX=$(brew --prefix re2)" >> "$GITHUB_ENV"
+          brew list --versions re2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace --target aarch64-apple-darwin
       - name: Release build & app bundle check
         run: |
-          cargo build --release -p rf-app -p rf-mac
-          bash scripts/package-macos.sh
+          PROFILE=release CODESIGN_ID=- sh scripts/build-macos.sh
+          codesign --verify --deep --strict target/release/iFinder.app
+          python3 scripts/check_bundle.py target/release/iFinder.app

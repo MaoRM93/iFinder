@@ -569,21 +569,30 @@ pub fn sync_from_settings(s: &Settings) {
     }
 }
 
+fn result_counts(names: usize, content: usize) -> String {
+    format!("文件名 {names} 项\t文件内容 {content} 项")
+}
+
 fn publish_results(revision: u64, hits: Vec<SearchHit>, names: usize, status: String, cx: &mut App) {
+    let mut icons = std::collections::HashMap::new();
     let rows: Vec<_> = hits.iter().enumerate().map(|(id, hit)| {
+        let icon_key = (!hit.is_dir).then(|| {
+            let ext = hit.path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            icons.entry(ext.clone()).or_insert_with(||
+                rf_mac::file_icons::icon_for_extension(&ext, 64).map(|icon| icon.data));
+            ext
+        });
         serde_json::json!({
             "id": id,
             "name": hit.name,
-            "detail": format!("{} · {}", if id < names { "文件名" } else { "文件内容" }, hit.snippet.as_deref().unwrap_or(&hit.path.to_string_lossy())),
+            "source": if id < names { "文件名" } else { "文件内容" },
+            "detail": hit.snippet.as_deref().unwrap_or(&hit.path.to_string_lossy()),
             "directory": hit.is_dir,
-            "icon": if hit.is_dir { None } else {
-                rf_mac::file_icons::icon_for_extension(
-                    hit.path.extension().and_then(|ext| ext.to_str()).unwrap_or(""), 64
-                ).map(|icon| icon.data)
-            },
+            "iconKey": icon_key,
         })
     }).collect();
-    let data = CString::new(serde_json::to_vec(&rows).expect("serialize search results"))
+    icons.retain(|_, data| data.is_some());
+    let data = CString::new(serde_json::to_vec(&(rows, icons)).expect("serialize search results"))
         .expect("JSON escapes embedded NULs");
     let status = CString::new(status).expect("search status contains no NUL");
     *cx.global_mut::<PanelResults>() = PanelResults { revision, hits };
@@ -667,7 +676,7 @@ fn run_search(revision: u64, generation: u64, query: String, cx: &mut App) {
                 if cancelled() { return; }
                 if let Some(content) = content {
                     if !content.is_empty() {
-                        status = format!("文件名 {names} 项 · 文件内容 {} 项", content.len());
+                        status = result_counts(names, content.len());
                         hits.extend(content);
                     }
                 }
@@ -709,6 +718,11 @@ mod tests {
     use gpui_kit::{Keystroke, Modifiers};
 
     use super::{CaptureOutcome, capture_keystroke, pretty_shortcut};
+
+    #[test]
+    fn result_counts_keep_independent_fields() {
+        assert_eq!(super::result_counts(0, 60).split('\t').collect::<Vec<_>>(), ["文件名 0 项", "文件内容 60 项"]);
+    }
 
     fn ks(key: &str, control: bool, alt: bool, shift: bool, platform: bool, function: bool) -> Keystroke {
         Keystroke {

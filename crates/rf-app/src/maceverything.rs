@@ -54,6 +54,74 @@ const HOME_NOISE_EXCLUDES: [&str; 22] = [
     ".pnpm-store",
 ];
 
+const WECHAT_CONTAINER_IDS: [&str; 2] = [
+    "com.tencent.xinWeChat",
+    "com.tencent.WeChat",
+];
+
+/// High-churn WeChat container directories (relative to `Data/`) that trigger
+/// frequent FSEvents replays without holding user-facing documents.
+const WECHAT_CONTAINER_NOISE_EXCLUDES: [&str; 11] = [
+    "Library/Caches",
+    "Library/Logs",
+    "Library/WebKit",
+    "Library/HTTPStorages",
+    "Library/Saved Application State",
+    "tmp",
+    "Documents/app_data/radium",
+    "Documents/app_data/log",
+    "Documents/app_data/crashinfo",
+    "Documents/app_data/net",
+    "Documents/app_data/ilink",
+];
+
+/// High-churn per-account subdirectories under `xwechat_files/<account>/`.
+/// `msg/` (including `msg/file`, `msg/attach`, `msg/video`) is intentionally
+/// NOT excluded so received WeChat files remain searchable.
+const WECHAT_ACCOUNT_NOISE_EXCLUDES: [&str; 7] = [
+    "cache",
+    "db_storage",
+    "temp",
+    "apm_record",
+    "business/emoticon",
+    "business/xweb",
+    "business/InputTemp",
+];
+
+fn push_unique_path(out: &mut Vec<String>, path: PathBuf) {
+    let s = path.to_string_lossy().into_owned();
+    if !out.iter().any(|e| e == &s) {
+        out.push(s);
+    }
+}
+
+/// Appends targeted WeChat cache/database/log exclusions for all detected accounts
+/// while preserving `msg/` so received files, attachments, and videos stay indexed.
+fn append_wechat_noise_excludes(home: &Path, out: &mut Vec<String>) {
+    let containers_dir = home.join("Library/Containers");
+    for bundle_id in WECHAT_CONTAINER_IDS {
+        let data_dir = containers_dir.join(bundle_id).join("Data");
+        if !data_dir.is_dir() {
+            continue;
+        }
+        for rel in WECHAT_CONTAINER_NOISE_EXCLUDES {
+            push_unique_path(out, data_dir.join(rel));
+        }
+        let xwechat_files = data_dir.join("Documents/xwechat_files");
+        if let Ok(entries) = std::fs::read_dir(&xwechat_files) {
+            for entry in entries.flatten() {
+                let account_dir = entry.path();
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                for rel in WECHAT_ACCOUNT_NOISE_EXCLUDES {
+                    push_unique_path(out, account_dir.join(rel));
+                }
+            }
+        }
+    }
+}
+
 /// Builds the full exclusion list passed to the embedded engine: user exclusions plus
 /// system/cache/toolchain directories that would otherwise inflate index RAM by 5-10x.
 fn effective_excluded_paths(user_excluded: &[String]) -> Vec<String> {
@@ -65,9 +133,26 @@ fn effective_excluded_paths(user_excluded: &[String]) -> Vec<String> {
     }
     if let Some(home) = dirs::home_dir() {
         for rel in HOME_NOISE_EXCLUDES {
-            let full = home.join(rel).to_string_lossy().into_owned();
-            if !out.iter().any(|e| e == &full) {
-                out.push(full);
+            push_unique_path(&mut out, home.join(rel));
+        }
+        // Startup, settings changes and consecutive content queries share discovery.
+        // Never cache the user's own exclusions or permanently cache a denied read.
+        static WECHAT: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> =
+            std::sync::Mutex::new(None);
+        let mut cache = WECHAT.lock().unwrap_or_else(|e| e.into_inner());
+        let (updated, paths) = cache.get_or_insert_with(|| {
+            let mut paths = Vec::new();
+            append_wechat_noise_excludes(&home, &mut paths);
+            (std::time::Instant::now(), paths)
+        });
+        if updated.elapsed() >= std::time::Duration::from_secs(30) {
+            paths.clear();
+            append_wechat_noise_excludes(&home, paths);
+            *updated = std::time::Instant::now();
+        }
+        for path in paths {
+            if !out.contains(path) {
+                out.push(path.clone());
             }
         }
     }
@@ -300,6 +385,52 @@ fn search_rejects_parent_only_matches() {
     assert!(accepts("回忆马克思恩格斯.pdf"));
 }
 
+#[test]
+fn wechat_exclusions_preserve_msg_files_and_exclude_noise() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mock_home = std::env::temp_dir().join(format!("ifinder_wechat_excl_{nanos}"));
+    let data_dir = mock_home.join("Library/Containers/com.tencent.xinWeChat/Data");
+    let account_dir = data_dir.join("Documents/xwechat_files/wxid_test_account");
+    let msg_file_dir = account_dir.join("msg/file");
+    std::fs::create_dir_all(&msg_file_dir).unwrap();
+
+    let second = data_dir.join("Documents/xwechat_files/second");
+    std::fs::create_dir_all(second.join("msg/video")).unwrap();
+    let mut out = Vec::new();
+    append_wechat_noise_excludes(&mock_home, &mut out);
+
+    assert!(out.contains(&second.join("cache").to_string_lossy().into_owned()));
+    for dir in [&second, &account_dir] {
+        for rel in ["msg/file", "msg/attach", "msg/video"] {
+            assert!(!out.iter().any(|p| dir.join(rel).starts_with(p)));
+        }
+    }
+
+    // Container-level noise should be excluded.
+    assert!(out.contains(&data_dir.join("Library/Caches").to_string_lossy().into_owned()));
+    assert!(out.contains(&data_dir.join("Documents/app_data/radium").to_string_lossy().into_owned()));
+    assert!(out.contains(&data_dir.join("tmp").to_string_lossy().into_owned()));
+
+    // Per-account noise should be excluded.
+    assert!(out.contains(&account_dir.join("cache").to_string_lossy().into_owned()));
+    assert!(out.contains(&account_dir.join("db_storage").to_string_lossy().into_owned()));
+    assert!(out.contains(&account_dir.join("business/emoticon").to_string_lossy().into_owned()));
+
+    // Received WeChat files under msg/ must NOT be excluded by any prefix.
+    let msg_file_str = msg_file_dir.to_string_lossy().into_owned();
+    assert!(!out.iter().any(|excl| msg_file_str.starts_with(excl)));
+
+    // Calling again should not produce duplicates.
+    let len_before = out.len();
+    append_wechat_noise_excludes(&mock_home, &mut out);
+    assert_eq!(out.len(), len_before);
+
+    let _ = std::fs::remove_dir_all(&mock_home);
+}
+
 /// Queries the embedded MacEverything engine.
 /// Returns `None` when disabled or cancelled.
 pub fn search_with_cancel(raw_query: &str, is_cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<SearchHit>> {
@@ -361,17 +492,19 @@ pub fn search_content_in_root(
     if text.is_empty() || limit == 0 || cancelled() || !root.is_dir() { return Some(Vec::new()); }
     let cfg = current_config();
     let excluded = effective_excluded_paths(&cfg.excluded_paths);
-    let mut out = Vec::new();
-    let mut accept = |hit: SearchHit| {
-        if out.len() < limit && !hit.is_dir && matches_root(&hit.path, root) && hit.path != root
-            && (include_hidden || !is_hidden_path(&hit.path, Some(root)))
-            && !excluded.iter().any(|p| !p.is_empty() && hit.path.starts_with(p))
-            && seen.insert(hit.path.clone()) { out.push(hit); }
-    };
-    let embedded = if cfg.enabled { rf_everything::search_content(text, 5000) } else { None };
+    let mut keep = |path: &Path| matches_root(path, root) && path != root
+        && (include_hidden || !is_hidden_path(path, Some(root)))
+        && !excluded.iter().any(|p| !p.is_empty() && path.starts_with(p))
+        && seen.insert(path.to_owned());
+    let embedded = cfg.enabled.then(|| rf_everything::search_content(
+        text, limit.min(5000) as u32, cancelled, &mut keep)).flatten();
     let available = embedded.is_some();
-    for hit in embedded.into_iter().flatten() { accept(hit.into()); }
+    let mut out: Vec<SearchHit> = embedded.into_iter().flatten().map(Into::into).collect();
     if cancelled() { return None; }
+    if out.len() >= limit { return Some(out); }
+    let mut accept = |hit: SearchHit| {
+        if out.len() < limit && !hit.is_dir && keep(&hit.path) { out.push(hit); }
+    };
     let literal = text.replace('\\', "\\\\").replace('"', "\\\"").replace('*', "\\*");
     let raw = format!(r#"kMDItemTextContent == "*{literal}*"cd"#);
     let result = rf_mac::search::spotlight_search(&[root.to_owned()], &raw, limit.saturating_mul(4).min(50_000), cancelled, &mut |batch| {

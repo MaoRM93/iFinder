@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
+mod bulk;
 pub use crate::hash::Cancelled;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +96,12 @@ impl FolderSizeCache {
             (entry.mtime?, entry.size)
         };
         (dir_mtime(dir)? == expected).then_some(size)
+    }
+
+    /// Display only. A nested change need not update the root mtime, so
+    /// always refresh this estimate in the background.
+    pub fn estimate(&self, dir: &Path) -> Option<FolderSize> {
+        self.map.try_lock().ok()?.get(&key(dir)).map(|e| e.size)
     }
 
     pub fn provisional(&self, dir: &Path) -> Option<FolderSize> {
@@ -319,18 +326,32 @@ pub struct SizeBatch {
 
 impl SizeBatch {
     pub fn start(dirs: Vec<PathBuf>) -> Arc<Self> {
+        Self::schedule(dirs, 4)
+    }
+
+    /// Leave workers free for the current viewport and explicit previews.
+    pub fn prefetch(dirs: Vec<PathBuf>) -> Arc<Self> {
+        Self::schedule(dirs, 2)
+    }
+
+    fn schedule(dirs: Vec<PathBuf>, parallelism: usize) -> Arc<Self> {
+        static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+        let pool = POOL.get_or_init(|| rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|i| format!("foldersize-{i}"))
+            .build().expect("folder size workers"));
         let b = Arc::new(SizeBatch {
-            slots: dirs.iter().map(|d| Slot { bytes: AtomicU64::new(0), done: AtomicBool::new(false), seed: shared_cache().provisional(d), result: Mutex::new(None) }).collect(),
+            slots: dirs.iter().map(|d| Slot { bytes: AtomicU64::new(0), done: AtomicBool::new(false), seed: shared_cache().estimate(d), result: Mutex::new(None) }).collect(),
             stop: AtomicBool::new(false),
         });
         let dirs = Arc::new(dirs);
         let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let workers = dirs.len().min(4);
+        let workers = dirs.len().min(parallelism);
         for _ in 0..workers {
             let batch = b.clone();
             let dirs = dirs.clone();
             let next = next.clone();
-            std::thread::Builder::new().name("foldersize".into()).spawn(move || {
+            pool.spawn(move || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(dir) = dirs.get(i) else { break };
@@ -345,7 +366,7 @@ impl SizeBatch {
                     *batch.slots[i].result.lock().unwrap() = Some(size);
                     batch.slots[i].done.store(true, Ordering::Release);
                 }
-            }).ok();
+            });
         }
         b
     }
@@ -373,6 +394,10 @@ impl SizeBatch {
         s.result.lock().unwrap().unwrap_or(FolderSize { bytes: s.bytes.load(Ordering::Relaxed), ..FolderSize::default() })
     }
 
+    pub fn remaining(&self) -> usize {
+        self.slots.iter().filter(|slot| !slot.done.load(Ordering::Acquire)).count()
+    }
+
     pub fn finished(&self) -> bool {
         self.slots.iter().all(|s| s.done.load(Ordering::Acquire))
     }
@@ -390,9 +415,14 @@ fn walk(root: &Path, size: &mut FolderSize, batch: &SizeBatch, live_bytes: &Atom
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
     let mut steps: u32 = 0;
+    let mut scratch = bulk::Scratch::default();
     while let Some(dir) = stack.pop() {
         if batch.stop.load(Ordering::Relaxed) {
             return;
+        }
+        if let Some(dev) = root_dev
+            && scratch.scan(&dir, dev, &batch.stop, live_bytes, size, &mut stack, &mut seen_hardlinks).is_some() {
+            continue;
         }
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
@@ -489,5 +519,51 @@ mod tests {
         assert_eq!(*gate.free.lock().unwrap(), 0);
         drop(held);
         assert_eq!(*gate.free.lock().unwrap(), limit);
+    }
+}
+
+#[cfg(test)]
+mod auto_size_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_metadata_matches_stat_across_pages_and_hard_links() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let child = root.join("文件夹");
+        std::fs::create_dir(&child).unwrap();
+        let mut want = FolderSize { dirs: 1, ..Default::default() };
+        for i in 0..1100 {
+            let path = root.join(format!("文件_{i}.txt"));
+            std::fs::write(&path, vec![0x41; i % 513]).unwrap();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            want.bytes += meta.len();
+            want.files += 1;
+            *want.allocated.get_or_insert(0) += meta.blocks()*512;
+        }
+        std::fs::hard_link(root.join("文件_2.txt"),child.join("link")).unwrap();
+        let mut seen = HashSet::new();
+        let mut got = FolderSize::default();
+        let mut stack = Vec::new();
+        let mut scratch = bulk::Scratch::default();
+        for dir in [root,child.as_path()] {
+            scratch.scan(dir, dir.metadata().unwrap().dev(), &AtomicBool::new(false),
+                &AtomicU64::new(0), &mut got, &mut stack, &mut seen).expect("bulk read");
+        }
+        want.files += 1;
+        assert_eq!(stack, vec![child]);
+        assert_eq!(want,got);
+    }
+
+    #[test]
+    fn symlink_fallback_counts_link_without_following_or_double_counting() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::write(root.join("real"),b"abc").unwrap();
+        std::os::unix::fs::symlink(".",root.join("loop")).unwrap();
+        let batch = SizeBatch { slots:vec![], stop: AtomicBool::new(false) };
+        let mut got = FolderSize::default();
+        walk(root, &mut got, &batch, &AtomicU64::new(0));
+        assert_eq!((got.files,got.bytes,got.dirs), (2,4,0));
     }
 }

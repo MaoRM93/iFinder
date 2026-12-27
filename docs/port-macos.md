@@ -1,5 +1,7 @@
 # Porting Brysk to macOS — plan
 
+> 历史文档。本文记录移植初期的设计，当前代码以 macOS 实现为准。
+
 Status: draft for review (M0). Goal: run the *same* Brysk interface — the Windows Explorer
 look: tabs, breadcrumbs, details/grid/columns, Mica-ish chrome, DirectLook, archives — on macOS,
 with macOS/Unix behavior underneath (POSIX paths, APFS volumes, Trash, Quick Look, FSEvents,

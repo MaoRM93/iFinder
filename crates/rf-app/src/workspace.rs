@@ -780,7 +780,8 @@ impl Workspace {
             });
             let vp = window.viewport_size();
             let (w, h) = (f32::from(vp.width), f32::from(vp.height));
-            if has_host || (w - this.viewport_w).abs() > 0.5 || (h - this.viewport_h).abs() > 0.5 {
+            let valid = w.is_finite() && h.is_finite() && w > 0.5 && h > 0.5;
+            if has_host || (valid && ((w - this.viewport_w).abs() > 0.5 || (h - this.viewport_h).abs() > 0.5)) {
                 cx.notify();
             }
         })
@@ -3099,7 +3100,7 @@ impl Workspace {
     fn render_commandbar(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tab = self.active_tab().read(cx);
         let in_folder = tab.location().path().is_some();
-        let (sel, _, _) = tab.selection_summary();
+        let sel = tab.selected.len();
         let has_sel = sel > 0;
         // a phone's folder is read-only here: changing commands are greyed out, not refused later
         let writable_sel = has_sel;
@@ -3111,11 +3112,13 @@ impl Workspace {
             if enabled { p.text } else if p.dark { p.text.opacity(0.70) } else { p.text_tertiary }
         };
         let cmd = |id: &'static str, icon: L, tip: &'static str, enabled: bool, cx: &mut Context<Self>, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            let larger = id == "cb-props" || id == "cb-terminal";
+            let icon_size = if larger { px(18.) } else { px(16.) };
             div()
                 .id(id)
                 .group(id)
                 .h(px(32.))
-                .w(px(36.))
+                .w(if larger { px(40.) } else { px(36.) })
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -3128,7 +3131,11 @@ impl Workspace {
                         .active(|s| s.bg(p.pressed))
                         .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
                 })
-                .child(crate::dual_icons::toolbar(icon, px(16.), enabled, p.dark, false))
+                .child(if id == "cb-props" {
+                    crate::dual_icons::render_glyph(icon, icon_size, enabled, p.dark)
+                } else {
+                    crate::dual_icons::toolbar(icon, icon_size, enabled, p.dark, false)
+                })
         };
         let popups_open = self.popups_open(cx);
         let drop = |id: &'static str, icon: L, label: Option<&'static str>, tip: &'static str, enabled: bool, cx: &mut Context<Self>, which: fn(&Self, &App) -> crate::ctx_menu::BarMenu| {
@@ -3432,7 +3439,7 @@ impl Workspace {
                             crate::folder_view::win11_icon("recycle-empty")
                         } else if icon == L::Settings {
                             crate::material_icons::image_for(L::Settings, icon_color)
-                        } else if cfg!(target_os = "macos") && icon == L::Usb && target3.path().is_some() {
+                        } else if cfg!(target_os = "macos") && matches!(icon, L::HardDrive | L::Usb | L::Disc3) && target3.path().is_some() {
                             target3.path().and_then(|path| self.images.update(cx, |cache, cx| cache.volume_icon(path, cx)))
                         } else if is_pinned || kind == Some("icloud") {
                             crate::folder_view::win11_icon(kind.unwrap_or("folder"))
@@ -4007,7 +4014,7 @@ pub(crate) fn toolbar_group(native: bool) -> Div {
         .flex_shrink_0()
         .items_center()
         .when(native, |d| {
-            d.relative().h(px(36.)).px_1().rounded_full()
+            d.relative().h(px(36.)).px(px(2.)).rounded_full()
                 .child(crate::native_glass::capsule_surface(3))
         })
         .when(!native, |d| d.gap_1())
@@ -5054,11 +5061,7 @@ impl Render for Workspace {
                             .when(!native || !workspace_has_material, |d| d.border_1())
                             .when(!native, |d| d.bg(p.content_bg).border_color(p.border))
                             .when(native && workspace_has_material, |d| {
-                                let treatment = match workspace_appearance {
-                                    crate::settings::GlassWorkspaceAppearance::Tonal => crate::native_glass::Treatment::ContentTonal,
-                                    crate::settings::GlassWorkspaceAppearance::Soft => crate::native_glass::Treatment::ContentSoft,
-                                    crate::settings::GlassWorkspaceAppearance::Clear => crate::native_glass::Treatment::Standard,
-                                };
+                                let treatment = crate::native_glass::content_treatment(workspace_appearance);
                                 // Padding keeps the list inset while the absolute glass reaches the sidebar baseline.
                                 d.p(px(1.))
                                     .relative()

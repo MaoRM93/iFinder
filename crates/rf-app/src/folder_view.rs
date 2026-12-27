@@ -54,6 +54,9 @@ use crate::theme::{self, Palette};
 
 /// Details columns that are as wide as what they show.
 mod auto_cols;
+mod selection;
+mod background;
+mod sizes;
 /// Sorting by tag, by path and by sync state.
 pub(crate) mod sort_ext;
 
@@ -415,7 +418,9 @@ pub struct FolderView {
     auto_key: Option<auto_cols::Key>,
     pub(crate) grid_style: GridStyle,
     content_width: Pixels,
-    pub(crate) entries: Vec<Entry>,
+    pub(crate) entries: Arc<Vec<Entry>>,
+    computing_view: bool,
+    view_pending: bool,
     content_start: Option<usize>,
     /// Real parent of each search, tag, or Recent entry.
     parents: Vec<Arc<std::path::Path>>,
@@ -438,7 +443,7 @@ pub struct FolderView {
     /// visible index → row index (grouping only).
     row_of_vi: Vec<usize>,
     pub filter: Filter,
-    pub(crate) selected: HashSet<u32>,
+    pub(crate) selected: selection::Selection,
     /// Ranks for a sort by tag or path (see `sort_ext`); empty and idle for every other key.
     sortx: sort_ext::SortxState,
     cursor: Option<usize>,
@@ -516,8 +521,11 @@ pub struct FolderView {
     initial_load_pending: bool,
     /// Requested this frame; started together as one batch.
     size_queue: Vec<PathBuf>,
+    size_indices: std::collections::HashMap<PathBuf, u32>,
+    size_on_disk: Option<bool>,
     size_batches: Vec<(Arc<rf_mac::foldersize::SizeBatch>, Vec<PathBuf>)>,
     size_polling: bool,
+    size_prefetch: Option<Task<()>>,
     col_scroll: ScrollHandle,
     col_key: Option<(PathBuf, Option<PathBuf>)>,
     /// Per-ancestor-column scroll handles, and which (dir, highlighted child) we already scrolled to.
@@ -603,8 +611,11 @@ impl FolderView {
                 this.column_cache.clear();
                 this.rebuild_visible();
             }
+            if !s.calculate_folder_sizes { this.size_prefetch = None; }
             // folders show (and sort by) size on disk or the sum of their files, as set
-            this.resort_for_sizes(cx);
+            if this.size_on_disk != Some(s.folder_size_on_disk) {
+                this.resort_for_sizes(cx);
+            }
             // turning a commit column on loads the commits
             if this.git.is_some() && this.git_commits.is_none() && Self::commit_cols_on(cx) {
                 this.refresh_git(cx);
@@ -638,7 +649,9 @@ impl FolderView {
             auto_key: None,
             grid_style: GridStyle::Tiles,
             content_width: px(900.),
-            entries: Vec::new(),
+            entries: Arc::default(),
+            computing_view: false,
+            view_pending: false,
             sorted_cache: None,
             entries_gen: 0,
             cloud_cache: Default::default(),
@@ -662,7 +675,7 @@ impl FolderView {
                 dot_hidden: !prefs.show_dot_files,
                 ..Filter::default()
             },
-            selected: HashSet::new(),
+            selected: Default::default(),
             sortx: Default::default(),
             cursor: None,
             anchor: None,
@@ -713,8 +726,11 @@ impl FolderView {
             adaptive_pending: false,
             initial_load_pending: defer_load,
             size_queue: Default::default(),
+            size_indices: Default::default(),
+            size_on_disk: None,
             size_batches: Default::default(),
             size_polling: false,
+            size_prefetch: None,
             col_scroll: ScrollHandle::new(),
             col_key: None,
             col_scrolls: Default::default(),
@@ -1079,7 +1095,11 @@ impl FolderView {
             rv.update(cx, |r, cx| r.reload(cx));
         }
         // folders whose size was asked for are measured again, not forgotten
-        let measured: Vec<PathBuf> = self.folder_sizes.keys().cloned().collect();
+        let measured: Vec<PathBuf> = if cx.global::<crate::settings::Settings>().calculate_folder_sizes {
+            Vec::new() // reschedule in viewport order after the listing arrives
+        } else {
+            self.folder_sizes.keys().cloned().collect()
+        };
         self.load(cx);
         // Motion (T5): a refresh re-reads the same folder (F5, the toolbar button, after an operation): items that
         // appear or change do so in place; the list does not fade in again.
@@ -1363,6 +1383,7 @@ impl FolderView {
     fn load_inner(&mut self, soft: bool, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
+        self.size_prefetch = None;
         self.generation += 1;
         self._load_task = None;
         // a soft reload (watcher) keeps sizes and running walks; a real load starts over
@@ -1372,6 +1393,7 @@ impl FolderView {
             self.sortx_reset();
             self.folder_sizes.clear();
             self.size_queue.clear();
+            self.size_indices.clear();
             for (b, _) in self.size_batches.drain(..) {
                 b.cancel();
             }
@@ -1381,7 +1403,7 @@ impl FolderView {
             self.soft_started = Instant::now();
         } else {
             self.soft_pending = None;
-            self.entries.clear();
+            self.entries = Arc::default();
             self.entries_gen += 1;
             self.parents.clear();
         self.content_start = matches!(self.location(), Location::Search { .. }).then_some(usize::MAX);
@@ -1667,12 +1689,12 @@ impl FolderView {
                 Msg::View(v) => view = Some(v),
                 Msg::Listed(..) => unreachable!("expanded before dispatch"),
                 Msg::Batch(b) => {
-                    if self.entries.is_empty() { self.entries = b; } else { self.entries.extend(b); }
+                    if self.entries.is_empty() { self.entries = Arc::new(b); } else { Arc::make_mut(&mut self.entries).extend(b); }
                     self.entries_gen += 1;
                 }
                 Msg::SearchSource(content) => self.content_start = Some(if content { self.entries.len() } else { usize::MAX }),
                 Msg::Hits(es, ps) => {
-                    self.entries.extend(es);
+                    Arc::make_mut(&mut self.entries).extend(es);
                     self.entries_gen += 1;
                     self.parents.extend(ps);
                 }
@@ -1879,7 +1901,8 @@ impl FolderView {
         if sorted.is_none() {
             self.sortx_before_swap();
         }
-        self.entries = new_entries;
+        self.size_prefetch = None;
+        self.entries = Arc::new(new_entries);
         self.entries_gen += 1;
         if let Some(s) = sorted {
             self.sorted_cache = Some((self.sort, self.entries_gen, Arc::new(s)));
@@ -2311,8 +2334,9 @@ impl FolderView {
 
     pub fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
         if self.filter.query != q {
+            self.size_prefetch = None;
             self.filter.query = q;
-            self.rebuild_visible();
+            self.request_view(cx);
             cx.notify();
         }
     }
@@ -2329,7 +2353,7 @@ impl FolderView {
         // and by the ranks a moment later would be two sorts and a flicker)
         self.sortx_ensure(cx);
         if !self.sortx_must_wait() {
-            self.rebuild_visible();
+            self.request_view(cx);
         }
         self.remember_layout(cx);
         cx.notify();
@@ -2342,7 +2366,7 @@ impl FolderView {
         self.sort = next;
         self.sortx_ensure(cx);
         if !self.sortx_must_wait() {
-            self.rebuild_visible();
+            self.request_view(cx);
         }
         self.remember_layout(cx);
         cx.notify();
@@ -2878,7 +2902,11 @@ impl FolderView {
         // before anything changes: was this the only selected item, in a focused, active list?
         let on_name = std::mem::take(&mut self.name_hit);
         let was_renaming = self.renaming.is_some();
-        crate::native_glass::file_mouse_down(window);
+        let can_drag = !was_renaming && matches!(self.location(), Location::Path(_) | Location::Home);
+        let (was_selected, was_multi) = self.visible.get(vi).map_or((false, false), |ei| {
+            let sel = self.selected.contains(ei);
+            (sel, sel && self.selected.len() > 1)
+        });
         let had_focus = window.is_window_active() && self.focus.is_focused(window);
         let was_only = self.visible.get(vi).is_some_and(|ei| self.selected.len() == 1 && self.selected.contains(ei));
         self.slow_click = None;
@@ -2934,6 +2962,9 @@ impl FolderView {
             }
             self.open_entry(ei, cx);
             return;
+        }
+        if can_drag {
+            crate::native_glass::file_mouse_down(window, was_selected, was_multi);
         }
         if ev.modifiers.shift {
             let anchor = self.anchor.unwrap_or(vi);
@@ -3219,7 +3250,7 @@ impl FolderView {
                 }
             }
         }
-        self.selected = sel;
+        self.selected = sel.into();
         cx.notify();
     }
 
@@ -3355,14 +3386,7 @@ impl FolderView {
     }
 
     pub fn selection_summary(&self) -> (usize, u64, bool) {
-        let mut size = 0;
-        let mut has_dir = false;
-        for &i in &self.selected {
-            let e = &self.entries[i as usize];
-            size += e.size;
-            has_dir |= e.is_dir();
-        }
-        (self.selected.len(), size, has_dir)
+        self.selected.summary(&self.entries, self.entries_gen)
     }
 
     /// Folders whose size was measured carry it in their entry, so sorting by Size puts them
@@ -3371,16 +3395,20 @@ impl FolderView {
         if self.folder_sizes.is_empty() {
             return false;
         }
+        self.size_indices.clear();
         let mut changed = false;
         for i in 0..self.entries.len() {
             if !self.entries[i].is_dir() {
                 continue;
             }
             let Some(p) = self.path_of(i as u32) else { continue };
+            if self.folder_sizes.contains_key(&p) {
+                self.size_indices.insert(p.clone(), i as u32);
+            }
             if let Some(DirSize::Done(s)) = self.folder_sizes.get(&p) {
                 let b = DirSize::bytes(*s, on_disk);
                 if self.entries[i].size != b {
-                    self.entries[i].size = b;
+                    Arc::make_mut(&mut self.entries)[i].size = b;
                     self.entries_gen += 1;
                     changed = true;
                 }
@@ -3390,10 +3418,11 @@ impl FolderView {
     }
 
     /// Re-sorts when measured folder sizes changed what a Size sort shows.
-    fn resort_for_sizes(&mut self, cx: &App) {
+    fn resort_for_sizes(&mut self, cx: &mut Context<Self>) {
         let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
-        if self.apply_dir_sizes(on_disk) && self.sort.key == SortKey::Size {
-            self.rebuild_visible();
+        self.size_on_disk = Some(on_disk);
+        if self.apply_dir_sizes(on_disk) && (self.sort.key == SortKey::Size || self.group == GroupBy::Size) {
+            self.request_view(cx);
         }
     }
 
@@ -3412,8 +3441,9 @@ impl FolderView {
                 let _ = this.update(cx, |v, cx| v.start_size_batch(cx));
             });
         }
+        let seed = rf_mac::foldersize::shared_cache().estimate(&p);
         self.size_queue.push(p);
-        DirSize::Partial(0)
+        seed.map(DirSize::Done).unwrap_or(DirSize::Partial(0))
     }
 
     fn start_size_batch(&mut self, cx: &mut Context<Self>) {
@@ -3421,7 +3451,13 @@ impl FolderView {
         if dirs.is_empty() {
             return;
         }
-        self.size_batches.push((rf_mac::foldersize::SizeBatch::start(dirs.clone()), dirs));
+        self.run_size_batch(dirs, false, cx);
+    }
+
+    fn run_size_batch(&mut self, dirs: Vec<PathBuf>, prefetch: bool, cx: &mut Context<Self>) {
+        use rf_mac::foldersize::SizeBatch;
+        let batch = if prefetch { SizeBatch::prefetch(dirs.clone()) } else { SizeBatch::start(dirs.clone()) };
+        self.size_batches.push((batch, dirs));
         if self.size_polling {
             return;
         }
@@ -3435,23 +3471,44 @@ impl FolderView {
                 wait = std::time::Duration::from_millis(100);
                 let more = this
                     .update(cx, |v, cx| {
-                        let (mut changed, mut finished) = (false, false);
-                        for (b, dirs) in &v.size_batches {
+                        let mut changed = false;
+                        let mut completed = Vec::new();
+                        // Sample completion before reading slots. A worker can finish
+                        // between the last slot read and removal from this list.
+                        v.size_batches.retain(|(b, dirs)| {
+                            let finished = b.finished();
                             for (i, d) in dirs.iter().enumerate() {
                                 let now = DirSize::from(b.state(i));
                                 if v.folder_sizes.get(d) != Some(&now) {
-                                    finished |= matches!(now, DirSize::Done(_));
+                                    if let DirSize::Done(size) = now { completed.push((d.clone(), size)); }
                                     v.folder_sizes.insert(d.clone(), now);
                                     changed = true;
                                 }
                             }
-                        }
-                        v.size_batches.retain(|(b, _)| !b.finished());
+                            !finished
+                        });
                         if changed {
-                            // running totals only redraw; a finished size goes into the entries
-                            // (a pass over every folder of the listing), not ten times a second
-                            if finished {
-                                v.resort_for_sizes(cx);
+                            let disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
+                            let mut dirty = false;
+                            for (path, size) in completed {
+                                let Some(&i) = v.size_indices.get(&path) else { continue };
+                                if v.path_of(i).as_ref() != Some(&path) { continue; }
+                                let bytes = DirSize::bytes(size, disk);
+                                if v.entries[i as usize].size != bytes {
+                                    Arc::make_mut(&mut v.entries)[i as usize].size = bytes;
+                                    dirty = true;
+                                }
+                            }
+                            if dirty {
+                                v.selected.invalidate_sizes();
+                                // Measurements do not invalidate name/date order or
+                                // a running background filter on the same listing.
+                                if v.sort.key == SortKey::Size || v.group == GroupBy::Size {
+                                    v.entries_gen += 1;
+                                    v.request_view(cx);
+                                } else if v.sorted_cache.as_ref().is_some_and(|(s, _, _)| s.key == SortKey::Size) {
+                                    v.sorted_cache = None;
+                                }
                             }
                             cx.notify();
                         }
@@ -4044,6 +4101,7 @@ impl FolderView {
         let show_created = vis.created;
         let show_type = vis.kind;
         let show_size = vis.size;
+        let need_sizes = show_size || self.sort.key == SortKey::Size || self.group == GroupBy::Size;
         let type_w = self.type_col_w(cx);
         let cw = self.col_widths(cx);
         let grouped = self.grouped();
@@ -4108,11 +4166,13 @@ impl FolderView {
                 r
             };
             let Some(&ei) = self.visible.get(vi) else { break };
-            // Folder sizes: every visible one with Settings → "Calculate folder sizes", otherwise
-            // only those clicked ("Boyutu hesapla"); measured in the background.
-            let dir_path = (show_size && measurable && self.entries[ei as usize].is_dir()).then(|| self.path_of(ei)).flatten();
+            // Queue visible paths before offscreen work. Keep the manual opt-out.
+            let dir_path = (need_sizes && measurable && self.entries[ei as usize].is_dir()).then(|| self.path_of(ei)).flatten();
             let dir_size: Option<String> = dir_path.clone().and_then(|p| {
                 if folder_sizes {
+                    if !self.folder_sizes.contains_key(&p) {
+                        self.size_indices.insert(p.clone(), ei);
+                    }
                     Some(self.folder_size(p, cx).text(on_disk))
                 } else {
                     self.folder_sizes.get(&p).map(|s| s.text(on_disk))
@@ -4440,6 +4500,7 @@ impl FolderView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
+                                        this.size_indices.insert(dir.clone(), ei);
                                         this.folder_size(dir.clone(), cx);
                                         cx.notify();
                                     }),
@@ -4453,6 +4514,9 @@ impl FolderView {
                     row.child(cell)
                 });
             out.push(row.into_any_element());
+        }
+        if folder_sizes && measurable && need_sizes {
+            self.prefetch_folder_sizes(cx);
         }
         out
     }
@@ -4708,12 +4772,12 @@ impl FolderView {
         self.selected = selected;
         self.cursor = cursor;
         self.anchor = anchor;
-        self.entries.clear();
+        self.entries = Arc::default();
         self.parents.clear();
         for r in recent {
             let name = r.target.file_name().unwrap().to_str().unwrap();
             let kind = if r.is_dir || rf_core::is_package_name(name) { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
-            self.entries.push(Entry::new(name, kind, 0, 0, 0, 0));
+            Arc::make_mut(&mut self.entries).push(Entry::new(name, kind, 0, 0, 0, 0));
             self.parents.push(r.target.parent().unwrap().into());
         }
         self.visible = (0..recent.len() as u32).collect();
@@ -4729,7 +4793,7 @@ impl FolderView {
             let stats = stats.await;
             let _ = this.update(cx, |v, cx| {
                 if !matches!(v.location(), Location::Home) || generation != v.entries_gen { return; }
-                for (entry, actual) in v.entries.iter_mut().zip(stats) {
+                for (entry, actual) in Arc::make_mut(&mut v.entries).iter_mut().zip(stats) {
                     if let Some(actual) = actual.filter(|e| e.name == entry.name) { *entry = actual; }
                 }
                 v.entries_gen += 1;
@@ -5791,7 +5855,7 @@ impl Render for FolderView {
             }))
             .on_action(cx.listener(|this, _: &InvertSelection, _, cx| {
                 let next: HashSet<u32> = this.visible.iter().copied().filter(|i| !this.selected.contains(i)).collect();
-                this.selected = next;
+                this.selected = next.into();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleSelection, _, cx| {
@@ -6137,7 +6201,7 @@ impl FolderView {
     /// The shown items that were not selected become the selection.
     pub(crate) fn invert_selected_items(&mut self, cx: &mut Context<Self>) {
         let next: HashSet<u32> = self.visible.iter().copied().filter(|i| !self.selected.contains(i)).collect();
-        self.selected = next;
+        self.selected = next.into();
         cx.notify();
     }
 }

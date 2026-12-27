@@ -337,7 +337,7 @@ pub fn strip_fit(avail: f32, others: usize) -> StripFit {
 pub struct BarContents {
     /// "12 345 öğe".
     pub items: bool,
-    /// "3 öğe seçili · 12,3 MB".
+    /// "3 öğe seçili  12,3 MB".
     pub selected: bool,
     /// "Yükleniyor…" or a property being read.
     pub busy: bool,

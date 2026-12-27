@@ -27,6 +27,7 @@ pub enum CaseKind {
     Lower,
     Upper,
     Title,
+    Sentence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +190,13 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
                 CaseKind::Lower => crate::sort::lower(words),
                 CaseKind::Upper => crate::sort::upper(words),
                 CaseKind::Title => title_case(words),
+                CaseKind::Sentence => {
+                    let mut value = crate::sort::lower(words);
+                    if let Some((i,c)) = value.char_indices().find(|(_,c)| c.is_alphabetic()) {
+                        value.replace_range(i..i+c.len_utf8(), &crate::sort::upper(&c.to_string()));
+                    }
+                    value
+                },
             };
             let ext_part = match k {
                 CaseKind::Upper => ext_part.to_ascii_uppercase(),
@@ -353,6 +361,7 @@ mod tests {
         assert_eq!(ok(compute(&items(&["Hello World.TXT"]), &c(CaseKind::Upper))), ["HELLO WORLD.TXT"]);
         assert_eq!(ok(compute(&items(&["Hello World.TXT"]), &c(CaseKind::Lower))), ["hello world.TXT"]);
         assert_eq!(ok(compute(&items(&["hELLO wORLD-foo_bar.txt"]), &c(CaseKind::Title))), ["Hello World-Foo_Bar.txt"]);
+        assert_eq!(ok(compute(&items(&["hELLO wORLD.txt"]), &c(CaseKind::Sentence))), ["Hello world.txt"]);
         let mut s = c(CaseKind::Lower);
         s.include_ext = true;
         assert_eq!(ok(compute(&items(&["A.TXT"]), &s)), ["a.txt"]);

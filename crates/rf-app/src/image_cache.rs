@@ -218,24 +218,48 @@ impl ImageCache {
         let (tx, mut rx) = mpsc::unbounded::<Response>();
         // Keep the pool compact so it does not spin up excess OS threads or peak concurrent decodes.
         let workers = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(2, 4)).unwrap_or(2);
-        let pool = ThumbPool::new(workers, move |r| {
+        // Completion can run on the UI thread during cancellation. Never
+        // block the sender. Keep the response token even when shedding pixels.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let queued = Arc::new(AtomicUsize::new(0));
+        let bytes = queued.clone();
+        let pool = ThumbPool::new(workers, move |mut r| {
+            let n = r.image.as_ref().map_or(0, |b| b.data.len());
+            let cap = if r.urgent { 64 << 20 } else { 32 << 20 };
+            if n > 0 && bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old|
+                (old == 0 || old + n <= cap).then_some(old + n)).is_err() {
+                r.image = None;
+                r.dropped = true;
+            }
             let _ = tx.unbounded_send(r);
         });
         let task = cx.spawn(async move |this, cx| {
-            while let Some(first) = rx.next().await {
-                let mut batch = vec![first];
-                while let Ok(r) = rx.try_recv() {
-                    batch.push(r);
+            let mut batch = std::collections::VecDeque::new();
+            loop {
+                if batch.is_empty() {
+                    let Some(first) = rx.next().await else { break };
+                    batch.push_back(first);
                 }
+                while batch.len() < 96 {
+                    let Ok(r) = rx.try_recv() else { break };
+                    batch.push_back(r);
+                }
+                batch.make_contiguous().sort_by_key(|r| !r.urgent);
                 let ok = this
                     .update(cx, |c, cx| {
-                        for mut r in batch {
+                        let start = Instant::now();
+                        let mut changed = false;
+                        for count in 0..32 {
+                            if count > 0 && start.elapsed() >= Duration::from_micros(1500) { break; }
+                            let Some(mut r) = batch.pop_front() else { break };
+                            if let Some(b) = &r.image { queued.fetch_sub(b.data.len(), Ordering::Relaxed); }
                             crate::preview_trace::pool_answer(r.urgent, r.dropped, r.image.is_some(), r.waited, r.took);
                             let waiting = match answer_stamp(&r) {
                                 Some(stamp) => matches!(c.map.get(&r.key), Some(Slot::Pending(t)) if *t == stamp),
                                 // (no generations on this platform: the slot is the one for this key)
                                 None => matches!(c.map.get(&r.key), Some(Slot::Pending(_))),
                             };
+                            changed |= waiting;
                             if r.dropped {
                                 // (only what is still waiting for THIS ask: a newer ask for the
                                 // same key must keep its slot and its pending charge)
@@ -271,6 +295,7 @@ impl ImageCache {
                             };
                             c.map.insert(r.key, slot);
                         }
+                        if !changed { return; }
                         let now = Instant::now();
                         c.fresh.retain(|_, a| now.saturating_duration_since(a.at) < FRESH_KEEP);
                         c.evict_over_budget();
@@ -278,8 +303,9 @@ impl ImageCache {
                         cx.notify();
                     })
                     .is_ok();
-                if !ok {
-                    break;
+                if !ok { break; }
+                if !batch.is_empty() {
+                    cx.background_executor().timer(Duration::from_millis(8)).await;
                 }
             }
         });

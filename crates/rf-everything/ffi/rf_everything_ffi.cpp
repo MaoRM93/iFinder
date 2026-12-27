@@ -228,6 +228,9 @@ int32_t rf_me_search_content(
     RfEverythingEngine* handle,
     const char* query,
     uint32_t limit,
+    bool (*cancelled)(const void*),
+    bool (*accept)(void*, const char*),
+    void* filter_ctx,
     RfMeHitCb cb,
     void* ctx
 ) {
@@ -241,27 +244,18 @@ int32_t rf_me_search_content(
 
     uint32_t clamped = std::clamp<uint32_t>(limit, 1, 5000);
     bool hasExcl = handle->service->hasExcludedPaths();
-    auto matches = ci->query(q, hasExcl ? 0 : clamped);
-
     int32_t emitted = 0;
-    for (const auto& m : matches) {
-        if (static_cast<uint32_t>(emitted) >= clamped) break;
-        FileRecord rec = engine->getRecord(m.fileIndex);
-        if (rec.type == 0) continue;
-        std::string dirPath = engine->resolveRecordPath(m.fileIndex);
-        std::string fullPath = SearchEngine::makeFullPath(dirPath, rec.name);
-        if (hasExcl && handle->service->isExcludedPath(fullPath)) continue;
-        cb(
-            ctx,
-            rec.name.c_str(),
-            fullPath.c_str(),
-            static_cast<uint8_t>(rec.type),
-            rec.size,
-            static_cast<int64_t>(rec.modTime),
-            m.snippet.c_str()
-        );
+    ci->query(q, clamped, [&]{ return cancelled(filter_ctx); }, [&](uint32_t index) {
+        FileRecord rec = engine->getRecord(index);
+        if (rec.type == 0 || rec.type == 2) return false;
+        auto path = SearchEngine::makeFullPath(engine->resolveRecordPath(index), rec.name);
+        if ((hasExcl && handle->service->isExcludedPath(path)) || !accept(filter_ctx, path.c_str()))
+            return false;
+        cb(ctx, rec.name.c_str(), path.c_str(), static_cast<uint8_t>(rec.type),
+           rec.size, static_cast<int64_t>(rec.modTime), "");
         ++emitted;
-    }
+        return true;
+    });
     return emitted;
 }
 

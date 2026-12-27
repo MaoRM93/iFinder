@@ -348,7 +348,7 @@ impl Preview {
                     .into_any_element(),
             }
         };
-        // one line: type · size · the first media facts (resolution, duration…)
+        // one line: type  size  the first media facts (resolution, duration…)
         let mut facts = vec![icons::type_label(&e).to_string()];
         if !e.is_dir() {
             facts.push(format::size(e.size));

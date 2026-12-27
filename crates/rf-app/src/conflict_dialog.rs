@@ -220,7 +220,7 @@ fn label(r: Resolve) -> &'static str {
     }
 }
 
-/// "23 bayt · 08.11.2026 05:57" (or "Klasör · …").
+/// "23 bayt 08.11.2026 05:57" (or "Klasör …").
 fn facts(size: u64, is_dir: bool, time: Option<SystemTime>) -> String {
     let mut parts = vec![if is_dir { t!("Klasör").to_string() } else { rf_core::format::size(size) }];
     if let Some(ms) = ms(time) {

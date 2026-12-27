@@ -8,8 +8,10 @@ pub fn delay_ordering(window: &gpui_kit::Window) {
     if let Some(v) = view(window) { unsafe { ifinder_delay_ordering(v) } }
 }
 
-pub fn file_mouse_down(window: &gpui_kit::Window) {
-    if let Some(v) = view(window) { unsafe { ifinder_file_mouse_down(v) } }
+pub fn file_mouse_down(window: &gpui_kit::Window, is_selected: bool, is_multi_selected: bool) {
+    if let Some(v) = view(window) {
+        unsafe { ifinder_file_mouse_down(v, is_selected.into(), is_multi_selected.into()) }
+    }
 }
 
 pub fn begin_background_drag(window: &gpui_kit::Window, paths: &[std::path::PathBuf], directories: &[u8]) -> bool {
@@ -24,7 +26,7 @@ pub fn begin_background_drag(window: &gpui_kit::Window, paths: &[std::path::Path
 unsafe extern "C" {
     fn ifinder_background_drag(view: *mut c_void, paths: *const *const std::ffi::c_char, directories: *const u8, count: usize) -> u8;
     fn ifinder_delay_ordering(view: *mut c_void);
-    fn ifinder_file_mouse_down(view: *mut c_void);
+    fn ifinder_file_mouse_down(view: *mut c_void, is_selected: u8, is_multi_selected: u8);
     fn ifinder_glass_menu_open(view: *mut c_void, open: u8);
     fn ifinder_glass_active_appearance(view: *mut c_void) -> u8;
     fn ifinder_menu_blur(view: *mut c_void, radius: f64, dark: u8);
@@ -86,13 +88,22 @@ pub fn begin(window: &gpui_kit::Window, enabled: bool, dark: bool) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Treatment {
     Standard = 0,
     Inset = 1,
     ContentTonal = 2,
     ContentSoft = 3,
+    ContentClear = 4,
+}
+
+pub fn content_treatment(appearance: crate::settings::GlassWorkspaceAppearance) -> Treatment {
+    match appearance {
+        crate::settings::GlassWorkspaceAppearance::Tonal => Treatment::ContentTonal,
+        crate::settings::GlassWorkspaceAppearance::Soft => Treatment::ContentSoft,
+        crate::settings::GlassWorkspaceAppearance::Clear => Treatment::ContentClear,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -196,4 +207,84 @@ pub fn active_appearance(window: &gpui_kit::Window) -> bool {
     window.is_window_active() || view(window).is_some_and(|view| unsafe {
         ifinder_glass_active_appearance(view) != 0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::GlassWorkspaceAppearance;
+
+    fn relative_luminance(c: gpui_kit::Hsla) -> f64 {
+        let rgba: gpui_kit::Rgba = c.into();
+        let lin = |v: f32| -> f64 {
+            let v = v.clamp(0.0, 1.0) as f64;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(rgba.r) + 0.7152 * lin(rgba.g) + 0.0722 * lin(rgba.b)
+    }
+
+    fn contrast_ratio(a: gpui_kit::Hsla, b: gpui_kit::Hsla) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn content_treatment_maps_all_appearances() {
+        assert_eq!(content_treatment(GlassWorkspaceAppearance::Tonal), Treatment::ContentTonal);
+        assert_eq!(content_treatment(GlassWorkspaceAppearance::Soft), Treatment::ContentSoft);
+        assert_eq!(content_treatment(GlassWorkspaceAppearance::Clear), Treatment::ContentClear);
+        assert_eq!(Treatment::Standard as u8, 0);
+        assert_eq!(Treatment::Inset as u8, 1);
+        assert_eq!(Treatment::ContentTonal as u8, 2);
+        assert_eq!(Treatment::ContentSoft as u8, 3);
+        assert_eq!(Treatment::ContentClear as u8, 4);
+    }
+
+    #[test]
+    fn workspace_fill_orders_alpha_and_falls_back_opaque() {
+        let palette = crate::theme::Palette::light();
+        let tonal = workspace_fill(&palette, GlassWorkspaceAppearance::Tonal, true, false);
+        let soft = workspace_fill(&palette, GlassWorkspaceAppearance::Soft, true, false);
+        let clear = workspace_fill(&palette, GlassWorkspaceAppearance::Clear, true, false);
+        assert!(tonal.a > soft.a && soft.a > clear.a);
+        assert_eq!(workspace_fill(&palette, GlassWorkspaceAppearance::Tonal, false, false).a, 1.0);
+        assert_eq!(workspace_fill(&palette, GlassWorkspaceAppearance::Soft, false, false).a, 1.0);
+        assert_eq!(workspace_fill(&palette, GlassWorkspaceAppearance::Clear, false, false).a, 1.0);
+    }
+
+    #[test]
+    fn adjust_workspace_palette_boosts_contrast_when_requested() {
+        let mut normal = crate::theme::Palette::light();
+        adjust_workspace_palette(&mut normal, false);
+        let mut hc = crate::theme::Palette::light();
+        adjust_workspace_palette(&mut hc, true);
+        assert_eq!(hc.text_secondary, hc.text);
+        assert!(hc.divider.a > normal.divider.a);
+    }
+
+    #[test]
+    fn translucent_alias_deserializes_to_clear_and_default_is_tonal() {
+        assert_eq!(GlassWorkspaceAppearance::default(), GlassWorkspaceAppearance::Tonal);
+        let parsed: GlassWorkspaceAppearance = serde_json::from_str("\"translucent\"").unwrap();
+        assert_eq!(parsed, GlassWorkspaceAppearance::Clear);
+    }
+
+    #[test]
+    fn opaque_fallback_meets_text_contrast() {
+        for palette in [crate::theme::Palette::light(), crate::theme::Palette::dark()] {
+            let fill = workspace_fill(&palette, GlassWorkspaceAppearance::Tonal, false, false);
+            assert!(
+                contrast_ratio(palette.text, fill) >= 7.0,
+                "primary text contrast below 7:1 on opaque fallback (dark={})",
+                palette.dark
+            );
+            assert!(
+                contrast_ratio(palette.text_secondary, fill) >= 4.5,
+                "secondary text contrast below 4.5:1 on opaque fallback (dark={})",
+                palette.dark
+            );
+        }
+    }
 }

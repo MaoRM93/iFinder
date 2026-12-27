@@ -97,9 +97,9 @@
  },
  {
   "id": "ad688f16",
-  "key": "{n} sayaç ({n:03} sıfırla doldurur) · {name} özgün ad · {ext} uzantı · {date} değiştirme tarihi (YYYY-AA-GG)",
-  "tr": "{n} sayaç ({n:03} sıfırla doldurur) · {name} özgün ad · {ext} uzantı · {date} değiştirme tarihi (YYYY-AA-GG)",
-  "en": "{n} counter ({n:03} zero-pads) · {name} original name · {ext} extension · {date} modified date (YYYY-MM-DD)"
+  "key": "{n} sayaç ({n:03} sıfırla doldurur)  {name} özgün ad  {ext} uzantı  {date} değiştirme tarihi (YYYY-AA-GG)",
+  "tr": "{n} sayaç ({n:03} sıfırla doldurur)  {name} özgün ad  {ext} uzantı  {date} değiştirme tarihi (YYYY-AA-GG)",
+  "en": "{n} counter ({n:03} zero-pads)  {name} original name  {ext} extension  {date} modified date (YYYY-MM-DD)"
  },
  {
   "id": "3cfe55f8",
@@ -1129,9 +1129,9 @@
  },
  {
   "id": "e733698e",
-  "key": "Etkin · kaldır",
-  "tr": "Etkin · kaldır",
-  "en": "Enabled · remove"
+  "key": "Etkin  kaldır",
+  "tr": "Etkin  kaldır",
+  "en": "Enabled  remove"
  },
  {
   "id": "348cba50",
@@ -6795,9 +6795,9 @@
  },
  {
   "id": "b1f85e5b",
-  "key": "{name} dosya adı (uzantısız) · {ext} uzantı · {kind} tür klasörü · {year} {month} {day} değiştirilme tarihinden",
-  "tr": "{name} dosya adı (uzantısız) · {ext} uzantı · {kind} tür klasörü · {year} {month} {day} değiştirilme tarihinden",
-  "en": "{name} file name (no extension) · {ext} extension · {kind} kind folder · {year} {month} {day} from the modified date"
+  "key": "{name} dosya adı (uzantısız)  {ext} uzantı  {kind} tür klasörü  {year} {month} {day} değiştirilme tarihinden",
+  "tr": "{name} dosya adı (uzantısız)  {ext} uzantı  {kind} tür klasörü  {year} {month} {day} değiştirilme tarihinden",
+  "en": "{name} file name (no extension)  {ext} extension  {kind} kind folder  {year} {month} {day} from the modified date"
  },
  {
   "id": "962259c8",

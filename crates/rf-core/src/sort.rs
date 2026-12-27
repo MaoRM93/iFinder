@@ -141,6 +141,28 @@ impl SortSpec {
 
     /// Sorts indices into `entries` (we sort indices, not entries, so re-sorting is cheap).
     pub fn sort_indices(&self, entries: &[Entry], idx: &mut [u32]) {
+        // Equal leading characters compare identically in either direction.
+        // Never split a numeric run (e.g. 10 vs 100).
+        if self.key == SortKey::Name && idx.len() >= 256 {
+            let mut prefix = entries[idx[0] as usize].shown();
+            for &i in &idx[1..] {
+                let name = entries[i as usize].shown();
+                if !name.starts_with(prefix) {
+                    let end = prefix.chars().zip(name.chars()).take_while(|(a,b)| a == b)
+                        .map(|(a,_)| a.len_utf8()).sum::<usize>();
+                    prefix = &prefix[..end];
+                    if prefix.is_empty() { break; }
+                }
+            }
+            let skip = prefix.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            if skip != 0 {
+                return idx.sort_unstable_by(|&x, &y| {
+                    let (a, b) = (&entries[x as usize], &entries[y as usize]);
+                    self.folder_order(a, b).unwrap_or_else(||
+                        self.directed(natural_cmp(&a.shown()[skip..], &b.shown()[skip..])))
+                });
+            }
+        }
         idx.sort_unstable_by(|&x, &y| self.compare(&entries[x as usize], &entries[y as usize]));
     }
 
@@ -156,7 +178,7 @@ impl SortSpec {
 }
 
 /// Explorer-like "logical" comparison: case-insensitive, digit runs compared numerically
-/// ("file2" < "file10"). Allocation-free (it runs ~n·log n times when sorting big folders).
+/// ("file2" < "file10"). Allocation-free (it runs ~n log n times when sorting big folders).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() {
         return natural_ascii(a.as_bytes(), b.as_bytes()).then_with(|| a.cmp(b));
@@ -401,5 +423,23 @@ mod tests {
         assert_eq!(idx, vec![1, 2, 0]);
         let s = s.toggled(SortKey::Size);
         assert_eq!(s.dir, SortDir::Asc);
+    }
+}
+
+#[test]
+fn prefix_sort_preserves_natural_and_folder_order() {
+    use crate::EntryKind;
+    for stem in ["项目资料_", "İş1", "Á", "123", ""] {
+        let rows: Vec<_> = (0..513).map(|i| Entry::new(
+            &format!("{stem}1{:02}{}", i*37%513, if i%2==0 {"中文"} else {"abc"}),
+            if i%5==0 {EntryKind::Dir} else {EntryKind::File}, 0,0,0,0)).collect();
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            let spec = SortSpec {dir, ..Default::default()};
+            let mut a: Vec<u32> = (0..513).rev().collect();
+            let mut b = a.clone();
+            spec.sort_indices(&rows, &mut a);
+            b.sort_unstable_by(|&x,&y| spec.compare(&rows[x as usize], &rows[y as usize]));
+            assert_eq!(a,b);
+        }
     }
 }

@@ -165,6 +165,16 @@ fn get_image_while(path: &Path, size: u32, kind: Kind, cancel: &dyn Fn() -> bool
         }
         return crate::file_icons::icon_for_path(path, size);
     }
+    // Fast in-process ImageIO path for standard/camera images: avoids XPC to quicklookd so
+    // image thumbnails decode in milliseconds and never stall behind slow Office/PDF Quick Look.
+    if is_fast_image_path(path) {
+        if cancel() {
+            anyhow::bail!("cancelled");
+        }
+        if let Some((t, _, _, _)) = crate::look::decode::native(path, size.max(16)) {
+            return Ok(t);
+        }
+    }
     // Thumbnails: Quick Look has providers for video, PDF, Office, HEIC/RAW and the rest, and
     // draws them the way the Finder does.
     if !cancel()
@@ -304,6 +314,18 @@ pub(crate) fn cg_image_to_bgra_exact(ptr: *mut c_void, width: u32, height: u32) 
     draw_cg_image(ptr, width.max(1), height.max(1))
 }
 
+fn is_fast_image_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "bmp" | "webp" | "tif" | "tiff"
+            | "heic" | "heif" | "avif" | "ico" | "raw" | "cr2" | "cr3" | "nef" | "arw"
+            | "dng" | "raf" | "orf" | "rw2" | "exr" | "hdr"
+    )
+}
+
 /// A Quick Look thumbnail: PDF pages, video frames, Office documents, HEIC/RAW pictures, and
 /// anything with a Quick Look provider of its own.
 ///
@@ -358,7 +380,7 @@ fn quick_look(path: &Path, size: u32, cancel: &dyn Fn() -> bool) -> anyhow::Resu
     unsafe {
         QLThumbnailGenerator::sharedGenerator().generateBestRepresentationForRequest_completionHandler(&request, &block);
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Some(b)) => return Ok(b),
@@ -379,7 +401,7 @@ fn quick_look(path: &Path, size: u32, cancel: &dyn Fn() -> bool) -> anyhow::Resu
                     objc2::rc::autoreleasepool(|_| unsafe {
                         QLThumbnailGenerator::sharedGenerator().cancelRequest(&request);
                     });
-                    log::debug!("quicklook: no answer for {} within 15 s", path.display());
+                    log::debug!("quicklook: no answer for {} within 8 s", path.display());
                     anyhow::bail!("Quick Look yanıt vermedi")
                 }
             }
@@ -520,10 +542,16 @@ pub struct ThumbPool {
     urgent_rx: Receiver<Request>,
     normal_tx: Sender<Request>,
     normal_rx: Receiver<Request>,
+    slow_tx: Sender<Request>,
+    slow_rx: Receiver<Request>,
     inflight: Arc<Mutex<InFlight>>,
     /// The generation, the queues and `inflight` change together: a `clear` must not take a
     /// request that was made after it.
     state: Arc<Mutex<()>>,
+}
+
+fn is_slow_request(req: &Request) -> bool {
+    !req.urgent && req.kind == Kind::Thumbnail && !is_fast_image_path(&req.path)
 }
 
 impl ThumbPool {
@@ -541,21 +569,26 @@ impl ThumbPool {
         let decode = Arc::new(decode);
         let (urgent_tx, urgent_rx) = crossbeam_channel::unbounded();
         let (normal_tx, normal_rx) = crossbeam_channel::unbounded();
+        let (slow_tx, slow_rx) = crossbeam_channel::unbounded();
         let on_done: Arc<dyn Fn(Response) + Send + Sync> = Arc::new(on_done);
         let pending = Arc::new(AtomicUsize::new(0));
         let generation = Arc::new(AtomicU64::new(0));
         let inflight: Arc<Mutex<InFlight>> = Arc::new(Mutex::new(HashMap::new()));
         let workers = workers.max(1);
-        for _ in 0..workers {
+        // Reserve half of the workers exclusively for urgent/icon/fast-image requests so slow
+        // Office/PDF/video Quick Look calls can never starve image thumbnails in mixed folders.
+        let slow_workers = if workers == 1 { 1 } else { workers / 2 };
+        for i in 0..workers {
             let urgent = urgent_rx.clone();
             let normal = normal_rx.clone();
+            let slow = if i < slow_workers { Some(slow_rx.clone()) } else { None };
             let on_done = on_done.clone();
             let pending = pending.clone();
             let generation = generation.clone();
             let inflight = inflight.clone();
             let decode = decode.clone();
             let _ = std::thread::Builder::new().name("rf-thumb".into()).spawn(move || {
-                worker(urgent, normal, on_done, pending, generation, inflight, &*decode)
+                worker(urgent, normal, slow, on_done, pending, generation, inflight, &*decode)
             });
         }
         Self {
@@ -567,6 +600,8 @@ impl ThumbPool {
             urgent_rx,
             normal_tx,
             normal_rx,
+            slow_tx,
+            slow_rx,
             inflight,
             state: Arc::new(Mutex::new(())),
         }
@@ -609,7 +644,13 @@ impl ThumbPool {
             inflight.insert((req.key, token), Job { waiters: 1, cancelled: req.cancelled.clone() });
             self.pending.fetch_add(1, Ordering::Relaxed);
         }
-        let sent = if req.urgent { self.urgent_tx.send(req) } else { self.normal_tx.send(req) };
+        let sent = if req.urgent {
+            self.urgent_tx.send(req)
+        } else if is_slow_request(&req) {
+            self.slow_tx.send(req)
+        } else {
+            self.normal_tx.send(req)
+        };
         if let Err(crossbeam_channel::SendError(req)) = sent {
             // (the workers are gone: the process is ending; nobody waits for an answer)
             self.inflight.lock().remove(&(req.key, token));
@@ -638,6 +679,9 @@ impl ThumbPool {
         while let Ok(req) = self.normal_rx.try_recv() {
             finish(&self.inflight, &self.pending, &*self.on_done, &req, None, true, req.queued.elapsed(), Duration::ZERO);
         }
+        while let Ok(req) = self.slow_rx.try_recv() {
+            finish(&self.inflight, &self.pending, &*self.on_done, &req, None, true, req.queued.elapsed(), Duration::ZERO);
+        }
     }
 }
 
@@ -649,8 +693,8 @@ impl Drop for ThumbPool {
     }
 }
 
-/// The next picture for a worker: the preview's first, then the list's.
-fn next_request(urgent: &Receiver<Request>, normal: &Receiver<Request>) -> Option<Request> {
+/// The next picture for a worker: the preview's first, then fast icons/images, then slow Quick Look.
+fn next_request(urgent: &Receiver<Request>, normal: &Receiver<Request>, slow: Option<&Receiver<Request>>) -> Option<Request> {
     match urgent.try_recv() {
         Ok(r) => return Some(r),
         Err(TryRecvError::Empty) => {}
@@ -661,22 +705,36 @@ fn next_request(urgent: &Receiver<Request>, normal: &Receiver<Request>) -> Optio
         Err(TryRecvError::Empty) => {}
         Err(TryRecvError::Disconnected) => return None,
     }
-    crossbeam_channel::select_biased! {
-        recv(urgent) -> msg => match msg { Ok(r) => Some(r), Err(_) => None },
-        recv(normal) -> msg => match msg { Ok(r) => Some(r), Err(_) => None },
+    if let Some(slow) = slow {
+        match slow.try_recv() {
+            Ok(r) => return Some(r),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return None,
+        }
+        crossbeam_channel::select_biased! {
+            recv(urgent) -> msg => match msg { Ok(r) => Some(r), Err(_) => None },
+            recv(normal) -> msg => match msg { Ok(r) => Some(r), Err(_) => None },
+            recv(slow) -> msg => match msg { Ok(r) => Some(r), Err(_) => None },
+        }
+    } else {
+        crossbeam_channel::select_biased! {
+            recv(urgent) -> msg => match msg { Ok(r) => Some(r), Err(_) => None },
+            recv(normal) -> msg => match msg { Ok(r) => Some(r), Err(_) => None },
+        }
     }
 }
 
 fn worker(
     urgent: Receiver<Request>,
     normal: Receiver<Request>,
+    slow: Option<Receiver<Request>>,
     on_done: Arc<dyn Fn(Response) + Send + Sync>,
     pending: Arc<AtomicUsize>,
     generation: Arc<AtomicU64>,
     inflight: Arc<Mutex<InFlight>>,
     decode: &impl Fn(&Request, &dyn Fn() -> bool) -> Option<Bgra>,
 ) {
-    while let Some(req) = next_request(&urgent, &normal) {
+    while let Some(req) = next_request(&urgent, &normal, slow.as_ref()) {
         let started = Instant::now();
         // (a folder change while this was queued, or while Quick Look is thinking: nothing to make)
         let cancelled = {

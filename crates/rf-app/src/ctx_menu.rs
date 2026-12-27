@@ -268,9 +268,6 @@ impl FolderView {
         let mut g1: Vec<Item> = Vec::new();
         g1.push(Item::action(t!("Kes"), icon(L::Scissors), act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))));
         g1.push(Item::action(t!("Kopyala"), icon(L::Copy), act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
-        if mp.copy_path {
-            g1.push(Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
-        }
         g1.push(
             Item::action(
                 t!("Yapıştır"),
@@ -279,35 +276,32 @@ impl FolderView {
             )
             .enabled(paste_ok),
         );
-        if !items.is_empty() {
-            g1.push(Item::action(t!("Çoğalt"), icon(L::Copy), act(me, |v, _, cx| v.duplicate_items(cx))).hint("Cmd+D"));
-            if !single_dir && !all_packages {
-                let targets = crate::converter::targets_for(items);
-                if !targets.is_empty() {
-                    let selected: Vec<PathBuf> = items.to_vec();
-                    let output_dir = dir.to_path_buf();
-                    let sub_items: Vec<Item> = targets
-                        .into_iter()
-                        .map(|target| {
-                            let files = selected.clone();
-                            let out_dir = output_dir.clone();
-                            Item::action(
-                                target.label,
-                                MenuIcon::Format(target.ext),
-                                act(me, move |_, window, cx| {
-                                    crate::converter::request_convert(
-                                        files.clone(),
-                                        target,
-                                        out_dir.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
-                        })
-                        .collect();
-                    g1.push(Item::sub("转换格式", icon(L::RefreshCw), sub_items));
-                }
+        if !items.is_empty() && !single_dir && !all_packages {
+            let targets = crate::converter::targets_for(items);
+            if !targets.is_empty() {
+                let selected: Vec<PathBuf> = items.to_vec();
+                let output_dir = dir.to_path_buf();
+                let sub_items: Vec<Item> = targets
+                    .into_iter()
+                    .map(|target| {
+                        let files = selected.clone();
+                        let out_dir = output_dir.clone();
+                        Item::action(
+                            target.label,
+                            MenuIcon::Format(target.ext),
+                            act(me, move |_, window, cx| {
+                                crate::converter::request_convert(
+                                    files.clone(),
+                                    target,
+                                    out_dir.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                    })
+                    .collect();
+                g1.push(Item::sub("转换格式", icon(L::RefreshCw), sub_items));
             }
         }
         g1.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(me, |v, w, cx| v.rename_selection(w, cx))));
@@ -315,15 +309,49 @@ impl FolderView {
             let b = items.to_vec();
             g1.push(Item::action(t!("Toplu yeniden adlandır…"), icon(L::PencilLine), act(me, move |_, _, cx| cx.emit(FolderEvent::BulkRename(b.clone())))).hint("F2"));
         }
+
+        // Advanced actions submenu (placed between Rename and Delete)
+        let mut advanced: Vec<Item> = Vec::new();
+        if mp.copy_path {
+            advanced.push(Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
+        }
+        if !items.is_empty() {
+            advanced.push(Item::action(t!("Çoğalt"), icon(L::Copy), act(me, |v, _, cx| v.duplicate_items(cx))).hint("Cmd+D"));
+        }
+        if mp.create_shortcut {
+            let link_items = items.to_vec();
+            advanced.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| send_shortcuts_to_desktop(link_items.clone())));
+        }
+        if mp.tags {
+            advanced.push(Item::sub(t!("Etiketler"), icon(L::Tag), tag_items(me, items, cx)));
+        }
+        if mp.shelf && !all_packages {
+            let shelf_items = items.to_vec();
+            advanced.push(Item::action(t!("Rafa ekle"), icon(L::Inbox), act(me, move |_, _, cx| cx.emit(FolderEvent::AddToShelf(shelf_items.clone())))).hint("Ctrl+Shift+S"));
+        }
+        if folder_dir && crate::archive_view::split(&target_dir).is_none() && !rf_mac::ftp::is_ftp(&target_dir) {
+            let d = target_dir.clone();
+            advanced.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
+                cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
+            })));
+        }
+        if folder_dir && mp.terminal {
+            let d = target_dir.clone();
+            advanced.push(Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())).hint("Ctrl+Shift+`"));
+        }
+        if !advanced.is_empty() {
+            g1.push(Item::sub(
+                "高级操作",
+                icon(L::Settings),
+                advanced,
+            ));
+        }
+
         g1.push(Item::action(t!("Sil"), icon(L::Trash), act(me, |v, w, cx| v.delete_selected(false, w, cx))));
         push_group(&mut out, g1);
 
         // Group 3: file processing
         let mut g3: Vec<Item> = Vec::new();
-        if mp.create_shortcut {
-            let link_items = items.to_vec();
-            g3.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| send_shortcuts_to_desktop(link_items.clone())));
-        }
         if !self.is_search() && !all_packages && (!recent || shared_parent) {
             let sel = items.to_vec();
             g3.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))));
@@ -433,62 +461,46 @@ impl FolderView {
                 qa_items,
             ));
         }
-        push_group(&mut out, g3);
-
-        // Group 4: classification & organization
-        let mut g4: Vec<Item> = Vec::new();
-        if mp.tags {
-            g4.push(Item::sub(t!("Etiketler"), icon(L::Tag), tag_items(me, items, cx)));
-        }
-        if mp.shelf && !all_packages {
-            let shelf_items = items.to_vec();
-            g4.push(Item::action(t!("Rafa ekle"), icon(L::Inbox), act(me, move |_, _, cx| cx.emit(FolderEvent::AddToShelf(shelf_items.clone())))).hint("Ctrl+Shift+S"));
-        }
-        if folder_dir && mp.pin {
-            let d = target_dir.clone();
-            g4.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
-            let quick_path = target_dir.clone();
-            let in_quick_access = cx.global::<crate::settings::Settings>().quick_access.as_ref().is_some_and(|v| v.contains(&quick_path));
-            let label = if in_quick_access {
-                crate::i18n::tx("从主页快速访问移除", "Remove from Home Quick Access")
-            } else {
-                crate::i18n::tx("添加到主页快速访问", "Add to Home Quick Access")
-            };
-            g4.push(Item::action(label, icon(L::Pin), move |_, cx| {
-                crate::settings::update(cx, |s| {
-                    let list = s.quick_access.get_or_insert_with(Vec::new);
-                    if list.contains(&quick_path) { list.retain(|p| p != &quick_path); }
-                    else { list.push(quick_path.clone()); }
-                });
-            }));
-        }
-        push_group(&mut out, g4);
-
-        // Group 5: sharing & transfer
-        let mut g5: Vec<Item> = Vec::new();
         if !items.is_empty() {
             let ad_paths = items.to_vec();
-            g5.push(Item::action(crate::i18n::tx("隔空投送", "AirDrop"), icon(L::Radio), move |_, _| {
+            g3.push(Item::action(crate::i18n::tx("隔空投送", "AirDrop"), icon(L::Share2), move |_, _| {
                 if let Err(e) = rf_mac::share::send_airdrop(&ad_paths) {
                     log::warn!("airdrop: {e:#}");
                 }
             }));
-            g5.push(Item::action(t!("Paylaş"), icon(L::Share2), act(me, |v, w, cx| v.share(w, cx))));
         }
-        push_group(&mut out, g5);
+        push_group(&mut out, g3);
+
+        // Group 4: classification & organization
+        let mut g4: Vec<Item> = Vec::new();
+        if folder_dir && mp.pin {
+            let d = target_dir.clone();
+            let quick_path = target_dir.clone();
+            let in_quick_access = cx.global::<crate::settings::Settings>().quick_access.as_ref().is_some_and(|v| v.contains(&quick_path));
+            let label = if in_quick_access {
+                "从主页移除"
+            } else {
+                "添加到主页"
+            };
+            g4.push(Item::sub(
+                "快速访问",
+                icon(L::Pin),
+                vec![
+                    Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))),
+                    Item::action(label, icon(L::Pin), move |_, cx| {
+                        crate::settings::update(cx, |s| {
+                            let list = s.quick_access.get_or_insert_with(Vec::new);
+                            if list.contains(&quick_path) { list.retain(|p| p != &quick_path); }
+                            else { list.push(quick_path.clone()); }
+                        });
+                    }),
+                ],
+            ));
+        }
+        push_group(&mut out, g4);
 
         // Group 6: info & advanced
         let mut g6: Vec<Item> = Vec::new();
-        if folder_dir && crate::archive_view::split(&target_dir).is_none() && !rf_mac::ftp::is_ftp(&target_dir) {
-            let d = target_dir.clone();
-            g6.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
-                cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
-            })));
-        }
-        if folder_dir && mp.terminal {
-            let d = target_dir.clone();
-            g6.push(Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())).hint("Ctrl+Shift+`"));
-        }
         g6.push(Item::action(t!("Özellikler"), icon(L::Info), act(me, |v, _, cx| v.properties(cx))).hint("Cmd+I"));
         if recent {
             let paths = items.to_vec();
@@ -536,21 +548,27 @@ impl FolderView {
         v.push(Item::Sub { label: t!("Yeni").into(), icon: icon(L::CirclePlus), items: Sub::Pending { key: "new", fallback: Some(fallback) } });
         v.push(Item::action(t!("Kısayol yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(rf_mac::clipboard::has_files()));
         let d = dir.to_path_buf();
-        v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
-            let quick_path = dir.to_path_buf();
-            let in_quick_access = cx.global::<crate::settings::Settings>().quick_access.as_ref().is_some_and(|v| v.contains(&quick_path));
-            let label = if in_quick_access {
-                crate::i18n::tx("从主页快速访问移除", "Remove from Home Quick Access")
-            } else {
-                crate::i18n::tx("添加到主页快速访问", "Add to Home Quick Access")
-            };
-            v.push(Item::action(label, icon(L::Pin), move |_, cx| {
-                crate::settings::update(cx, |s| {
-                    let list = s.quick_access.get_or_insert_with(Vec::new);
-                    if list.contains(&quick_path) { list.retain(|p| p != &quick_path); }
-                    else { list.push(quick_path.clone()); }
-                });
-            }));
+        let quick_path = dir.to_path_buf();
+        let in_quick_access = cx.global::<crate::settings::Settings>().quick_access.as_ref().is_some_and(|v| v.contains(&quick_path));
+        let label = if in_quick_access {
+            "从主页移除"
+        } else {
+            "添加到主页"
+        };
+        v.push(Item::sub(
+            "快速访问",
+            icon(L::Pin),
+            vec![
+                Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))),
+                Item::action(label, icon(L::Pin), move |_, cx| {
+                    crate::settings::update(cx, |s| {
+                        let list = s.quick_access.get_or_insert_with(Vec::new);
+                        if list.contains(&quick_path) { list.retain(|p| p != &quick_path); }
+                        else { list.push(quick_path.clone()); }
+                    });
+                }),
+            ],
+        ));
         v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
         if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_mac::ftp::is_ftp(dir) {
             let d = dir.to_path_buf();

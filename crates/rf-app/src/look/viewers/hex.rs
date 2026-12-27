@@ -81,7 +81,7 @@ pub(crate) fn row_text(bytes: &[u8], row: usize) -> (String, String, String) {
             None => hex.push_str("   "),
         }
     }
-    let ascii: String = chunk.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '·' }).collect();
+    let ascii: String = chunk.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { ' ' }).collect();
     (format!("{start:08X}"), hex.trim_end().to_string(), ascii)
 }
 
@@ -163,6 +163,6 @@ mod tests {
         let (off, hex, ascii) = super::row_text(&data, 1);
         assert_eq!(off, "00000010");
         assert_eq!(hex, "10 11 12 13 48 69 21");
-        assert_eq!(ascii, "····Hi!");
+        assert_eq!(ascii, "    Hi!");
     }
 }

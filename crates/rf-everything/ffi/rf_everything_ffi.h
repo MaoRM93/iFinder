@@ -70,6 +70,9 @@ int32_t rf_me_search_content(
     RfEverythingEngine* handle,
     const char* query,
     uint32_t limit,
+    bool (*cancelled)(const void*),
+    bool (*accept)(void*, const char*),
+    void* filter_ctx,
     RfMeHitCb cb,
     void* ctx
 );

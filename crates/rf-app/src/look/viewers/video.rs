@@ -352,6 +352,7 @@ impl MediaView {
             let mut wait = TICK;
             loop {
                 cx.background_executor().timer(wait).await;
+                let tick_started = std::time::Instant::now();
                 let job = this.update(cx, |v, cx| {
                     let p = v.player.as_ref()?;
                     let st = p.state();
@@ -385,10 +386,18 @@ impl MediaView {
                 if this
                     .update(cx, |v, cx| {
                         v.converting = false;
+                        // Don't show a frame from before a seek or resize. Allow
+                        // normal playback to advance during the conversion.
+                        if v.target != (w,h) || v.player.as_ref().and_then(|p| p.current_frame())
+                            .is_none_or(|f| (f.pts - pts).abs() > 0.15) {
+                            wait = Duration::from_millis(1);
+                            return;
+                        }
                         v.shown_pts = pts;
                         if let Some(old) = v.previous.take() {
                             cx.drop_image(old, None);
                         }
+                        wait = wait.saturating_sub(tick_started.elapsed()).max(Duration::from_millis(1));
                         v.previous = std::mem::replace(&mut v.image, img);
                         if !v.first_frame_logged {
                             v.first_frame_logged = true;

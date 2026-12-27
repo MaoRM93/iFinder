@@ -115,5 +115,9 @@ fi
 # shellcheck disable=SC2086
 codesign $SIGN_FLAGS --sign "${CODESIGN_ID:--}" "$APP"
 
+if [ "$PROFILE_DIR" = release ]; then
+    codesign --verify --deep --strict "$APP"
+    python3 scripts/check_bundle.py "$APP"
+fi
 echo "built $APP (version $FULL_VERSION)"
 echo "run: open \"$APP\" --args /Users/you"
